@@ -134,6 +134,15 @@ pub trait FastSystemSampler: Send {
     /// Enables or disables optional elevated per-process network byte attribution.
     fn set_per_process_network_enabled(&mut self, _enabled: bool) {}
 
+    /// Enables or disables optional elevated per-process physical disk I/O attribution.
+    fn set_per_process_disk_enabled(&mut self, _enabled: bool) {}
+
+    /// Returns `true` when per-process `disk_read_bytes`/`disk_write_bytes` reflect physical
+    /// storage I/O (rather than total process I/O including IPC pipes and cached transfers).
+    fn is_per_process_disk_physical(&self) -> bool {
+        true
+    }
+
     /// Enables or disables per-process GPU telemetry during [`Self::sample_processes`].
     ///
     /// Newly created samplers default to enabled. Coordinators may temporarily disable

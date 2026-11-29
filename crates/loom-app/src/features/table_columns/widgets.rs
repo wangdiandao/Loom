@@ -544,6 +544,36 @@ pub(crate) fn render_table_th_cell<D: TableDelegate>(
     on_click_sort: impl Fn(&mut TableState<D>, &mut Context<TableState<D>>) + 'static,
     build_menu: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
 ) -> AnyElement {
+    render_table_th_cell_with_tooltip(
+        id_prefix,
+        col_ix,
+        label,
+        None,
+        is_active_sort,
+        is_heatmap,
+        right_aligned,
+        sort_paused_badge,
+        cx,
+        on_click_sort,
+        build_menu,
+    )
+}
+
+/// Renders a table column header cell with an optional hover tooltip explaining metric semantics.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_table_th_cell_with_tooltip<D: TableDelegate>(
+    id_prefix: &'static str,
+    col_ix: usize,
+    label: SharedString,
+    tooltip: Option<SharedString>,
+    is_active_sort: bool,
+    is_heatmap: bool,
+    right_aligned: bool,
+    sort_paused_badge: &Entity<SortPausedBadge>,
+    cx: &mut Context<TableState<D>>,
+    on_click_sort: impl Fn(&mut TableState<D>, &mut Context<TableState<D>>) + 'static,
+    build_menu: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+) -> AnyElement {
     if is_active_sort && sort_paused_badge.read(cx).col_ix() != col_ix {
         sort_paused_badge.update(cx, |badge, _| {
             badge.set_col_ix(col_ix);
@@ -566,6 +596,9 @@ pub(crate) fn render_table_th_cell<D: TableDelegate>(
         .text_xs()
         .text_color(if is_active_sort { fg } else { muted_fg })
         .when(is_active_sort, |d| d.font_semibold())
+        .when_some(tooltip, |d, tip| {
+            d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        })
         .on_click(cx.listener(move |table, _, _, cx| {
             on_click_sort(table, cx);
         }))

@@ -26,6 +26,8 @@ processes:
   col_cpu: "CPU"
   col_memory: "Memory"
   col_disk: "Disk"
+  col_disk_io: "Disk (I/O)"
+  col_disk_io_tooltip: "Standard mode shows total process I/O (including pipes & cache). Run as administrator to enable kernel ETW physical disk I/O matching Task Manager."
   col_network: "Network"
   col_gpu: "GPU"
   col_publisher: "Publisher"

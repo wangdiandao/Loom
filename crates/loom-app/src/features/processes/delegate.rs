@@ -31,8 +31,9 @@ use crate::features::table_columns::{
     TableColumnLayout, build_column_header_menu, expand_chevron_button,
     leak_warning_badge_with_prefix, list_telemetry, open_select_columns_dialog,
     render_mono_numeric_cell, render_mono_preview_cell, render_mono_text_cell,
-    render_table_empty_state, render_table_header_row, render_table_th_cell, render_text_cell,
-    resolve_budgeted_icon, to_column_sort, track_context_menu_focus, webview2_role_badge,
+    render_table_empty_state, render_table_header_row, render_table_th_cell_with_tooltip,
+    render_text_cell, resolve_budgeted_icon, to_column_sort, track_context_menu_focus,
+    webview2_role_badge,
 };
 use crate::i18n;
 use crate::shell::ShellHandle;
@@ -570,14 +571,23 @@ impl TableDelegate for ProcessesTableDelegate {
         };
         let col = spec.id;
         let is_active_sort = col.sort_column() == Some(self.slice.sort_column);
-        let col_label = self.locale.column_label(col);
+        let (col_label, col_tooltip) =
+            if col == ProcessColumn::Disk && !self.slice.disk_io_is_physical {
+                (
+                    self.locale.col_disk_io.clone(),
+                    Some(self.locale.col_disk_io_tooltip.clone()),
+                )
+            } else {
+                (self.locale.column_label(col), None)
+            };
         let store = self.store.clone();
         let table_weak = cx.entity().downgrade();
 
-        render_table_th_cell(
+        render_table_th_cell_with_tooltip(
             "proc-th",
             col_ix,
             col_label,
+            col_tooltip,
             is_active_sort,
             col.is_heatmap(),
             col.right_aligned(),
@@ -677,7 +687,17 @@ impl TableDelegate for ProcessesTableDelegate {
                                 d.icon_cache.begin_frame();
                             },
                         );
-                        let display_name = SharedString::from(Arc::clone(&row.display_name));
+                        let display_name = if row.depth > 0 && !row.is_group_header {
+                            row.window_title
+                                .as_ref()
+                                .filter(|t| !t.trim().is_empty())
+                                .map(|t| SharedString::from(Arc::clone(t)))
+                                .unwrap_or_else(|| {
+                                    SharedString::from(Arc::clone(&row.display_name))
+                                })
+                        } else {
+                            SharedString::from(Arc::clone(&row.display_name))
+                        };
                         let child_badge: Option<SharedString> = (row.child_count > 0)
                             .then(|| format_child_count_shared(row.child_count));
                         let wv2_label = row

@@ -47,7 +47,7 @@ use windows_sys::Win32::System::WindowsProgramming::{
     SYSTEM_PROCESS_INFORMATION, SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION, SYSTEM_THREAD_INFORMATION,
 };
 
-use crate::etw_net::EtwProcessNetCollector;
+use crate::etw_net::EtwProcessIoCollector;
 use crate::handle::filetime_to_u64;
 use crate::operator::WindowsSystemOperator;
 use crate::perf::cpu::{populate_memory_list_composition, sample_cpu_frequencies};
@@ -68,6 +68,22 @@ const MAX_QUERY_RETRIES: usize = 8;
 const THREAD_STATE_WAITING: u32 = 5;
 /// NT `KWAIT_REASON::Suspended` value.
 const WAIT_REASON_SUSPENDED: u32 = 5;
+/// NT `KWAIT_REASON::WrSuspended` value (kernel-wait suspension / freeze).
+const WAIT_REASON_WR_SUSPENDED: u32 = 12;
+
+/// Returns `true` when an NT thread state + wait reason represents a suspended / frozen thread.
+///
+/// Recognizes `KWAIT_REASON::Suspended (5)` and `KWAIT_REASON::WrSuspended (12)` while explicitly
+/// rejecting unrelated scheduler waits (such as `UserRequest (6)`, `WrQueue (15)`,
+/// `WrResource (27)`, and `WrAlertByThreadId (37)`).
+#[inline]
+const fn is_thread_suspended(thread_state: u32, wait_reason: u32) -> bool {
+    thread_state == THREAD_STATE_WAITING
+        && matches!(
+            wait_reason,
+            WAIT_REASON_SUSPENDED | WAIT_REASON_WR_SUSPENDED
+        )
+}
 
 /// Complete Windows NT `SYSTEM_PROCESS_INFORMATION` ABI layout (Vista / Windows 10 / 11).
 ///
@@ -207,10 +223,18 @@ pub struct WindowsFastSampler {
     net_sampler: NetworkPerfSampler,
     /// Fast-lane `DXGI` + `D3DKMT` GPU telemetry sampler (loads `dxgi.dll` lazily).
     gpu_sampler: GpuPerfSampler,
-    /// Optional elevated-only ETW per-process network byte collector (active only when leased).
-    etw_net: Option<EtwProcessNetCollector>,
-    /// Reusable per-PID cumulative ETW byte snapshot buffer (avoids per-tick `HashMap` clones).
-    etw_totals_scratch: HashMap<u32, (u64, u64)>,
+    /// Shared elevated-only ETW per-process network & physical disk I/O collector (at most 1 thread).
+    etw_io: EtwProcessIoCollector,
+    /// Whether the engine currently requests per-process ETW network attribution.
+    etw_net_requested: bool,
+    /// Whether the engine currently requests per-process ETW physical disk attribution.
+    etw_disk_requested: bool,
+    /// Reusable per-PID cumulative ETW network byte snapshot buffer.
+    etw_net_totals_scratch: HashMap<u32, (u64, u64)>,
+    /// Reusable per-PID cumulative ETW physical disk byte snapshot buffer.
+    etw_disk_totals_scratch: HashMap<u32, (u64, u64)>,
+    /// Reusable `TID -> PID` map refreshed during process enumeration while ETW Disk is active.
+    tid_to_pid_scratch: HashMap<u32, u32>,
     /// Whether per-process `D3DKMT` GPU telemetry runs during [`Self::sample_processes`].
     per_process_gpu_enabled: bool,
     /// Cached total logical CPU count across all processor groups.
@@ -219,7 +243,7 @@ pub struct WindowsFastSampler {
 
 impl Drop for WindowsFastSampler {
     fn drop(&mut self) {
-        self.etw_net = None;
+        self.etw_io.stop();
     }
 }
 
@@ -265,10 +289,40 @@ impl WindowsFastSampler {
             power_info_buf: Vec::new(),
             net_sampler: NetworkPerfSampler::new(),
             gpu_sampler: GpuPerfSampler::new(),
-            etw_net: None,
-            etw_totals_scratch: HashMap::new(),
+            etw_io: EtwProcessIoCollector::new(),
+            etw_net_requested: false,
+            etw_disk_requested: false,
+            etw_net_totals_scratch: HashMap::new(),
+            etw_disk_totals_scratch: HashMap::new(),
+            tid_to_pid_scratch: HashMap::new(),
             per_process_gpu_enabled: true,
             logical_cpu_count,
+        }
+    }
+
+    fn reconcile_etw_providers(&mut self) {
+        if !self.etw_net_requested && !self.etw_disk_requested {
+            self.etw_io.stop();
+            self.etw_net_totals_scratch.clear();
+            self.etw_disk_totals_scratch.clear();
+            self.tid_to_pid_scratch.clear();
+            return;
+        }
+        let is_elevated = WindowsSystemOperator.is_elevated();
+        if !is_elevated {
+            self.etw_io.stop();
+            return;
+        }
+        if let Err(err) =
+            self.etw_io
+                .set_providers(true, self.etw_net_requested, self.etw_disk_requested)
+        {
+            tracing::debug!(
+                %err,
+                net = self.etw_net_requested,
+                disk = self.etw_disk_requested,
+                "per-process ETW I/O collector unavailable; falling back cleanly"
+            );
         }
     }
 
@@ -344,13 +398,18 @@ impl FastSystemSampler for WindowsFastSampler {
             &mut self.utf16_title_buf,
         );
 
-        // Snapshot cumulative ETW per-PID network bytes into reusable scratch if active.
-        let has_etw = if let Some(ref etw) = self.etw_net {
-            etw.snapshot_totals_into(&mut self.etw_totals_scratch);
-            true
-        } else {
-            false
-        };
+        // Snapshot cumulative ETW per-PID network & physical disk bytes into reusable scratch if active.
+        let has_etw_net = self.etw_io.is_net_active();
+        if has_etw_net {
+            self.etw_io
+                .snapshot_net_totals_into(&mut self.etw_net_totals_scratch);
+        }
+        let has_etw_disk = self.etw_io.is_disk_active();
+        if has_etw_disk {
+            self.etw_io
+                .snapshot_disk_totals_into(&mut self.etw_disk_totals_scratch);
+            self.tid_to_pid_scratch.clear();
+        }
 
         let base_ptr = self.raw_proc_buf.as_ptr().cast::<u8>();
         let base_addr = base_ptr as usize;
@@ -414,7 +473,8 @@ impl FastSystemSampler for WindowsFastSampler {
                 (0, 0)
             };
 
-            // Detect SUSPENDED state from inline `SYSTEM_THREAD_INFORMATION` array.
+            // Detect SUSPENDED state (and refresh TID->PID map when ETW Disk is active) from the
+            // inline `SYSTEM_THREAD_INFORMATION` array.
             if pid != 0 && entry.number_of_threads > 0 {
                 let threads_offset = offset.saturating_add(proc_hdr_size);
                 let threads_bytes = (entry.number_of_threads as usize).saturating_mul(thread_size);
@@ -428,11 +488,19 @@ impl FastSystemSampler for WindowsFastSampler {
                                 base_ptr.add(t_off).cast::<SYSTEM_THREAD_INFORMATION>(),
                             )
                         };
-                        if thread.ThreadState != THREAD_STATE_WAITING
-                            || thread.WaitReason != WAIT_REASON_SUSPENDED
+                        if has_etw_disk {
+                            let tid = thread.ClientId.UniqueThread as usize as u32;
+                            if tid != 0 {
+                                self.tid_to_pid_scratch.insert(tid, pid);
+                            }
+                        }
+                        if all_suspended
+                            && !is_thread_suspended(thread.ThreadState, thread.WaitReason)
                         {
                             all_suspended = false;
-                            break;
+                            if !has_etw_disk {
+                                break;
+                            }
                         }
                     }
                     if all_suspended {
@@ -462,8 +530,23 @@ impl FastSystemSampler for WindowsFastSampler {
                 (cat, 0, 0)
             };
 
-            let (net_recv_bytes, net_sent_bytes) = if has_etw {
-                self.etw_totals_scratch.get(&pid).copied().unwrap_or((0, 0))
+            let (disk_read_bytes, disk_write_bytes) = if has_etw_disk {
+                self.etw_disk_totals_scratch
+                    .get(&pid)
+                    .copied()
+                    .unwrap_or((0, 0))
+            } else {
+                (
+                    entry.read_transfer_count.max(0) as u64,
+                    entry.write_transfer_count.max(0) as u64,
+                )
+            };
+
+            let (net_recv_bytes, net_sent_bytes) = if has_etw_net {
+                self.etw_net_totals_scratch
+                    .get(&pid)
+                    .copied()
+                    .unwrap_or((0, 0))
             } else {
                 (0, 0)
             };
@@ -479,8 +562,8 @@ impl FastSystemSampler for WindowsFastSampler {
                 private_working_set_bytes: entry.working_set_private_size.max(0) as u64,
                 working_set_bytes: entry.working_set_size as u64,
                 commit_bytes: entry.private_page_count as u64,
-                disk_read_bytes: entry.read_transfer_count.max(0) as u64,
-                disk_write_bytes: entry.write_transfer_count.max(0) as u64,
+                disk_read_bytes,
+                disk_write_bytes,
                 net_recv_bytes,
                 net_sent_bytes,
                 gpu_dedicated_bytes: 0,
@@ -510,6 +593,10 @@ impl FastSystemSampler for WindowsFastSampler {
                 break;
             }
             offset = next;
+        }
+
+        if has_etw_disk {
+            self.etw_io.sync_tid_to_pid(&self.tid_to_pid_scratch);
         }
 
         // Populate pure kernel-mode D3DKMT per-process GPU telemetry (VRAM & utilization)
@@ -592,30 +679,23 @@ impl FastSystemSampler for WindowsFastSampler {
     }
 
     fn set_per_process_network_enabled(&mut self, enabled: bool) {
-        if !enabled {
-            self.etw_net = None;
-            self.etw_totals_scratch.clear();
+        if self.etw_net_requested == enabled {
             return;
         }
-        if self.etw_net.is_some() {
+        self.etw_net_requested = enabled;
+        self.reconcile_etw_providers();
+    }
+
+    fn set_per_process_disk_enabled(&mut self, enabled: bool) {
+        if self.etw_disk_requested == enabled {
             return;
         }
-        let is_elevated = WindowsSystemOperator.is_elevated();
-        if !is_elevated {
-            return;
-        }
-        let mut collector = EtwProcessNetCollector::new();
-        match collector.start(true) {
-            Ok(()) => {
-                self.etw_net = Some(collector);
-            }
-            Err(err) => {
-                tracing::debug!(
-                    %err,
-                    "per-process ETW network collector unavailable; leaving disabled"
-                );
-            }
-        }
+        self.etw_disk_requested = enabled;
+        self.reconcile_etw_providers();
+    }
+
+    fn is_per_process_disk_physical(&self) -> bool {
+        self.etw_io.is_disk_active()
     }
 
     fn set_per_process_gpu_enabled(&mut self, enabled: bool) {
@@ -635,8 +715,12 @@ impl FastSystemSampler for WindowsFastSampler {
         self.window_titles.shrink_to_fit();
         self.power_info_buf.clear();
         self.power_info_buf.shrink_to_fit();
-        self.etw_totals_scratch.clear();
-        self.etw_totals_scratch.shrink_to_fit();
+        self.etw_net_totals_scratch.clear();
+        self.etw_net_totals_scratch.shrink_to_fit();
+        self.etw_disk_totals_scratch.clear();
+        self.etw_disk_totals_scratch.shrink_to_fit();
+        self.tid_to_pid_scratch.clear();
+        self.tid_to_pid_scratch.shrink_to_fit();
     }
 }
 
@@ -754,4 +838,31 @@ fn is_windows_system_process(pid: u32, session_id: u32, image_name: &str) -> boo
     WINDOWS_IMAGES
         .iter()
         .any(|known| image_name.eq_ignore_ascii_case(known))
+}
+
+#[cfg(test)]
+mod suspended_tests {
+    use super::*;
+
+    #[test]
+    fn is_thread_suspended_matches_suspended_and_wr_suspended_only() {
+        assert!(is_thread_suspended(
+            THREAD_STATE_WAITING,
+            WAIT_REASON_SUSPENDED
+        ));
+        assert!(is_thread_suspended(
+            THREAD_STATE_WAITING,
+            WAIT_REASON_WR_SUSPENDED
+        ));
+        // Non-waiting thread state must never be treated as suspended.
+        assert!(!is_thread_suspended(2, WAIT_REASON_SUSPENDED));
+        assert!(!is_thread_suspended(1, WAIT_REASON_WR_SUSPENDED));
+        // Normal scheduler / lock waits (UserRequest=6, WrQueue=15, WrResource=27, WrAlertByThreadId=37).
+        for wait_reason in [0, 4, 6, 15, 27, 37, 42] {
+            assert!(
+                !is_thread_suspended(THREAD_STATE_WAITING, wait_reason),
+                "wait_reason {wait_reason} must not be classified as suspended"
+            );
+        }
+    }
 }

@@ -467,18 +467,26 @@ fn headless_windows_engineering_budget_verification() {
         "time-to-first-snapshot exceeded budget ({first_snap_elapsed:?} >= {cold_ceiling:?})"
     );
 
-    // 3. Verify self process thread count delta caused by EngineCoordinator is strictly <= 3
-    //    (1 fast-lane thread + <= 2 slow-lane bulkhead workers).
+    // 3. Verify self process thread count delta caused by EngineCoordinator is strictly bounded:
+    //    <= 3 threads when non-elevated (1 fast-lane + <= 2 slow-lane bulkhead workers), or
+    //    <= 4 threads when elevated with the shared real-time ETW physical disk consumer active.
     let (threads_after_init, _, pws_bytes) =
         sample_self_metrics(&mut probe_sampler, &mut probe_scratch, my_pid);
     let thread_delta = threads_after_init.saturating_sub(threads_before);
+    let max_engine_threads = if snap0.processes.disk_io_is_physical {
+        4
+    } else {
+        3
+    };
     eprintln!(
-        "[budget] OS threads: before={threads_before}, after_init={threads_after_init}, delta={thread_delta}, private_ws={:.2} MB",
+        "[budget] OS threads: before={threads_before}, after_init={threads_after_init}, delta={thread_delta}, max={max_engine_threads}, disk_etw={}, private_ws={:.2} MB",
+        snap0.processes.disk_io_is_physical,
         pws_bytes as f64 / (1024.0 * 1024.0)
     );
     assert!(
-        thread_delta <= 3,
-        "EngineCoordinator must spawn at most 3 background threads (before={threads_before}, after={threads_after_init}, delta={thread_delta})"
+        thread_delta <= max_engine_threads,
+        "EngineCoordinator must spawn at most {max_engine_threads} background threads (before={threads_before}, after={threads_after_init}, delta={thread_delta}, disk_etw={})",
+        snap0.processes.disk_io_is_physical
     );
 
     // 4. Measure steady-state headless 1s-cadence CPU% after initial cold-cache warmup.

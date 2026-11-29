@@ -2135,3 +2135,300 @@ fn details_arch_rank_orders_all_architectures_including_arm64ec() {
     let ranks: Vec<u8> = ordered.into_iter().map(arch_rank).collect();
     assert_eq!(ranks, vec![0, 1, 2, 3, 4]);
 }
+
+#[test]
+fn windows_grouped_keeps_detached_same_exe_workers_in_background() {
+    let mut engine = ProjectionEngine::with_platform(PlatformProfile::WINDOWS);
+    let mib = 1024 * 1024;
+    let mut s = ProcessSampleScratch::<()>::new();
+    s.perf.logical_cpu_count = 4;
+    s.perf.mem_total_bytes = 2_000 * mib;
+
+    // Shell launcher.
+    make_detailed_sample(
+        &mut s,
+        100,
+        10,
+        0,
+        1,
+        "explorer.exe",
+        ProcessCategory::App,
+        ProcessStatusFlags::empty(),
+        0,
+        50 * mib,
+        0,
+    );
+    // Main Electron GUI App + 2 direct children + 1 nested grandchild + 1 orphan helper (exited PPID) = 5.
+    make_detailed_sample(
+        &mut s,
+        200,
+        100,
+        100,
+        1,
+        "Antigravity.exe",
+        ProcessCategory::App,
+        ProcessStatusFlags::empty(),
+        0,
+        100 * mib,
+        0,
+    );
+    make_detailed_sample(
+        &mut s,
+        201,
+        110,
+        200,
+        1,
+        "Antigravity.exe",
+        ProcessCategory::Background,
+        ProcessStatusFlags::empty(),
+        0,
+        40 * mib,
+        0,
+    );
+    make_detailed_sample(
+        &mut s,
+        202,
+        120,
+        200,
+        1,
+        "Antigravity.exe",
+        ProcessCategory::Background,
+        ProcessStatusFlags::empty(),
+        0,
+        30 * mib,
+        0,
+    );
+    // Nested same-exe grandchild (203 -> 201 -> 200) must still attach to App group.
+    make_detailed_sample(
+        &mut s,
+        203,
+        130,
+        201,
+        1,
+        "Antigravity.exe",
+        ProcessCategory::Background,
+        ProcessStatusFlags::empty(),
+        0,
+        20 * mib,
+        0,
+    );
+    // Orphaned same-exe helper (exited parent 9999) must still attach to App group.
+    make_detailed_sample(
+        &mut s,
+        204,
+        140,
+        9999,
+        1,
+        "Antigravity.exe",
+        ProcessCategory::Background,
+        ProcessStatusFlags::empty(),
+        0,
+        10 * mib,
+        0,
+    );
+
+    // Detached worker #1: spawned by `cmd.exe` whose parent is `language_server.exe -> Antigravity.exe (200)`.
+    make_detailed_sample(
+        &mut s,
+        300,
+        150,
+        200,
+        1,
+        "language_server.exe",
+        ProcessCategory::Background,
+        ProcessStatusFlags::empty(),
+        0,
+        80 * mib,
+        0,
+    );
+    make_detailed_sample(
+        &mut s,
+        301,
+        160,
+        300,
+        1,
+        "cmd.exe",
+        ProcessCategory::Background,
+        ProcessStatusFlags::empty(),
+        0,
+        2 * mib,
+        0,
+    );
+    make_detailed_sample(
+        &mut s,
+        302,
+        170,
+        301,
+        1,
+        "Antigravity.exe",
+        ProcessCategory::Background,
+        ProcessStatusFlags::empty(),
+        0,
+        15 * mib,
+        0,
+    );
+
+    // Detached worker #2: spawned by an unrelated `cmd.exe` (exited parent).
+    make_detailed_sample(
+        &mut s,
+        401,
+        180,
+        8888,
+        1,
+        "cmd.exe",
+        ProcessCategory::Background,
+        ProcessStatusFlags::empty(),
+        0,
+        2 * mib,
+        0,
+    );
+    make_detailed_sample(
+        &mut s,
+        402,
+        190,
+        401,
+        1,
+        "Antigravity.exe",
+        ProcessCategory::Background,
+        ProcessStatusFlags::empty(),
+        0,
+        12 * mib,
+        0,
+    );
+
+    engine.ingest_process_sample(Timestamp100Ns::new(100_000_000), &s, 4);
+
+    let cold = ColdMetaCache::new();
+    let cfg = ViewProjectionConfig {
+        process_view_mode: ProcessViewMode::Grouped,
+        process_sort_column: ProcessSortColumn::Memory,
+        process_sort_direction: SortDirection::Descending,
+        ..ViewProjectionConfig::default()
+    };
+
+    let slice = engine.project_processes(&cfg, &cold, 1);
+
+    // Apps section: Antigravity (5) [200..=204, 200 MiB total] + explorer.exe (50 MiB).
+    assert_eq!(
+        slice.rows[0].kind,
+        ProcessRowKind::SectionHeader {
+            category: ProcessCategory::App,
+            count: 2,
+        }
+    );
+    let ag_app = &slice.rows[1];
+    assert_eq!(ag_app.name.as_ref(), "Antigravity.exe");
+    assert_eq!(ag_app.child_count, 5);
+    assert_eq!(ag_app.memory_bytes, 200 * mib);
+
+    // Background section MUST retain both detached Antigravity.exe workers (PIDs 302 and 402).
+    let bg_start = slice
+        .rows
+        .iter()
+        .position(|r| {
+            matches!(
+                r.kind,
+                ProcessRowKind::SectionHeader {
+                    category: ProcessCategory::Background,
+                    ..
+                }
+            )
+        })
+        .expect("Background section must exist");
+    let detached_ag_pids: Vec<u32> = slice.rows[bg_start + 1..]
+        .iter()
+        .filter(|r| r.name.as_ref() == "Antigravity.exe")
+        .map(|r| r.key.pid)
+        .collect();
+    assert_eq!(detached_ag_pids, vec![302, 402]);
+}
+
+#[test]
+fn set_disk_io_is_physical_propagates_flag_and_resets_disk_delta_baseline() {
+    let mut engine = ProjectionEngine::with_platform(PlatformProfile::WINDOWS);
+    let mib = 1024 * 1024;
+    let cold = ColdMetaCache::new();
+    let cfg = ViewProjectionConfig::default();
+
+    let mut s = ProcessSampleScratch::<()>::new();
+    s.perf.logical_cpu_count = 4;
+    s.perf.mem_total_bytes = 2_000 * mib;
+
+    // Tick 0: elevated physical ETW disk baseline = 10_000 bytes.
+    engine.set_disk_io_is_physical(true);
+    make_detailed_sample(
+        &mut s,
+        500,
+        100,
+        0,
+        1,
+        "app.exe",
+        ProcessCategory::App,
+        ProcessStatusFlags::empty(),
+        0,
+        50 * mib,
+        10_000,
+    );
+    engine.ingest_process_sample(Timestamp100Ns::new(100_000_000), &s, 4);
+    let slice0 = engine.project_processes(&cfg, &cold, 1);
+    assert!(slice0.disk_io_is_physical);
+
+    // Switch to non-elevated fallback counters (500 MiB cumulative ReadTransferCount):
+    // baseline reset MUST suppress any one-tick spike on the transition tick!
+    engine.set_disk_io_is_physical(false);
+    s.clear();
+    s.perf.logical_cpu_count = 4;
+    s.perf.mem_total_bytes = 2_000 * mib;
+    make_detailed_sample(
+        &mut s,
+        500,
+        100,
+        0,
+        1,
+        "app.exe",
+        ProcessCategory::App,
+        ProcessStatusFlags::empty(),
+        0,
+        50 * mib,
+        500 * mib,
+    );
+    engine.ingest_process_sample(Timestamp100Ns::new(110_000_000), &s, 4);
+    let slice1 = engine.project_processes(&cfg, &cold, 2);
+    assert!(!slice1.disk_io_is_physical);
+    let row1 = slice1
+        .rows
+        .iter()
+        .find(|r| r.key.pid == 500)
+        .expect("app row present");
+    assert_eq!(
+        row1.disk_bytes_per_sec, 0,
+        "transition between ETW and fallback disk counters must not spike"
+    );
+
+    // Subsequent tick in the same mode computes exact normal delta (+2 MiB over 1 s = 2 MiB/s).
+    s.clear();
+    s.perf.logical_cpu_count = 4;
+    s.perf.mem_total_bytes = 2_000 * mib;
+    make_detailed_sample(
+        &mut s,
+        500,
+        100,
+        0,
+        1,
+        "app.exe",
+        ProcessCategory::App,
+        ProcessStatusFlags::empty(),
+        0,
+        50 * mib,
+        502 * mib,
+    );
+    engine.ingest_process_sample(Timestamp100Ns::new(120_000_000), &s, 4);
+    let slice2 = engine.project_processes(&cfg, &cold, 3);
+    assert!(!slice2.disk_io_is_physical);
+    let row2 = slice2
+        .rows
+        .iter()
+        .find(|r| r.key.pid == 500)
+        .expect("app row present");
+    assert_eq!(row2.disk_bytes_per_sec, 2 * mib);
+}

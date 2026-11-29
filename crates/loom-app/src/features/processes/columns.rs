@@ -83,7 +83,7 @@ impl ProcessColumn {
             ColumnSpec::new(Self::Status, 80.0, 56.0, 200.0),
             ColumnSpec::new(Self::Cpu, 82.0, 60.0, 180.0),
             ColumnSpec::new(Self::Memory, 96.0, 68.0, 220.0),
-            ColumnSpec::new(Self::Disk, 90.0, 68.0, 220.0),
+            ColumnSpec::new(Self::Disk, 104.0, 68.0, 220.0),
             ColumnSpec::new(Self::Network, 92.0, 68.0, 220.0),
             ColumnSpec::new(Self::Gpu, 78.0, 60.0, 180.0),
             ColumnSpec::new(Self::Publisher, 176.0, 88.0, 480.0),
@@ -194,6 +194,8 @@ pub(super) fn build_process_row_div(
 /// per-frame `i18n::tr` lookups.
 pub(super) struct ProcessesLocaleCache {
     col_labels: [SharedString; 12],
+    pub(super) col_disk_io: SharedString,
+    pub(super) col_disk_io_tooltip: SharedString,
     pub(super) sort_paused_tooltip: SharedString,
     pub(super) status_labels: StatusLabels,
     pub(super) status_elevated: SharedString,
@@ -223,6 +225,8 @@ impl ProcessesLocaleCache {
                 ProcessColumn::Publisher.label().into(),
                 ProcessColumn::CommandLine.label().into(),
             ],
+            col_disk_io: i18n::tr("processes.col_disk_io").into(),
+            col_disk_io_tooltip: i18n::tr("processes.col_disk_io_tooltip").into(),
             sort_paused_tooltip: i18n::tr("proc_ux_sort_paused_tooltip").into(),
             status_labels: StatusLabels::new(
                 i18n::tr("processes.status_efficiency"),
@@ -288,6 +292,7 @@ pub(super) fn compute_processes_viewport_fingerprint(
     h.write_u8(mem_mode as u8);
     h.write_u8(disk_mode as u8);
     h.write_u8(net_mode as u8);
+    h.write_bool(slice.disk_io_is_physical);
     h.write_usize(start);
     h.write_usize(end);
     h.write_u64(cols_mask);
@@ -315,7 +320,16 @@ pub(super) fn compute_processes_viewport_fingerprint(
                     }
                     match spec.id {
                         ProcessColumn::Name => {
-                            h.write_str(&row.display_name);
+                            let label = if row.depth > 0 && !row.is_group_header {
+                                row.window_title
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(&row.display_name)
+                            } else {
+                                &row.display_name
+                            };
+                            h.write_str(label);
                             h.write_u32(row.child_count);
                             h.write_u8(row.webview2_role.map_or(u8::MAX, |r| r as u8));
                             if let Some(icon) = row.icon.as_ref() {
