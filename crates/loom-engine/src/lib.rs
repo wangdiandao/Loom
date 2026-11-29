@@ -45,4 +45,4 @@ pub use query::{
 pub use slow_lane::{CachedProcessMeta, CircuitBreaker, ColdMetaCache, normalize_exe_path_key};
 pub use tree::{ProcessTree, collect_bottom_up_kill_order};
 pub use wake::{NextSnapshotWake, SnapshotWakeSignal};
-pub use webview2::{WebView2Parsed, classify_webview2, is_webview2_image};
+pub use webview2::{extract_webview2_host_exe, is_webview2_image};

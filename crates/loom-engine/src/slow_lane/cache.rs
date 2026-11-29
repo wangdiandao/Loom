@@ -5,10 +5,10 @@ use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::sync::Arc;
 
-use loom_types::{ExeStaticAsset, ProcessColdMeta, ProcessKey, UacVirtualization, WebView2Role};
+use loom_types::{ExeStaticAsset, ProcessColdMeta, ProcessKey, UacVirtualization};
 
 use crate::tree::FastBuildHasher;
-use crate::webview2::{classify_webview2, is_webview2_image};
+use crate::webview2::{extract_webview2_host_exe, is_webview2_image};
 
 /// Maximum number of path-deduplicated static assets retained in Level-2 cache.
 const MAX_ASSET_CACHE_ENTRIES: usize = 4_096;
@@ -38,15 +38,13 @@ pub fn normalize_exe_path_key(path: &str) -> Arc<str> {
 
 /// Cached Level-1 per-process cold metadata paired with precomputed derived fields.
 ///
-/// Precomputing [`Self::webview2_role`], [`Self::webview2_host_exe`], and
-/// [`Self::user_name_short`] on insertion eliminates repeated command-line scanning
-/// and domain-prefix parsing during fast-lane projection ticks.
+/// Precomputing [`Self::webview2_host_exe`] and [`Self::user_name_short`] on insertion
+/// eliminates repeated command-line scanning and domain-prefix parsing during fast-lane
+/// projection ticks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedProcessMeta {
     /// Underlying per-process cold metadata resolved on the slow lane.
     pub meta: Arc<ProcessColdMeta>,
-    /// Precomputed WebView2 subprocess role when this process is `msedgewebview2.exe`.
-    pub webview2_role: Option<WebView2Role>,
     /// Precomputed WebView2 host executable filename from `--webview-exe-name=`, if present.
     pub webview2_host_exe: Option<Arc<str>>,
     /// Precomputed short user account name with any leading `DOMAIN\` or `HOST\` prefix stripped.
@@ -55,11 +53,10 @@ pub struct CachedProcessMeta {
 
 impl CachedProcessMeta {
     fn from_meta(meta: Arc<ProcessColdMeta>) -> Self {
-        let (webview2_role, webview2_host_exe) = precompute_webview2_fields(&meta);
+        let webview2_host_exe = precompute_webview2_host_exe(&meta);
         let user_name_short = meta.user_name.as_ref().and_then(strip_user_domain_prefix);
         Self {
             meta,
-            webview2_role,
             webview2_host_exe,
             user_name_short,
         }
@@ -94,7 +91,7 @@ fn extract_cmdline_argv0(cmd: &str) -> &str {
     }
 }
 
-fn precompute_webview2_fields(meta: &ProcessColdMeta) -> (Option<WebView2Role>, Option<Arc<str>>) {
+fn precompute_webview2_host_exe(meta: &ProcessColdMeta) -> Option<Arc<str>> {
     let is_wv2 =
         meta.exe_path
             .as_deref()
@@ -103,15 +100,10 @@ fn precompute_webview2_fields(meta: &ProcessColdMeta) -> (Option<WebView2Role>, 
                 is_webview2_image(extract_exe_basename(extract_cmdline_argv0(cmd)))
             });
     if !is_wv2 {
-        return (None, None);
+        return None;
     }
-    match classify_webview2("msedgewebview2.exe", meta.command_line.as_deref()) {
-        Some(parsed) => (
-            Some(parsed.role),
-            parsed.host_exe_name.map(Arc::<str>::from),
-        ),
-        None => (None, None),
-    }
+    extract_webview2_host_exe("msedgewebview2.exe", meta.command_line.as_deref())
+        .map(Arc::<str>::from)
 }
 
 fn strip_user_domain_prefix(raw: &Arc<str>) -> Option<Arc<str>> {
@@ -177,12 +169,6 @@ impl ColdMetaCache {
             return None;
         }
         self.proc_meta.get(&key).map(|slot| &slot.entry)
-    }
-
-    /// Returns the precomputed [`WebView2Role`] for `key`, if classified on insertion.
-    #[inline]
-    pub fn webview2_role(&self, key: ProcessKey) -> Option<WebView2Role> {
-        self.get_entry(key).and_then(|entry| entry.webview2_role)
     }
 
     /// Returns the precomputed WebView2 host executable name for `key`, if extracted on insertion.
@@ -278,8 +264,8 @@ impl ColdMetaCache {
 
     /// Inserts resolved [`ProcessColdMeta`] into Level 1 and reconciles Level 2.
     ///
-    /// Precomputes [`CachedProcessMeta::webview2_role`], [`CachedProcessMeta::webview2_host_exe`],
-    /// and [`CachedProcessMeta::user_name_short`] once at insertion time.
+    /// Precomputes [`CachedProcessMeta::webview2_host_exe`] and
+    /// [`CachedProcessMeta::user_name_short`] once at insertion time.
     ///
     /// Returns `Some((raw_exe_path, normalized_cache_key))` when the executable's
     /// static asset is not yet present in Level 2 and should be probed.

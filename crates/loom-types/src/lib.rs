@@ -35,7 +35,7 @@ pub use prefs::{
 pub use process::{
     CpuAffinityMask, ExeIconRgba, ExeStaticAsset, LeakKind, LeakWarning, ProcessArch,
     ProcessCategory, ProcessColdMeta, ProcessHotSample, ProcessKey, ProcessPriority,
-    ProcessStatusFlags, UacVirtualization, WebView2Role,
+    ProcessStatusFlags, UacVirtualization,
 };
 pub use snapshot::{
     AppHistoryRecord, AppHistorySlice, AppSnapshot, DetailsRowProjection, DetailsTableSlice,

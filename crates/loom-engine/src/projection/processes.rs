@@ -22,7 +22,6 @@ use crate::leaks::LeakDetector;
 use crate::query::ParsedQuery;
 use crate::slow_lane::ColdMetaCache;
 use crate::tree::ProcessTree;
-use crate::webview2::{classify_webview2, is_webview2_image};
 
 impl ProjectionEngine {
     /// Builds a pre-sorted, pre-filtered [`ProcessTableSlice`].
@@ -488,15 +487,6 @@ pub(super) fn build_process_row_from_parts(
         compute_throughput_permille(proc.disk_bytes_per_sec, total_disk_bytes_per_sec);
     let net_permille = compute_throughput_permille(proc.net_bytes_per_sec, total_net_bytes_per_sec);
     let parent_key = latest_tree.parent_index(idx).map(|p| latest_tree.key_at(p));
-    let webview2_role = if is_webview2_image(&proc.name) {
-        cold_entry.and_then(|e| e.webview2_role).or_else(|| {
-            cold.filter(|m| m.exe_path.is_none())
-                .and_then(|m| classify_webview2(&proc.name, m.command_line.as_deref()))
-                .map(|parsed| parsed.role)
-        })
-    } else {
-        None
-    };
     let leak_warning = leak_detector.warning_for(
         proc.key,
         &proc.name,
@@ -533,7 +523,6 @@ pub(super) fn build_process_row_from_parts(
         gpu_dedicated_bytes: proc.gpu_dedicated_bytes,
         parent_key,
         leak_warning,
-        webview2_role,
     }
 }
 
@@ -693,6 +682,5 @@ pub(super) fn section_header_row(category: ProcessCategory, count: usize) -> Pro
         gpu_dedicated_bytes: 0,
         parent_key: None,
         leak_warning: None,
-        webview2_role: None,
     }
 }

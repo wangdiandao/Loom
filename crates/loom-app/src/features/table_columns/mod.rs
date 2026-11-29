@@ -36,11 +36,10 @@ pub(crate) use type_to_search::{
 pub(crate) use viewport::{FnvHasher64, ScrollBurstCoalescer};
 pub(crate) use widgets::{
     DataTablePane, OrderFreezeState, SortPausedBadge, ToolbarActionButton, ToolbarActionStyle,
-    WebView2RoleLabels, expand_chevron_button, leak_warning_badge_with_prefix,
-    render_ime_preedit_badge, render_metric_cell, render_mono_numeric_cell,
-    render_mono_preview_cell, render_mono_text_cell, render_table_empty_state,
-    render_table_header_row, render_table_th_cell, render_table_th_cell_with_tooltip,
-    render_text_cell, webview2_role_badge,
+    expand_chevron_button, leak_warning_badge_with_prefix, render_ime_preedit_badge,
+    render_metric_cell, render_mono_numeric_cell, render_mono_preview_cell, render_mono_text_cell,
+    render_table_empty_state, render_table_header_row, render_table_th_cell,
+    render_table_th_cell_with_tooltip, render_text_cell,
 };
 
 // Preserved crate-internal re-exports for compatibility with sibling feature modules and tests.
@@ -59,5 +58,4 @@ pub(crate) use viewport::{DEFAULT_MAX_DEFER_WINDOW, DEFAULT_SCROLL_QUIET_WINDOW}
 #[allow(unused_imports)]
 pub(crate) use widgets::{
     ToolbarActionClick, leak_warning_badge, should_attach_cell_tooltip, sort_paused_indicator,
-    webview2_role_label,
 };

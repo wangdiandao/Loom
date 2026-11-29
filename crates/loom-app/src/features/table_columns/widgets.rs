@@ -17,7 +17,7 @@ use gpui_kit::{
     IntoElement, MouseButton, ParentElement as _, Pixels, Render, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
-use loom_types::{LeakWarning, ProcessKey, WebView2Role};
+use loom_types::{LeakWarning, ProcessKey};
 use loom_ui_kit::{CachedSemanticColors, DEFAULT_CELL_PREVIEW_CHARS, MetricDisplay, RowTextCache};
 
 use crate::i18n;
@@ -382,82 +382,6 @@ pub(crate) fn expand_chevron_button(
             .xsmall()
             .text_color(muted_fg),
         )
-}
-
-/// Returns the localized role label for a [`WebView2Role`].
-pub(crate) fn webview2_role_label(role: WebView2Role) -> String {
-    match role {
-        WebView2Role::Browser => i18n::tr("webview2_role_browser"),
-        WebView2Role::Renderer => i18n::tr("webview2_role_renderer"),
-        WebView2Role::Gpu => i18n::tr("webview2_role_gpu"),
-        WebView2Role::Network => i18n::tr("webview2_role_network"),
-        WebView2Role::Storage => i18n::tr("webview2_role_storage"),
-        WebView2Role::Audio => i18n::tr("webview2_role_audio"),
-        WebView2Role::Utility => i18n::tr("webview2_role_utility"),
-        WebView2Role::Crashpad => i18n::tr("webview2_role_crashpad"),
-    }
-}
-
-/// Pre-cached localized labels for all [`WebView2Role`] variants, shared by
-/// Processes and Details locale caches to avoid per-frame `i18n::tr` calls.
-pub(crate) struct WebView2RoleLabels {
-    browser: SharedString,
-    renderer: SharedString,
-    gpu: SharedString,
-    network: SharedString,
-    storage: SharedString,
-    audio: SharedString,
-    utility: SharedString,
-    crashpad: SharedString,
-}
-
-impl WebView2RoleLabels {
-    /// Builds a fresh cache for the currently active locale.
-    pub(crate) fn build() -> Self {
-        Self {
-            browser: webview2_role_label(WebView2Role::Browser).into(),
-            renderer: webview2_role_label(WebView2Role::Renderer).into(),
-            gpu: webview2_role_label(WebView2Role::Gpu).into(),
-            network: webview2_role_label(WebView2Role::Network).into(),
-            storage: webview2_role_label(WebView2Role::Storage).into(),
-            audio: webview2_role_label(WebView2Role::Audio).into(),
-            utility: webview2_role_label(WebView2Role::Utility).into(),
-            crashpad: webview2_role_label(WebView2Role::Crashpad).into(),
-        }
-    }
-
-    /// Returns the cached [`SharedString`] label for `role`.
-    #[inline]
-    pub(crate) fn get(&self, role: WebView2Role) -> SharedString {
-        match role {
-            WebView2Role::Browser => self.browser.clone(),
-            WebView2Role::Renderer => self.renderer.clone(),
-            WebView2Role::Gpu => self.gpu.clone(),
-            WebView2Role::Network => self.network.clone(),
-            WebView2Role::Storage => self.storage.clone(),
-            WebView2Role::Audio => self.audio.clone(),
-            WebView2Role::Utility => self.utility.clone(),
-            WebView2Role::Crashpad => self.crashpad.clone(),
-        }
-    }
-}
-
-/// Renders a subtle compact tag identifying a `msedgewebview2.exe` subprocess role.
-pub(crate) fn webview2_role_badge(
-    label: SharedString,
-    muted_bg: Hsla,
-    muted_fg: Hsla,
-    radius: Pixels,
-) -> impl IntoElement {
-    div()
-        .flex_shrink_0()
-        .px_1p5()
-        .py_0p5()
-        .rounded(radius)
-        .bg(muted_bg.opacity(0.75))
-        .text_size(px(10.0))
-        .text_color(muted_fg)
-        .child(label)
 }
 
 /// Renders an amber resource-leak warning icon badge with an informative hover tooltip.

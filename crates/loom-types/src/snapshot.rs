@@ -9,7 +9,6 @@ use crate::{
     LeakWarning, PerformanceSlice, PlatformProfile, ProcessArch, ProcessCategory, ProcessKey,
     ProcessPriority, ProcessSortColumn, ProcessStatusFlags, ProcessViewMode, ServicesSortColumn,
     SortDirection, StartupSortColumn, Timestamp100Ns, UacVirtualization, UsersSortColumn,
-    WebView2Role,
 };
 
 /// On-demand monitoring domains gated by RAII `MonitorLease` reference counts.
@@ -157,8 +156,6 @@ pub struct ProcessRowProjection {
     pub parent_key: Option<ProcessKey>,
     /// Optional advisory resource-leak warning attached to this process.
     pub leak_warning: Option<LeakWarning>,
-    /// Optional identified WebView2 subprocess role when this process is `msedgewebview2.exe`.
-    pub webview2_role: Option<WebView2Role>,
 }
 
 /// Pre-computed row projection for O(1) virtualized rendering in the Details table.
@@ -220,8 +217,6 @@ pub struct DetailsRowProjection {
     pub command_line: Option<Arc<str>>,
     /// Optional advisory resource-leak warning attached to this process.
     pub leak_warning: Option<LeakWarning>,
-    /// Optional identified WebView2 subprocess role when this process is `msedgewebview2.exe`.
-    pub webview2_role: Option<WebView2Role>,
 }
 
 /// Published snapshot slice for the Processes view.

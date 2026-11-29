@@ -372,25 +372,3 @@ pub struct LeakWarning {
     /// Baseline metric value recorded when observation started.
     pub baseline_value: u64,
 }
-
-/// Identified subprocess role for Microsoft Edge WebView2 (`msedgewebview2.exe`) instances.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum WebView2Role {
-    /// Root browser / host controller process.
-    #[default]
-    Browser,
-    /// Web content renderer subprocess.
-    Renderer,
-    /// GPU acceleration and compositing subprocess.
-    Gpu,
-    /// Network service subprocess.
-    Network,
-    /// Storage service subprocess.
-    Storage,
-    /// Audio service subprocess.
-    Audio,
-    /// Generic sandboxed utility subprocess.
-    Utility,
-    /// Crashpad crash-reporting handler subprocess.
-    Crashpad,
-}

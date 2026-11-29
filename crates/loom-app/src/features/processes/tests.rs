@@ -253,7 +253,6 @@ fn processes_view_hover_freeze_ime_search_copy_export_and_diagnostics(cx: &mut T
     use loom_pal::{NativeBackend, PlatformBackend as _};
     use loom_types::{
         LeakKind, LeakWarning, ProcessRowProjection, ProcessStatusFlags, ProcessTableSlice,
-        WebView2Role,
     };
 
     use crate::bridge::UiStore;
@@ -331,7 +330,6 @@ fn processes_view_hover_freeze_ime_search_copy_export_and_diagnostics(cx: &mut T
                 gpu_dedicated_bytes: 0,
                 parent_key: None,
                 leak_warning: None,
-                webview2_role: None,
             },
             ProcessRowProjection {
                 kind: ProcessRowKind::Process,
@@ -366,7 +364,6 @@ fn processes_view_hover_freeze_ime_search_copy_export_and_diagnostics(cx: &mut T
                     current_value: 1600,
                     baseline_value: 1000,
                 }),
-                webview2_role: Some(WebView2Role::Renderer),
             },
             ProcessRowProjection {
                 kind: ProcessRowKind::Process,
@@ -396,7 +393,6 @@ fn processes_view_hover_freeze_ime_search_copy_export_and_diagnostics(cx: &mut T
                 gpu_dedicated_bytes: 0,
                 parent_key: None,
                 leak_warning: None,
-                webview2_role: None,
             },
         ],
         ..Default::default()
@@ -535,7 +531,6 @@ fn processes_viewport_fingerprint_detects_visible_changes_and_ignores_offscreen_
         gpu_dedicated_bytes: 0,
         parent_key: None,
         leak_warning: None,
-        webview2_role: None,
     };
 
     let layout = TableColumnLayout::new(ProcessColumn::default_specs());
@@ -730,7 +725,6 @@ fn processes_view_right_click_column_coord_long_cmdline_cap_and_viewport_dirty_s
                 gpu_dedicated_bytes: 0,
                 parent_key: None,
                 leak_warning: None,
-                webview2_role: None,
             })
             .collect()
     };
@@ -1026,7 +1020,6 @@ fn processes_view_expanded_group_header_and_leader_render_and_anchor_independent
             current_value: 2000,
             baseline_value: 1000,
         }),
-        webview2_role: None,
     };
 
     let section_header = ProcessRowProjection {
@@ -1060,7 +1053,6 @@ fn processes_view_expanded_group_header_and_leader_render_and_anchor_independent
         gpu_dedicated_bytes: 0,
         parent_key: None,
         leak_warning: None,
-        webview2_role: None,
     };
 
     let expanded_slice = Arc::new(ProcessTableSlice {

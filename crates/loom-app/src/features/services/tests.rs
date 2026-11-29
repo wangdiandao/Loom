@@ -214,7 +214,6 @@ fn resolve_process_key_by_pid_finds_live_process_row() {
             gpu_dedicated_bytes: 0,
             parent_key: None,
             leak_warning: None,
-            webview2_role: None,
         });
 
     assert_eq!(

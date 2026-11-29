@@ -19,7 +19,6 @@ use crate::leaks::LeakDetector;
 use crate::query::ParsedQuery;
 use crate::slow_lane::ColdMetaCache;
 use crate::tree::ProcessTree;
-use crate::webview2::{classify_webview2, is_webview2_image};
 
 impl ProjectionEngine {
     /// Builds a pre-sorted, pre-filtered [`DetailsTableSlice`].
@@ -416,15 +415,6 @@ fn build_details_row_from_parts(
     let status = effective_status_with_entry(proc, cold_entry, cold_cache);
     let exe_path = cold.and_then(|m| m.exe_path.clone());
     let command_line = cold.and_then(|m| m.command_line.clone());
-    let webview2_role = if is_webview2_image(&proc.name) {
-        cold_entry.and_then(|e| e.webview2_role).or_else(|| {
-            cold.filter(|m| m.exe_path.is_none())
-                .and_then(|m| classify_webview2(&proc.name, m.command_line.as_deref()))
-                .map(|parsed| parsed.role)
-        })
-    } else {
-        None
-    };
     let leak_warning = leak_detector.warning_for(
         proc.key,
         &proc.name,
@@ -462,6 +452,5 @@ fn build_details_row_from_parts(
         exe_path,
         command_line,
         leak_warning,
-        webview2_role,
     }
 }

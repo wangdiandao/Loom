@@ -6,16 +6,14 @@ use std::ops::Range;
 use gpui_kit::{Div, Hsla, InteractiveElement as _, SharedString, Stateful, Styled as _, div};
 use loom_types::{
     PlatformProfile, ProcessCategory, ProcessKey, ProcessRowKind, ProcessRowProjection,
-    ProcessSortColumn, ProcessTableSlice, ResourceDisplayMode, WebView2Role,
+    ProcessSortColumn, ProcessTableSlice, ResourceDisplayMode,
 };
 use loom_ui_kit::{
     HeatmapLevel, StatusLabels, quantize_bytes_display, quantize_net_bps_display,
     quantize_rate_bps_display,
 };
 
-use crate::features::table_columns::{
-    ColumnKey, ColumnSpec, FnvHasher64, TableColumnLayout, WebView2RoleLabels,
-};
+use crate::features::table_columns::{ColumnKey, ColumnSpec, FnvHasher64, TableColumnLayout};
 use crate::i18n;
 
 use super::state::stable_row_id;
@@ -205,7 +203,6 @@ pub(super) struct ProcessesLocaleCache {
     cat_background: SharedString,
     cat_system: SharedString,
     pub(super) empty_search: SharedString,
-    wv2: WebView2RoleLabels,
 }
 
 impl ProcessesLocaleCache {
@@ -241,7 +238,6 @@ impl ProcessesLocaleCache {
                 .into(),
             cat_system: i18n::process_category_label(ProcessCategory::System, platform).into(),
             empty_search: i18n::tr("processes.empty_search").into(),
-            wv2: WebView2RoleLabels::build(),
         }
     }
 
@@ -257,11 +253,6 @@ impl ProcessesLocaleCache {
             ProcessCategory::Background => self.cat_background.clone(),
             ProcessCategory::System => self.cat_system.clone(),
         }
-    }
-
-    #[inline]
-    pub(super) fn webview2_label(&self, role: WebView2Role) -> SharedString {
-        self.wv2.get(role)
     }
 }
 
@@ -331,7 +322,6 @@ pub(super) fn compute_processes_viewport_fingerprint(
                             };
                             h.write_str(label);
                             h.write_u32(row.child_count);
-                            h.write_u8(row.webview2_role.map_or(u8::MAX, |r| r as u8));
                             if let Some(icon) = row.icon.as_ref() {
                                 h.write_usize(icon.rgba.as_ptr() as usize);
                                 h.write_usize(icon.rgba.len());

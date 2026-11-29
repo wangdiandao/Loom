@@ -527,12 +527,3 @@ csv_export_open_location: "打开文件所在的位置"
 
 leak_warning_ignore_menu: "忽略此应用的泄漏警告"
 leak_warning_badge_prefix: "资源泄漏警告"
-
-webview2_role_browser: "WebView2 · 浏览器"
-webview2_role_renderer: "WebView2 · 渲染器"
-webview2_role_gpu: "WebView2 · GPU"
-webview2_role_network: "WebView2 · 网络"
-webview2_role_storage: "WebView2 · 存储"
-webview2_role_audio: "WebView2 · 音频"
-webview2_role_utility: "WebView2 · 实用工具"
-webview2_role_crashpad: "WebView2 · 崩溃报告"

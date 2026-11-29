@@ -24,9 +24,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use loom_types::{
-        ExeStaticAsset, ProcessArch, ProcessColdMeta, ProcessKey, UacVirtualization, WebView2Role,
-    };
+    use loom_types::{ExeStaticAsset, ProcessArch, ProcessColdMeta, ProcessKey, UacVirtualization};
 
     use super::*;
 
@@ -130,7 +128,7 @@ mod tests {
     }
 
     #[test]
-    fn cold_meta_cache_precomputes_webview2_role_host_exe_and_short_user_name() {
+    fn cold_meta_cache_precomputes_webview2_host_exe_and_short_user_name() {
         let mut cache = ColdMetaCache::new();
         let k_wv1 = ProcessKey::new(100, 10);
         let k_wv2 = ProcessKey::new(101, 20);
@@ -203,15 +201,12 @@ mod tests {
             asset: None,
         });
 
-        assert_eq!(cache.webview2_role(k_wv1), Some(WebView2Role::Renderer));
         assert_eq!(cache.webview2_host_exe(k_wv1), Some("Teams.exe"));
         assert_eq!(cache.user_name_short(k_wv1), Some("Alice"));
 
-        assert_eq!(cache.webview2_role(k_wv2), Some(WebView2Role::Gpu));
         assert_eq!(cache.webview2_host_exe(k_wv2), Some("My Cool App.exe"));
         assert_eq!(cache.user_name_short(k_wv2), Some("Bob"));
 
-        assert_eq!(cache.webview2_role(k_chrome), None);
         assert_eq!(cache.webview2_host_exe(k_chrome), None);
         assert_eq!(cache.user_name_short(k_chrome), Some("SYSTEM"));
         let chrome_entry = cache.get_entry(k_chrome).unwrap();
@@ -226,7 +221,7 @@ mod tests {
         // In-place updates (EcoQoS, UAC, asset backfill) preserve precomputed fields.
         cache.set_efficiency_mode(k_wv1, true);
         cache.set_uac_virtualization(k_wv1, true);
-        assert_eq!(cache.webview2_role(k_wv1), Some(WebView2Role::Renderer));
+        assert_eq!(cache.webview2_host_exe(k_wv1), Some("Teams.exe"));
         assert_eq!(cache.user_name_short(k_wv1), Some("Alice"));
     }
 }

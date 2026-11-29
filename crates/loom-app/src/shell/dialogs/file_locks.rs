@@ -741,7 +741,6 @@ mod tests {
                     gpu_dedicated_bytes: 0,
                     parent_key: None,
                     leak_warning: None,
-                    webview2_role: None,
                 }],
                 ..ProcessTableSlice::default()
             }),

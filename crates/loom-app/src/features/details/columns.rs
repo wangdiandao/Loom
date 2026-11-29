@@ -6,13 +6,11 @@ use std::ops::Range;
 use gpui_kit::SharedString;
 use loom_types::{
     CapabilityFlags, DetailsSortColumn, DetailsTableSlice, PlatformProfile, ProcessArch,
-    ProcessKey, ProcessPriority, ProcessStatusFlags, UacVirtualization, WebView2Role,
+    ProcessKey, ProcessPriority, ProcessStatusFlags, UacVirtualization,
 };
 use loom_ui_kit::{quantize_bytes_display, quantize_cpu_time_secs, quantize_signed_bytes_display};
 
-use crate::features::table_columns::{
-    ColumnKey, ColumnSpec, FnvHasher64, TableColumnLayout, WebView2RoleLabels,
-};
+use crate::features::table_columns::{ColumnKey, ColumnSpec, FnvHasher64, TableColumnLayout};
 use crate::i18n;
 
 use super::state::memory_heatmap_level;
@@ -285,7 +283,6 @@ pub(super) struct DetailsLocaleCache {
     uac_disabled: SharedString,
     uac_not_allowed: SharedString,
     uac_unknown: SharedString,
-    wv2: WebView2RoleLabels,
 }
 
 impl DetailsLocaleCache {
@@ -340,18 +337,12 @@ impl DetailsLocaleCache {
             uac_disabled: i18n::uac_virtualization_label(UacVirtualization::Disabled).into(),
             uac_not_allowed: i18n::uac_virtualization_label(UacVirtualization::NotAllowed).into(),
             uac_unknown: i18n::uac_virtualization_label(UacVirtualization::Unknown).into(),
-            wv2: WebView2RoleLabels::build(),
         }
     }
 
     #[inline]
     pub(super) fn column_label(&self, col: DetailsColumn) -> SharedString {
         self.col_labels[col as usize].clone()
-    }
-
-    #[inline]
-    pub(super) fn webview2_label(&self, role: WebView2Role) -> SharedString {
-        self.wv2.get(role)
     }
 
     #[inline]
@@ -439,7 +430,6 @@ pub(super) fn compute_details_viewport_fingerprint(
             match spec.id {
                 DetailsColumn::Name => {
                     h.write_str(&row.name);
-                    h.write_u8(row.webview2_role.map_or(u8::MAX, |r| r as u8));
                     if let Some(icon) = row.icon.as_ref() {
                         h.write_usize(icon.rgba.as_ptr() as usize);
                         h.write_usize(icon.rgba.len());

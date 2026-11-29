@@ -28,7 +28,7 @@ use loom_types::{
     ServiceRecord, ServiceState, ServicesSortColumn, SocketProtocol, SortDirection, StartupEntry,
     StartupImpact, StartupSortColumn, SystemPerfSample, Timestamp100Ns, TreeKillItem,
     TreeKillReport, UacVirtualization, UserSessionRecord, UserSessionState, UsersRowProjection,
-    UsersSortColumn, WaitChainNode, WebView2Role,
+    UsersSortColumn, WaitChainNode,
 };
 use parking_lot::Mutex;
 
