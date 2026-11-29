@@ -789,6 +789,8 @@ fn write_minidump_writes_mdmp_magic_and_pre_cancel_leaves_no_file() {
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::AtomicBool;
 
+    let _dbghelp_lock = crate::diagnostics::lock_dbghelp_for_test();
+
     struct ChildGuard(Option<Child>);
     impl Drop for ChildGuard {
         fn drop(&mut self) {
