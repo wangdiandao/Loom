@@ -639,6 +639,7 @@ fn open_protected_dir_dialog(message: String, window: &mut Window, cx: &mut App)
             .child(
                 h_flex()
                     .w_full()
+                    .min_w_0()
                     .items_start()
                     .gap_2p5()
                     .p_3()
@@ -647,11 +648,21 @@ fn open_protected_dir_dialog(message: String, window: &mut Window, cx: &mut App)
                     .border_1()
                     .border_color(warning.opacity(0.32))
                     .child(
-                        Icon::new(IconName::TriangleAlert)
-                            .small()
-                            .text_color(warning),
+                        div().flex_shrink_0().mt_0p5().child(
+                            Icon::new(IconName::TriangleAlert)
+                                .small()
+                                .text_color(warning),
+                        ),
                     )
-                    .child(div().flex_1().text_sm().text_color(fg).child(body_msg)),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_sm()
+                            .text_color(fg)
+                            .child(body_msg),
+                    ),
             )
             .on_ok(|_, _, _| true)
             .footer(
