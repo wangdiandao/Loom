@@ -348,6 +348,10 @@ impl FastSystemSampler for MockFastSampler {
         scratch
             .per_core_permille
             .extend((0..self.state.logical_cpus).map(|i| 100 + (i as u16) * 50));
+        scratch.per_core_kernel_permille.clear();
+        scratch
+            .per_core_kernel_permille
+            .extend((0..self.state.logical_cpus).map(|i| 40 + (i as u16) * 15));
         scratch.networks.clear();
         scratch.networks.push(NetAdapterSample {
             luid: 0x1001,

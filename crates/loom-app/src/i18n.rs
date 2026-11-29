@@ -1,9 +1,9 @@
 //! Localization helpers wrapping `rust-i18n` for live `zh-CN` / `en-US` switching.
 
 use loom_types::{
-    DiskMediaType, LanguagePreference, NetConnectionType, PlatformKind, PlatformProfile,
-    ProcessArch, ProcessCategory, ProcessPriority, RefreshSpeed, ServiceState, StartupImpact,
-    StartupPage, ThemePreference, UacVirtualization, UserSessionState,
+    DiskMediaType, LanguagePreference, NetConnectionType, PerformanceChartMode, PlatformKind,
+    PlatformProfile, ProcessArch, ProcessCategory, ProcessPriority, RefreshSpeed, ServiceState,
+    StartupImpact, StartupPage, ThemePreference, UacVirtualization, UserSessionState,
 };
 
 /// Applies `preference` to `rust-i18n`'s active global locale immediately.
@@ -54,6 +54,14 @@ pub(crate) fn theme_preference_label(theme: ThemePreference) -> String {
         ThemePreference::System => tr("settings.theme_system"),
         ThemePreference::Light => tr("settings.theme_light"),
         ThemePreference::Dark => tr("settings.theme_dark"),
+    }
+}
+
+/// Returns the localized label for a [`PerformanceChartMode`].
+pub(crate) fn performance_chart_mode_label(mode: PerformanceChartMode) -> String {
+    match mode {
+        PerformanceChartMode::Classic => tr("settings.perf_chart_mode_classic"),
+        PerformanceChartMode::Smooth => tr("settings.perf_chart_mode_smooth"),
     }
 }
 
@@ -386,8 +394,12 @@ mod tests {
         "settings.accent_follow_system_label",
         "settings.accent_custom_label",
         "settings.accent_picker_placeholder",
+        "settings.perf_chart_mode_label",
+        "settings.perf_chart_mode_classic",
+        "settings.perf_chart_mode_smooth",
         "settings.language_label",
         "settings.restart_as_admin",
+        "settings.protected_dir_dialog_title",
         "uac.title",
         "uac.message",
         "uac.action",

@@ -8,19 +8,24 @@ mod sections;
 #[cfg(test)]
 mod tests;
 
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
+use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{SelectEvent, SelectState};
-use gpui_kit::component::{StyledExt as _, WindowExt as _, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, Styled as _, Subscription, Task, Window, div, px,
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Styled as _, Subscription, Task, Window, div, px,
 };
 use loom_engine::{CommandOutcome, CommandSuccess, EngineCommand};
 use loom_types::{
-    AccentColorPreference, AdminStartupStatus, CapabilityFlags, LanguagePreference, RefreshSpeed,
-    StartupPage, TaskManagerReplacementState, TaskManagerReplacementStatus, ThemePreference,
+    AccentColorPreference, AdminStartupStatus, CapabilityFlags, LanguagePreference,
+    PerformanceChartMode, RefreshSpeed, StartupPage, TaskManagerReplacementState,
+    TaskManagerReplacementStatus, ThemePreference,
 };
 use loom_ui_kit::{hsla_to_rgb_u8, rgb_to_hsla};
 
@@ -30,9 +35,9 @@ use crate::i18n;
 use crate::shell::Route;
 
 use options::{
-    LANGUAGE_PREFS, REFRESH_SPEEDS, STARTUP_PAGES, SelectOption, THEME_PREFS,
-    global_hotkey_options, hotkey_index_of, index_of, language_options, refresh_speed_options,
-    startup_page_options, theme_options,
+    LANGUAGE_PREFS, PERF_CHART_MODES, REFRESH_SPEEDS, STARTUP_PAGES, SelectOption, THEME_PREFS,
+    global_hotkey_options, hotkey_index_of, index_of, language_options, perf_chart_mode_options,
+    refresh_speed_options, startup_page_options, theme_options,
 };
 use sections::{
     SettingsThemePalette, render_appearance_section, render_diagnostics_section,
@@ -49,6 +54,7 @@ pub(crate) struct SettingsView {
     theme_select: Entity<SelectState<Vec<SelectOption<ThemePreference>>>>,
     accent_color_picker: Entity<ColorPickerState>,
     last_custom_accent: Option<(u8, u8, u8)>,
+    perf_chart_mode_select: Entity<SelectState<Vec<SelectOption<PerformanceChartMode>>>>,
     language_select: Entity<SelectState<Vec<SelectOption<LanguagePreference>>>>,
     taskmgr_status: Option<TaskManagerReplacementStatus>,
     taskmgr_busy: bool,
@@ -96,6 +102,14 @@ impl SettingsView {
         let accent_color_picker = cx.new(|cx| {
             ColorPickerState::new(window, cx).default_value(rgb_to_hsla(initial_accent_rgb))
         });
+        let perf_chart_mode_select = cx.new(|cx| {
+            SelectState::new(
+                perf_chart_mode_options(),
+                index_of(&PERF_CHART_MODES, &settings.performance_chart_mode),
+                window,
+                cx,
+            )
+        });
         let language_select = cx.new(|cx| {
             SelectState::new(
                 language_options(),
@@ -105,7 +119,7 @@ impl SettingsView {
             )
         });
 
-        let mut subscriptions = Vec::with_capacity(7);
+        let mut subscriptions = Vec::with_capacity(8);
 
         subscriptions.push(cx.subscribe_in(
             &startup_page_select,
@@ -185,6 +199,21 @@ impl SettingsView {
         ));
 
         subscriptions.push(cx.subscribe_in(
+            &perf_chart_mode_select,
+            window,
+            |this,
+             _state,
+             event: &SelectEvent<Vec<SelectOption<PerformanceChartMode>>>,
+             _window,
+             cx| {
+                let SelectEvent::Confirm(Some(mode)) = event else {
+                    return;
+                };
+                UiCommands::set_performance_chart_mode(&this.store, *mode, cx);
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
             &language_select,
             window,
             |this,
@@ -236,6 +265,7 @@ impl SettingsView {
             theme_select,
             accent_color_picker,
             last_custom_accent: settings.accent_color.rgb(),
+            perf_chart_mode_select,
             language_select,
             taskmgr_status: None,
             taskmgr_busy: false,
@@ -285,6 +315,9 @@ impl SettingsView {
     }
 
     /// Toggles OS-level Task Manager replacement on the slow lane (triggering UAC if needed).
+    ///
+    /// When enabling from an unprotected installation directory, displays an informative dialog
+    /// and leaves the setting disabled without invoking elevation or modifying IFEO.
     pub(crate) fn set_task_manager_replacement(
         &mut self,
         enabled: bool,
@@ -292,6 +325,20 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         if self.taskmgr_busy {
+            return;
+        }
+        if enabled
+            && self
+                .taskmgr_status
+                .as_ref()
+                .is_some_and(|s| s.unprotected_path)
+        {
+            open_protected_dir_dialog(
+                i18n::tr("settings.taskmgr_replace_unprotected_desc"),
+                window,
+                cx,
+            );
+            cx.notify();
             return;
         }
         let Ok(rx) = UiCommands::set_task_manager_replacement_async(&self.store, enabled, cx)
@@ -365,6 +412,9 @@ impl SettingsView {
 
     /// Enables or disables persistent administrator startup on the slow lane and seamlessly
     /// transitions privilege level when needed.
+    ///
+    /// When enabling from an unprotected installation directory, displays an informative dialog
+    /// and leaves the setting disabled without invoking elevation or registering a task.
     pub(crate) fn set_admin_startup(
         &mut self,
         enabled: bool,
@@ -372,6 +422,20 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         if self.admin_busy {
+            return;
+        }
+        if enabled
+            && self
+                .admin_status
+                .as_ref()
+                .is_some_and(|s| s.unprotected_path)
+        {
+            open_protected_dir_dialog(
+                i18n::tr("settings.admin_startup_unprotected_desc"),
+                window,
+                cx,
+            );
+            cx.notify();
             return;
         }
         let Ok(rx) = UiCommands::set_admin_startup_async(&self.store, enabled, cx) else {
@@ -549,10 +613,58 @@ impl SettingsView {
         self.theme_select.update(cx, |state, cx| {
             state.set_items(theme_options(), window, cx);
         });
+        self.perf_chart_mode_select.update(cx, |state, cx| {
+            state.set_items(perf_chart_mode_options(), window, cx);
+        });
         self.language_select.update(cx, |state, cx| {
             state.set_items(language_options(), window, cx);
         });
     }
+}
+
+/// Opens a modal notice dialog when the user attempts to enable a privileged Windows feature
+/// while Loom is running outside a protected installation directory (such as `Program Files`).
+fn open_protected_dir_dialog(message: String, window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, move |dialog, _window, cx| {
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let warning = theme.warning;
+        let radius = theme.radius;
+        let body_msg = message.clone();
+
+        dialog
+            .w(px(440.))
+            .centered()
+            .title(i18n::tr("settings.protected_dir_dialog_title"))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap_2p5()
+                    .p_3()
+                    .rounded(radius)
+                    .bg(warning.opacity(0.10))
+                    .border_1()
+                    .border_color(warning.opacity(0.32))
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .small()
+                            .text_color(warning),
+                    )
+                    .child(div().flex_1().text_sm().text_color(fg).child(body_msg)),
+            )
+            .on_ok(|_, _, _| true)
+            .footer(
+                DialogFooter::new().child(
+                    Button::new("settings-protected-dir-ok")
+                        .primary()
+                        .label(i18n::tr("common.ok"))
+                        .on_click(|_, window, cx| {
+                            window.close_dialog(cx);
+                        }),
+                ),
+            )
+    });
 }
 
 impl Render for SettingsView {

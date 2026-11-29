@@ -478,6 +478,7 @@ impl FastSystemSampler for WindowsFastSampler {
             &self.group_counts,
             &mut self.proc_cpu_accountant,
             None,
+            None,
         );
 
         let mut perf = SystemPerfSample {
@@ -510,6 +511,7 @@ impl FastSystemSampler for WindowsFastSampler {
             &self.group_counts,
             &mut self.perf_cpu_accountant,
             Some(&mut scratch.per_core_permille),
+            Some(&mut scratch.per_core_kernel_permille),
         );
         let (cpu_freq_mhz, cpu_base_freq_mhz) =
             sample_cpu_frequencies(&mut self.power_info_buf, self.logical_cpu_count);

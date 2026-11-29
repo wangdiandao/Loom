@@ -5,8 +5,8 @@ use gpui_kit::SharedString;
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::select::SelectItem;
 use loom_types::{
-    AdminStartupStatus, LanguagePreference, RefreshSpeed, StartupPage, TaskManagerReplacementState,
-    TaskManagerReplacementStatus, ThemePreference,
+    AdminStartupStatus, LanguagePreference, PerformanceChartMode, RefreshSpeed, StartupPage,
+    TaskManagerReplacementState, TaskManagerReplacementStatus, ThemePreference,
 };
 
 use crate::i18n;
@@ -33,6 +33,9 @@ pub(super) const THEME_PREFS: [ThemePreference; 3] = [
     ThemePreference::Light,
     ThemePreference::Dark,
 ];
+
+pub(super) const PERF_CHART_MODES: [PerformanceChartMode; 2] =
+    [PerformanceChartMode::Classic, PerformanceChartMode::Smooth];
 
 pub(super) const LANGUAGE_PREFS: [LanguagePreference; 2] =
     [LanguagePreference::ZhCn, LanguagePreference::EnUs];
@@ -90,6 +93,16 @@ pub(super) fn theme_options() -> Vec<SelectOption<ThemePreference>> {
         .map(|value| SelectOption {
             value,
             label: i18n::theme_preference_label(value).into(),
+        })
+        .collect()
+}
+
+pub(super) fn perf_chart_mode_options() -> Vec<SelectOption<PerformanceChartMode>> {
+    PERF_CHART_MODES
+        .into_iter()
+        .map(|value| SelectOption {
+            value,
+            label: i18n::performance_chart_mode_label(value).into(),
         })
         .collect()
 }
@@ -190,18 +203,13 @@ impl AdminStartupPresentation {
             || match status {
                 None => true,
                 Some(s) if s.enabled => false,
-                Some(s) => !s.supported || !s.eligible || s.unprotected_path,
+                Some(s) => !s.supported || !s.eligible,
             };
 
         let (description, tone, badge_label) = match status {
             None => (None, StatusTone::Muted, None),
             Some(s) if !s.eligible => (
                 Some(i18n::tr("settings.admin_startup_ineligible_desc")),
-                StatusTone::Muted,
-                None,
-            ),
-            Some(s) if !s.enabled && s.unprotected_path => (
-                Some(i18n::tr("settings.admin_startup_unprotected_desc")),
                 StatusTone::Muted,
                 None,
             ),
@@ -242,7 +250,16 @@ impl TaskMgrReplacementPresentation {
             || match status {
                 None => true,
                 Some(s) if s.state == TaskManagerReplacementState::Enabled => !s.can_restore,
-                Some(s) => !s.can_enable,
+                Some(s) => {
+                    let can_attempt_enable = s.can_enable
+                        || (s.unprotected_path
+                            && matches!(
+                                s.state,
+                                TaskManagerReplacementState::Disabled
+                                    | TaskManagerReplacementState::Revoked
+                            ));
+                    !can_attempt_enable
+                }
             };
         let show_restore = status.is_some_and(|s| {
             s.can_restore
@@ -256,11 +273,6 @@ impl TaskMgrReplacementPresentation {
         let (description, tone, badge_label) = match status {
             None => (None, StatusTone::Muted, None),
             Some(s) => match s.state {
-                TaskManagerReplacementState::Disabled if s.unprotected_path => (
-                    Some(i18n::tr("settings.taskmgr_replace_unprotected_desc")),
-                    StatusTone::Muted,
-                    None,
-                ),
                 TaskManagerReplacementState::Disabled
                 | TaskManagerReplacementState::Enabled
                 | TaskManagerReplacementState::Unsupported => (None, StatusTone::Muted, None),

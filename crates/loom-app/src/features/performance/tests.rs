@@ -17,6 +17,7 @@ use crate::bridge::UiStore;
 use crate::i18n;
 
 use super::cache::PerformanceSeriesCache;
+use super::charts::ChartRenderStyle;
 use super::sidebar::format_gpu_sidebar_metric;
 use super::state::{CpuGraphMode, MAX_GPU_ENGINE_PANES, SelectedDevice};
 use super::{PerformanceView, cpu, gpu};
@@ -243,14 +244,51 @@ fn performance_view_copy_summary_writes_clipboard_and_renders_hybrid_and_d3_gpu(
                 HistoryRing::<60>::new(),
                 HistoryRing::<60>::new(),
             ],
+            per_core_kernel_permille: vec![120, 40, 20, HistoryRing::<60>::GAP_SENTINEL],
+            per_core_kernel_history: vec![
+                {
+                    let mut r = HistoryRing::<60>::new();
+                    r.push(120);
+                    r.push_gap();
+                    r.push(95);
+                    r
+                },
+                HistoryRing::<60>::new(),
+                HistoryRing::<60>::new(),
+                HistoryRing::<60>::new(),
+            ],
             ..Default::default()
         };
         let mut cache = PerformanceSeriesCache::default();
         cache.sync(1, &hybrid_perf);
         let layout = compute_core_grid_layout(4, 900.0, 500.0, None);
         assert!(layout.columns >= 1);
-        let grid_el = cpu::render_logical_cpu_grid(&hybrid_perf, layout, &mut cache, &colors);
-        drop(grid_el);
+        for (show_kernel, style) in [
+            (false, ChartRenderStyle::Classic),
+            (true, ChartRenderStyle::Classic),
+            (
+                true,
+                ChartRenderStyle::Smooth {
+                    view_left: 1.5,
+                    view_right: 57.5,
+                },
+            ),
+        ] {
+            let grid_el = cpu::render_logical_cpu_grid(
+                &hybrid_perf,
+                show_kernel,
+                layout,
+                style,
+                &mut cache,
+                &colors,
+            );
+            drop(grid_el);
+        }
+        let dual_core_0 = &cache.cpu_per_core_dual(&hybrid_perf)[0];
+        assert_eq!(dual_core_0[59].primary, Some(35.0));
+        assert_eq!(dual_core_0[59].secondary, Some(9.5));
+        assert_eq!(dual_core_0[58].primary, None);
+        assert_eq!(dual_core_0[58].secondary, None);
 
         let sleeping_gpu = GpuAdapterSlice {
             index: 1,
@@ -282,6 +320,10 @@ fn performance_view_copy_summary_writes_clipboard_and_renders_hybrid_and_d3_gpu(
                     [0; MAX_GPU_ENGINE_PANES],
                     &view.gpu_pane_count_select,
                     &view.gpu_engine_selects,
+                    ChartRenderStyle::Smooth {
+                        view_left: 1.5,
+                        view_right: 57.5,
+                    },
                     &mut view.series_cache,
                     &colors,
                     cx,
@@ -392,6 +434,7 @@ fn gpu_engine_count_dropdown_syncs_caps_and_relocalizes(cx: &mut TestAppContext)
                 view.synced_gpu_engine_indices,
                 &view.gpu_pane_count_select,
                 &view.gpu_engine_selects,
+                ChartRenderStyle::Classic,
                 &mut view.series_cache,
                 &colors,
                 cx,
@@ -410,6 +453,7 @@ fn gpu_engine_count_dropdown_syncs_caps_and_relocalizes(cx: &mut TestAppContext)
                 view.synced_gpu_engine_indices,
                 &view.gpu_pane_count_select,
                 &view.gpu_engine_selects,
+                ChartRenderStyle::Classic,
                 &mut view.series_cache,
                 &colors,
                 cx,

@@ -144,7 +144,8 @@ impl CpuCycleAccountant {
         }
     }
 
-    /// Computes `(cpu_total_permille, cpu_kernel_permille)` and optional `per_core_out`.
+    /// Computes `(cpu_total_permille, cpu_kernel_permille)` and optional `per_core_out` / `per_core_kernel_out`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn compute_delta(
         &mut self,
         current_perf: &[SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION],
@@ -153,6 +154,7 @@ impl CpuCycleAccountant {
         qpc_now: Option<i64>,
         qpc_freq: u64,
         mut per_core_out: Option<&mut Vec<u16>>,
+        mut per_core_kernel_out: Option<&mut Vec<u16>>,
     ) -> (u16, u16) {
         let count = current_perf.len();
         if count == 0 {
@@ -173,6 +175,10 @@ impl CpuCycleAccountant {
             if let Some(out) = per_core_out.as_deref_mut() {
                 out.clear();
                 out.resize(count, 0);
+            }
+            if let Some(k_out) = per_core_kernel_out.as_deref_mut() {
+                k_out.clear();
+                k_out.resize(count, 0);
             }
             return (0, 0);
         }
@@ -208,6 +214,7 @@ impl CpuCycleAccountant {
             perf_sum_busy,
             perf_sum_kernel,
             per_core_out.as_deref_mut(),
+            per_core_kernel_out.as_deref_mut(),
         );
 
         let result = if let Some(pair) = idle_result {
@@ -215,10 +222,18 @@ impl CpuCycleAccountant {
         } else {
             // Fallback: compute per-core and aggregate utilization from
             // `SystemProcessorPerformanceInformation`.
-            if let Some(out) = per_core_out {
-                out.clear();
-                if out.capacity() < count {
-                    out.reserve(count - out.capacity());
+            if per_core_out.is_some() || per_core_kernel_out.is_some() {
+                if let Some(out) = per_core_out.as_deref_mut() {
+                    out.clear();
+                    if out.capacity() < count {
+                        out.reserve(count - out.capacity());
+                    }
+                }
+                if let Some(k_out) = per_core_kernel_out.as_deref_mut() {
+                    k_out.clear();
+                    if k_out.capacity() < count {
+                        k_out.reserve(count - k_out.capacity());
+                    }
                 }
                 for (curr, old) in current_perf.iter().zip(self.prev_perf.iter()) {
                     let d_idle = curr.IdleTime.checked_sub(old.IdleTime).unwrap_or(0).max(0) as u64;
@@ -234,7 +249,15 @@ impl CpuCycleAccountant {
                     let core_permille = (u128::from(d_busy) * 1000)
                         .checked_div(u128::from(d_total))
                         .map_or(0, |v| v.min(1000) as u16);
-                    out.push(core_permille);
+                    let core_kernel_permille = (u128::from(d_kernel_only) * 1000)
+                        .checked_div(u128::from(d_total))
+                        .map_or(0, |v| v.min(u128::from(core_permille)) as u16);
+                    if let Some(out) = per_core_out.as_deref_mut() {
+                        out.push(core_permille);
+                    }
+                    if let Some(k_out) = per_core_kernel_out.as_deref_mut() {
+                        k_out.push(core_kernel_permille);
+                    }
                 }
             }
 
@@ -272,6 +295,7 @@ impl CpuCycleAccountant {
         perf_sum_busy: u128,
         perf_sum_kernel: u128,
         mut per_core_out: Option<&mut Vec<u16>>,
+        mut per_core_kernel_out: Option<&mut Vec<u16>>,
     ) -> Option<(u16, u16)> {
         let count = current_perf.len();
         let curr_cycles = current_idle_cycles?;
@@ -301,6 +325,12 @@ impl CpuCycleAccountant {
             out.clear();
             if out.capacity() < count {
                 out.reserve(count - out.capacity());
+            }
+        }
+        if let Some(k_out) = per_core_kernel_out.as_deref_mut() {
+            k_out.clear();
+            if k_out.capacity() < count {
+                k_out.reserve(count - k_out.capacity());
             }
         }
 
@@ -408,10 +438,35 @@ impl CpuCycleAccountant {
                 sum_busy_cycles += busy_cycles;
                 sum_expected_cycles += expected_core_cycles;
 
+                let core_permille =
+                    ((busy_cycles * 1_000) / expected_core_cycles).min(1_000) as u16;
                 if let Some(out) = per_core_out.as_deref_mut() {
-                    let core_permille =
-                        ((busy_cycles * 1_000) / expected_core_cycles).min(1_000) as u16;
                     out.push(core_permille);
+                }
+                if let Some(k_out) = per_core_kernel_out.as_deref_mut() {
+                    let curr_p = &current_perf[i];
+                    let old_p = &self.prev_perf[i];
+                    let d_idle_100ns = curr_p
+                        .IdleTime
+                        .checked_sub(old_p.IdleTime)
+                        .unwrap_or(0)
+                        .max(0) as u64;
+                    let d_kernel_incl = curr_p
+                        .KernelTime
+                        .checked_sub(old_p.KernelTime)
+                        .unwrap_or(0)
+                        .max(0) as u64;
+                    let d_user = curr_p
+                        .UserTime
+                        .checked_sub(old_p.UserTime)
+                        .unwrap_or(0)
+                        .max(0) as u64;
+                    let d_kernel_only = d_kernel_incl.saturating_sub(d_idle_100ns);
+                    let d_busy = d_kernel_only.saturating_add(d_user);
+                    let core_kernel = (u128::from(core_permille) * u128::from(d_kernel_only))
+                        .checked_div(u128::from(d_busy))
+                        .map_or(0, |v| v.min(u128::from(core_permille)) as u16);
+                    k_out.push(core_kernel);
                 }
             }
         }
@@ -487,6 +542,7 @@ pub(super) fn sample_cpu_counters(
     group_counts: &[u32],
     accountant: &mut CpuCycleAccountant,
     per_core_out: Option<&mut Vec<u16>>,
+    per_core_kernel_out: Option<&mut Vec<u16>>,
 ) -> (u16, u16) {
     if raw_cpu_buf.is_empty() {
         raw_cpu_buf.resize(1, SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION::default());
@@ -540,5 +596,6 @@ pub(super) fn sample_cpu_counters(
         qpc_now,
         api.qpc_frequency,
         per_core_out,
+        per_core_kernel_out,
     )
 }

@@ -48,6 +48,7 @@ pub(crate) struct PerformanceSeriesCache {
     cpu_overall: Option<Vec<SinglePoint>>,
     cpu_dual: Option<Vec<DualPoint>>,
     cpu_per_core: Option<Vec<Vec<SinglePoint>>>,
+    cpu_per_core_dual: Option<Vec<Vec<DualPoint>>>,
     memory_usage: Option<Vec<SinglePoint>>,
     disk_active: HashMap<u32, Vec<SinglePoint>>,
     disk_transfer: HashMap<u32, CachedDualThroughput>,
@@ -116,6 +117,7 @@ impl PerformanceSeriesCache {
         self.cpu_overall = None;
         self.cpu_dual = None;
         self.cpu_per_core = None;
+        self.cpu_per_core_dual = None;
         self.memory_usage = None;
         self.disk_active.clear();
         self.disk_transfer.clear();
@@ -202,6 +204,34 @@ impl PerformanceSeriesCache {
             perf.per_core_history
                 .iter()
                 .map(history_ring_to_points)
+                .collect()
+        });
+        #[cfg(test)]
+        if built {
+            self.detail_builds += 1;
+        }
+        series.as_slice()
+    }
+
+    pub(crate) fn cpu_per_core_dual(&mut self, perf: &PerformanceSlice) -> &[Vec<DualPoint>] {
+        #[cfg(test)]
+        let mut built = false;
+        let series = self.cpu_per_core_dual.get_or_insert_with(|| {
+            #[cfg(test)]
+            {
+                built = true;
+            }
+            let empty_ring = HistoryRing::<HISTORY_WINDOW>::new();
+            perf.per_core_history
+                .iter()
+                .enumerate()
+                .map(|(core_ix, total_ring)| {
+                    let kernel_ring = perf
+                        .per_core_kernel_history
+                        .get(core_ix)
+                        .unwrap_or(&empty_ring);
+                    dual_history_rings_to_points(total_ring, kernel_ring)
+                })
                 .collect()
         });
         #[cfg(test)]

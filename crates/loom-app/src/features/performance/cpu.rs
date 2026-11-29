@@ -15,9 +15,9 @@ use loom_ui_kit::{
 use crate::features::performance::PerformanceView;
 use crate::features::performance::cache::PerformanceSeriesCache;
 use crate::features::performance::charts::{
-    HISTORY_WINDOW, MetricStat, SpecRow, build_dual_percent_area_chart, build_percent_area_chart,
-    chart_frame, copy_summary_menu_item, device_header, legend_swatch, metrics_two_column_panel,
-    non_empty_arc_shared,
+    ChartRenderStyle, HISTORY_WINDOW, MetricStat, SpecRow, build_dual_percent_area_chart,
+    build_percent_area_chart, chart_frame, copy_summary_menu_item, device_header, legend_swatch,
+    metrics_two_column_panel, non_empty_arc_shared,
 };
 use crate::features::performance::state::CpuGraphMode;
 use crate::i18n;
@@ -69,11 +69,13 @@ pub(crate) fn core_kind_badge_label(kind: CpuCoreKind) -> Option<String> {
 }
 
 /// Renders the CPU hardware detail pane.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_cpu_detail(
     perf: &PerformanceSlice,
     mode: CpuGraphMode,
     show_kernel_times: bool,
     core_grid_layout: CoreGridLayout,
+    chart_style: ChartRenderStyle,
     cache: &mut PerformanceSeriesCache,
     colors: &LoomSemanticColors,
     cx: &mut Context<PerformanceView>,
@@ -89,11 +91,18 @@ pub(crate) fn render_cpu_detail(
         .w_full()
         .child(match mode {
             CpuGraphMode::Overall => {
-                render_overall_cpu_chart(perf, show_kernel_times, cache, colors).into_any_element()
+                render_overall_cpu_chart(perf, show_kernel_times, chart_style, cache, colors)
+                    .into_any_element()
             }
-            CpuGraphMode::LogicalProcessors => {
-                render_logical_cpu_grid(perf, core_grid_layout, cache, colors).into_any_element()
-            }
+            CpuGraphMode::LogicalProcessors => render_logical_cpu_grid(
+                perf,
+                show_kernel_times,
+                core_grid_layout,
+                chart_style,
+                cache,
+                colors,
+            )
+            .into_any_element(),
         });
 
     let speed_text = if latest.cpu_freq_mhz > 0 {
@@ -248,6 +257,7 @@ pub(crate) fn render_cpu_detail(
 fn render_overall_cpu_chart(
     perf: &PerformanceSlice,
     show_kernel_times: bool,
+    chart_style: ChartRenderStyle,
     cache: &mut PerformanceSeriesCache,
     colors: &LoomSemanticColors,
 ) -> impl IntoElement {
@@ -262,6 +272,7 @@ fn render_overall_cpu_chart(
             colors.chart_cpu,
             kernel_label.clone(),
             colors.chart_cpu_kernel,
+            chart_style,
         );
         let legend = vec![
             legend_swatch(util_label, colors.chart_cpu, colors).into_any_element(),
@@ -284,6 +295,7 @@ fn render_overall_cpu_chart(
             util_label,
             colors.chart_cpu,
             true,
+            chart_style,
         );
         chart_frame(
             i18n::tr("perf.cpu_overall"),
@@ -299,7 +311,9 @@ fn render_overall_cpu_chart(
 
 pub(crate) fn render_logical_cpu_grid(
     perf: &PerformanceSlice,
+    show_kernel_times: bool,
     layout: CoreGridLayout,
+    chart_style: ChartRenderStyle,
     cache: &mut PerformanceSeriesCache,
     colors: &LoomSemanticColors,
 ) -> impl IntoElement {
@@ -333,41 +347,63 @@ pub(crate) fn render_logical_cpu_grid(
     };
 
     let mut grid = v_flex().w_full().gap_2();
+    let kernel_label = show_kernel_times.then(|| i18n::tr("perf.cpu_kernel_time"));
 
-    // When a heterogeneous P/E/LP-E topology is detected, show a compact color legend.
-    if is_hybrid {
-        let has_p = perf.cpu_info.core_kinds.contains(&CpuCoreKind::Performance);
-        let has_e = perf.cpu_info.core_kinds.contains(&CpuCoreKind::Efficiency);
-        let has_lpe = perf
-            .cpu_info
-            .core_kinds
-            .contains(&CpuCoreKind::LowPowerEfficiency);
+    // Show a compact color legend for hybrid P/E/LP-E cores and/or kernel-time overlay.
+    if is_hybrid || show_kernel_times {
         let mut legend_row = h_flex().w_full().flex_wrap().items_center().gap_3();
-        if has_p {
+        if is_hybrid {
+            let has_p = perf.cpu_info.core_kinds.contains(&CpuCoreKind::Performance);
+            let has_e = perf.cpu_info.core_kinds.contains(&CpuCoreKind::Efficiency);
+            let has_lpe = perf
+                .cpu_info
+                .core_kinds
+                .contains(&CpuCoreKind::LowPowerEfficiency);
+            if has_p {
+                legend_row = legend_row.child(legend_swatch(
+                    i18n::tr("perf.perf_polish_core_p_legend"),
+                    colors.cpu_core_p,
+                    colors,
+                ));
+            }
+            if has_e {
+                legend_row = legend_row.child(legend_swatch(
+                    i18n::tr("perf.perf_polish_core_e_legend"),
+                    colors.cpu_core_e,
+                    colors,
+                ));
+            }
+            if has_lpe {
+                legend_row = legend_row.child(legend_swatch(
+                    i18n::tr("perf.perf_polish_core_lp_e_legend"),
+                    colors.cpu_core_lp_e,
+                    colors,
+                ));
+            }
+        } else if show_kernel_times {
             legend_row = legend_row.child(legend_swatch(
-                i18n::tr("perf.perf_polish_core_p_legend"),
-                colors.cpu_core_p,
+                i18n::tr("perf.cpu_utilization"),
+                colors.chart_cpu,
                 colors,
             ));
         }
-        if has_e {
+        if let Some(ref k_label) = kernel_label {
             legend_row = legend_row.child(legend_swatch(
-                i18n::tr("perf.perf_polish_core_e_legend"),
-                colors.cpu_core_e,
-                colors,
-            ));
-        }
-        if has_lpe {
-            legend_row = legend_row.child(legend_swatch(
-                i18n::tr("perf.perf_polish_core_lp_e_legend"),
-                colors.cpu_core_lp_e,
+                k_label.clone(),
+                colors.chart_cpu_kernel,
                 colors,
             ));
         }
         grid = grid.child(legend_row);
     }
 
-    let cached_cores = cache.cpu_per_core(perf);
+    // Populate the matching per-core series cache up front before iterating rows.
+    if show_kernel_times {
+        let _ = cache.cpu_per_core_dual(perf);
+    } else {
+        let _ = cache.cpu_per_core(perf);
+    }
+
     for (row_ix, chunk) in perf.per_core_history.chunks(cols).enumerate() {
         let mut row = h_flex().w_full().gap_2();
         for (col_ix, ring) in chunk.iter().enumerate() {
@@ -405,14 +441,36 @@ pub(crate) fn render_logical_cpu_grid(
                 (_, opt) => format_opt_percent_permille(opt),
             };
 
-            let points = cached_cores.get(core_ix).cloned().unwrap_or_default();
-            let chart = build_percent_area_chart(
-                SharedString::from(format!("perf-cpu-core-{core_ix}")),
-                points,
-                series_name,
-                accent,
-                true,
-            );
+            let chart = if let Some(ref k_label) = kernel_label {
+                let dual_points = cache
+                    .cpu_per_core_dual(perf)
+                    .get(core_ix)
+                    .cloned()
+                    .unwrap_or_default();
+                build_dual_percent_area_chart(
+                    SharedString::from(format!("perf-cpu-core-dual-{core_ix}")),
+                    dual_points,
+                    series_name,
+                    accent,
+                    k_label.clone(),
+                    colors.chart_cpu_kernel,
+                    chart_style,
+                )
+            } else {
+                let points = cache
+                    .cpu_per_core(perf)
+                    .get(core_ix)
+                    .cloned()
+                    .unwrap_or_default();
+                build_percent_area_chart(
+                    SharedString::from(format!("perf-cpu-core-{core_ix}")),
+                    points,
+                    series_name,
+                    accent,
+                    true,
+                    chart_style,
+                )
+            };
 
             let mut card = v_flex()
                 .flex_1()

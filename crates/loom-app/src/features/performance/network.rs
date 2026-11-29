@@ -11,15 +11,16 @@ use loom_ui_kit::{LoomSemanticColors, format_bits_per_sec, format_network_rate_m
 use crate::features::performance::PerformanceView;
 use crate::features::performance::cache::PerformanceSeriesCache;
 use crate::features::performance::charts::{
-    MetricStat, SpecRow, build_dual_throughput_area_chart, chart_frame, copy_summary_menu_item,
-    device_header, format_stepped_ceiling_label, legend_swatch, metrics_two_column_panel,
-    non_empty_arc_shared, opt_arc_str_or_fallback,
+    ChartRenderStyle, MetricStat, SpecRow, build_dual_throughput_area_chart, chart_frame,
+    copy_summary_menu_item, device_header, format_stepped_ceiling_label, legend_swatch,
+    metrics_two_column_panel, non_empty_arc_shared, opt_arc_str_or_fallback,
 };
 use crate::i18n;
 
 /// Renders the Network adapter (`Ethernet` / `Wi-Fi`) detail pane.
 pub(crate) fn render_network_detail(
     adapter: &NetAdapterSlice,
+    chart_style: ChartRenderStyle,
     cache: &mut PerformanceSeriesCache,
     colors: &LoomSemanticColors,
     cx: &mut Context<PerformanceView>,
@@ -52,6 +53,7 @@ pub(crate) fn render_network_detail(
         send_label.clone(),
         colors.chart_network_send,
         move |val| format_bits_per_sec(((val.max(0.0) * divisor) * 8.0) as u64),
+        chart_style,
     );
     let legend = vec![
         legend_swatch(recv_label.clone(), colors.chart_network, colors).into_any_element(),

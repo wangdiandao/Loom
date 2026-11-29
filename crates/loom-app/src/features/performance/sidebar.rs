@@ -9,26 +9,28 @@ use gpui_kit::{
 use loom_types::{GpuAdapterSlice, NetAdapterSlice, PerformanceSlice};
 use loom_ui_kit::{
     LoomSemanticColors, SparklineCardProps, format_bytes, format_freq_ghz,
-    format_network_rate_mbps, format_opt_temp_celsius, sparkline_card,
+    format_network_rate_mbps, format_opt_temp_celsius, sparkline_card_with_smooth_window,
 };
 
 use crate::i18n;
 
 use super::PerformanceView;
 use super::cache::PerformanceSeriesCache;
-use super::charts::non_empty_arc_shared;
+use super::charts::{ChartRenderStyle, non_empty_arc_shared};
 use super::state::{PerformanceViewState, SelectedDevice};
 
 /// Renders the scrollable left device list using cached per-revision sparkline series.
 pub(crate) fn render_device_sidebar(
     perf: &PerformanceSlice,
     selected: SelectedDevice,
+    chart_style: ChartRenderStyle,
     state: &mut PerformanceViewState,
     cache: &PerformanceSeriesCache,
     colors: &LoomSemanticColors,
     cx: &mut Context<PerformanceView>,
 ) -> AnyElement {
     let latest = &perf.latest;
+    let smooth_window = chart_style.smooth_window();
     let mut list = v_flex().w_full().gap_2().p_3();
 
     // 1. CPU card
@@ -41,7 +43,7 @@ pub(crate) fn render_device_sidebar(
         SharedString::new_static("")
     };
     list = list.child(
-        sparkline_card(
+        sparkline_card_with_smooth_window(
             SparklineCardProps {
                 id: "perf-card-cpu".into(),
                 title: i18n::tr("perf.cpu").into(),
@@ -52,6 +54,7 @@ pub(crate) fn render_device_sidebar(
                 accent_color: colors.chart_cpu,
                 selected: selected == SelectedDevice::Cpu,
             },
+            smooth_window,
             colors,
         )
         .on_click(cx.listener(|view, _, window, cx| {
@@ -68,7 +71,7 @@ pub(crate) fn render_device_sidebar(
         format_bytes(latest.mem_total_bytes)
     );
     list = list.child(
-        sparkline_card(
+        sparkline_card_with_smooth_window(
             SparklineCardProps {
                 id: "perf-card-memory".into(),
                 title: i18n::tr("perf.memory").into(),
@@ -79,6 +82,7 @@ pub(crate) fn render_device_sidebar(
                 accent_color: colors.chart_memory,
                 selected: selected == SelectedDevice::Memory,
             },
+            smooth_window,
             colors,
         )
         .on_click(cx.listener(|view, _, window, cx| {
@@ -95,7 +99,7 @@ pub(crate) fn render_device_sidebar(
         let active_pct = format!("{:.0}%", f32::from(disk.active_time_permille) / 10.0);
         let media = i18n::disk_media_type_label(disk.media_type);
         list = list.child(
-            sparkline_card(
+            sparkline_card_with_smooth_window(
                 SparklineCardProps {
                     id: SharedString::from(format!("perf-card-disk-{disk_index}")),
                     title: title.into(),
@@ -106,6 +110,7 @@ pub(crate) fn render_device_sidebar(
                     accent_color: colors.chart_disk,
                     selected: selected == SelectedDevice::Disk(disk_index),
                 },
+                smooth_window,
                 colors,
             )
             .on_click(cx.listener(move |view, _, window, cx| {
@@ -133,7 +138,7 @@ pub(crate) fn render_device_sidebar(
             .unwrap_or_else(|| (Vec::new(), 1.0));
 
         list = list.child(
-            sparkline_card(
+            sparkline_card_with_smooth_window(
                 SparklineCardProps {
                     id: SharedString::from(format!("perf-card-net-{luid}")),
                     title: title.into(),
@@ -144,6 +149,7 @@ pub(crate) fn render_device_sidebar(
                     accent_color: colors.chart_network,
                     selected: selected == SelectedDevice::Network(luid),
                 },
+                smooth_window,
                 colors,
             )
             .on_click(cx.listener(move |view, _, window, cx| {
@@ -160,7 +166,7 @@ pub(crate) fn render_device_sidebar(
         let primary_metric = format_gpu_sidebar_metric(gpu);
         let subtitle = non_empty_arc_shared(&gpu.name, &unavailable);
         list = list.child(
-            sparkline_card(
+            sparkline_card_with_smooth_window(
                 SparklineCardProps {
                     id: SharedString::from(format!("perf-card-gpu-{luid}")),
                     title: title.into(),
@@ -171,6 +177,7 @@ pub(crate) fn render_device_sidebar(
                     accent_color: colors.chart_gpu,
                     selected: selected == SelectedDevice::Gpu(luid),
                 },
+                smooth_window,
                 colors,
             )
             .on_click(cx.listener(move |view, _, window, cx| {

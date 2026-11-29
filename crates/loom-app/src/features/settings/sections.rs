@@ -219,6 +219,7 @@ pub(super) fn render_appearance_section(
     let accent_follow_label = i18n::tr("settings.accent_follow_system_label");
     let accent_custom_label = i18n::tr("settings.accent_custom_label");
     let accent_picker_placeholder = i18n::tr("settings.accent_picker_placeholder");
+    let perf_chart_mode_label = i18n::tr("settings.perf_chart_mode_label");
     let language_label = i18n::tr("settings.language_label");
 
     let sys_rgb = system_accent_rgb();
@@ -307,6 +308,16 @@ pub(super) fn render_appearance_section(
                         .accessibility_label(accent_custom_label),
                 ),
             ),
+    ))
+    .child(setting_row(
+        perf_chart_mode_label.clone(),
+        palette,
+        true,
+        div().w(px(220.)).child(
+            Select::new(&view.perf_chart_mode_select)
+                .small()
+                .accessibility_label(perf_chart_mode_label),
+        ),
     ))
     .child(setting_row(
         language_label.clone(),

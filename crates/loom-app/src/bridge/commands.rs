@@ -12,9 +12,10 @@ use loom_engine::{CommandEvent, EngineCommand, EngineCommandError};
 use loom_pal::PalError;
 use loom_types::{
     AccentColorPreference, AppHistorySortColumn, CpuAffinityMask, DetailsSortColumn,
-    DetailsViewMode, LanguagePreference, ProcessKey, ProcessPriority, ProcessSortColumn,
-    ProcessViewMode, RefreshSpeed, ResourceDisplayMode, RunTaskRequest, ServicesSortColumn,
-    SortDirection, StartupPage, StartupSortColumn, ThemePreference, UsersSortColumn,
+    DetailsViewMode, LanguagePreference, PerformanceChartMode, ProcessKey, ProcessPriority,
+    ProcessSortColumn, ProcessViewMode, RefreshSpeed, ResourceDisplayMode, RunTaskRequest,
+    ServicesSortColumn, SortDirection, StartupPage, StartupSortColumn, ThemePreference,
+    UsersSortColumn,
 };
 use loom_ui_kit::{DEFAULT_ACCENT_RGB, apply_accent_to_theme};
 
@@ -136,6 +137,20 @@ impl UiCommands {
             store.settings().theme
         });
         apply_theme(theme, accent, window, cx);
+    }
+
+    /// Updates and persists the Performance chart rendering mode (`Classic` vs. `Smooth`).
+    pub(crate) fn set_performance_chart_mode(
+        store: &Entity<UiStore>,
+        mode: PerformanceChartMode,
+        cx: &mut App,
+    ) {
+        if store.read(cx).settings().performance_chart_mode == mode {
+            return;
+        }
+        store.update(cx, |store, cx| {
+            let _ = store.update_settings(|s| s.performance_chart_mode = mode, cx);
+        });
     }
 
     /// Updates and immediately applies the UI and tray localization (`zh-CN` / `en-US`).

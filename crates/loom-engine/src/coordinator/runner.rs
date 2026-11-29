@@ -272,7 +272,7 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
         if perf_leased || per_core_leased {
             self.sample_full_performance(per_core_leased);
         } else {
-            self.projection.record_performance(None, None);
+            self.projection.record_performance(None, None, None);
         }
 
         // Trigger on-demand slow-domain refreshes and slow-lane performance probes for leased domains.
@@ -394,12 +394,16 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                 if sample.timestamp == Timestamp100Ns::default() {
                     sample.timestamp = ts;
                 }
-                let per_core = if include_per_core {
-                    Some(self.perf_scratch.per_core_permille.as_slice())
+                let (per_core, per_core_kernel) = if include_per_core {
+                    (
+                        Some(self.perf_scratch.per_core_permille.as_slice()),
+                        Some(self.perf_scratch.per_core_kernel_permille.as_slice()),
+                    )
                 } else {
-                    None
+                    (None, None)
                 };
-                self.projection.record_performance(Some(sample), per_core);
+                self.projection
+                    .record_performance(Some(sample), per_core, per_core_kernel);
                 self.projection
                     .record_network_and_gpu(&self.perf_scratch.networks, &self.perf_scratch.gpus);
                 self.last_perf_sampled_tick = self.tick_count;

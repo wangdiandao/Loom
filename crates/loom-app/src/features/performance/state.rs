@@ -1,8 +1,11 @@
 //! Pure state model and deterministic layout/fallback logic for the Performance slice.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
-use loom_types::{DiskDeviceSlice, GpuEngineSlice, HistoryRing, NetAdapterSlice, PerformanceSlice};
+use loom_types::{
+    DiskDeviceSlice, GpuEngineSlice, HistoryRing, NetAdapterSlice, PerformanceSlice, Timestamp100Ns,
+};
 use loom_ui_kit::{
     CoreGridLayout, compute_core_grid_layout, merge_stable_order, select_active_gpu_engines,
 };
@@ -235,6 +238,128 @@ pub(crate) fn active_gpu_engine_indices(
             .unwrap_or_else(|| slot % engines.len());
     }
     result
+}
+
+/// Frame-paced continuous horizontal scroll clock for Argus-inspired smooth Performance charts.
+///
+/// Tracks discrete sample arrivals via [`Timestamp100Ns`] and advances a continuous display
+/// viewport lagging ~1.5 samples behind the newest slot so both endpoint cubic tangents are
+/// finalized before entering the right edge (preventing C1 shape pops) and automatically stops
+/// moving when paused, frozen, or idle (zero wasted animation frames).
+#[derive(Debug, Clone)]
+pub(crate) struct SmoothScrollClock {
+    latest_seq: u64,
+    last_sample_timestamp: Timestamp100Ns,
+    display_seq: f64,
+    last_frame_at: Instant,
+    interval_secs: f64,
+    paused: bool,
+}
+
+impl Default for SmoothScrollClock {
+    fn default() -> Self {
+        Self {
+            latest_seq: 0,
+            last_sample_timestamp: Timestamp100Ns::default(),
+            display_seq: 0.0,
+            last_frame_at: Instant::now(),
+            interval_secs: 1.0,
+            paused: false,
+        }
+    }
+}
+
+impl SmoothScrollClock {
+    /// Target lag behind the latest sample slot (`59.0`) on steady-state sample arrival.
+    const NOMINAL_LAG: f64 = 1.5;
+    /// Minimum lag ceiling (`58.5`) so late samples decelerate smoothly without crossing `59.0`.
+    const HARD_LIMIT_LAG: f64 = 0.5;
+    /// Visible window span in sample intervals when gliding smoothly across the 60-sample buffer.
+    const SMOOTH_SPAN: f32 = 56.0;
+
+    /// Synchronizes the clock with the latest performance snapshot timestamp and cadence.
+    pub(crate) fn on_snapshot(
+        &mut self,
+        timestamp: Timestamp100Ns,
+        interval_ms: Option<u64>,
+        temp_frozen: bool,
+        now: Instant,
+    ) {
+        if let Some(ms) = interval_ms {
+            self.interval_secs = (ms as f64 / 1000.0).max(0.1);
+        }
+        let was_paused = self.paused;
+        self.paused = interval_ms.is_none() || temp_frozen;
+        if was_paused && !self.paused {
+            self.last_frame_at = now;
+        }
+
+        if timestamp != Timestamp100Ns::default() && timestamp != self.last_sample_timestamp {
+            self.last_sample_timestamp = timestamp;
+            self.latest_seq = self.latest_seq.saturating_add(1);
+            let latest = self.latest_seq as f64;
+            if self.latest_seq <= 2 || (latest - self.display_seq) > 4.0 {
+                self.display_seq = (latest - Self::NOMINAL_LAG).max(0.0);
+                self.last_frame_at = now;
+            }
+        }
+    }
+
+    /// Resets the frame anchor to `now` when switching into Smooth mode so the first frame
+    /// never jumps by an accumulated idle `dt`.
+    pub(crate) fn sync_frame_anchor(&mut self, now: Instant) {
+        self.last_frame_at = now;
+        if self.latest_seq >= 2 {
+            let latest = self.latest_seq as f64;
+            if (latest - self.display_seq) > 3.0 {
+                self.display_seq = (latest - Self::NOMINAL_LAG).max(0.0);
+            }
+        }
+    }
+
+    /// Advances the continuous display position to `now` and returns the `(view_left, view_right)`
+    /// horizontal slot window inside `0.0..=59.0`.
+    pub(crate) fn advance_frame(&mut self, now: Instant, sample_count: usize) -> (f32, f32) {
+        let dt = now
+            .saturating_duration_since(self.last_frame_at)
+            .as_secs_f64()
+            .clamp(0.0, 0.1);
+        self.last_frame_at = now;
+
+        if !self.paused && self.latest_seq >= 2 {
+            let latest = self.latest_seq as f64;
+            let hard_limit = (latest - Self::HARD_LIMIT_LAG).max(0.0);
+            if self.display_seq < hard_limit {
+                let lag = latest - self.display_seq;
+                let drift_gain = (1.0 + (lag - Self::NOMINAL_LAG) * 0.35).clamp(0.75, 1.35);
+                let remaining = hard_limit - self.display_seq;
+                let ease = if remaining < 0.25 {
+                    (remaining / 0.25).clamp(0.2, 1.0)
+                } else {
+                    1.0
+                };
+                let step = dt * (1.0 / self.interval_secs) * drift_gain * ease;
+                self.display_seq = (self.display_seq + step).min(hard_limit);
+            }
+        }
+
+        if sample_count < 3 {
+            return (0.0, 59.0);
+        }
+
+        let lag_from_latest = (self.latest_seq as f64 - self.display_seq).clamp(0.0, 3.0) as f32;
+        let view_right = (59.0 - lag_from_latest).clamp(Self::SMOOTH_SPAN, 59.0);
+        let view_left = (view_right - Self::SMOOTH_SPAN).max(0.0);
+        (view_left, view_right)
+    }
+
+    /// Returns `true` while the smooth viewport is actively gliding and needs another display frame.
+    #[inline]
+    pub(crate) fn is_moving(&self) -> bool {
+        !self.paused
+            && self.latest_seq >= 2
+            && self.display_seq + 1e-4 < (self.latest_seq as f64 - Self::HARD_LIMIT_LAG)
+    }
 }
 
 /// Feature-local UI state owned by [`super::PerformanceView`].
@@ -623,5 +748,55 @@ mod tests {
         state.selected_device = SelectedDevice::Memory;
         assert!(!state.reconcile_selection(&perf));
         assert_eq!(state.selected_device, SelectedDevice::Memory);
+    }
+
+    #[test]
+    fn smooth_scroll_clock_glides_continuously_and_stops_when_paused_or_idle() {
+        use std::time::Duration;
+
+        let t0 = Instant::now();
+        let mut clock = SmoothScrollClock::default();
+
+        // Startup (< 3 samples): returns full window and is not moving until >= 2 samples.
+        clock.on_snapshot(Timestamp100Ns::new(10_000_000), Some(1000), false, t0);
+        assert_eq!(clock.advance_frame(t0, 1), (0.0, 59.0));
+        assert!(!clock.is_moving());
+
+        // Second & third samples arrive -> gliding begins smoothly.
+        let t1 = t0 + Duration::from_secs(1);
+        clock.on_snapshot(Timestamp100Ns::new(20_000_000), Some(1000), false, t1);
+        let t2 = t1 + Duration::from_secs(1);
+        clock.on_snapshot(Timestamp100Ns::new(30_000_000), Some(1000), false, t2);
+        let (l0, r0) = clock.advance_frame(t2, 3);
+        assert!(clock.is_moving());
+
+        let (l1, r1) = clock.advance_frame(t2 + Duration::from_millis(50), 3);
+        assert!(
+            r1 > r0 && l1 > l0,
+            "window should glide rightward between ticks"
+        );
+
+        // Pausing immediately stops movement without jumping.
+        clock.on_snapshot(
+            Timestamp100Ns::new(30_000_000),
+            None,
+            false,
+            t2 + Duration::from_millis(50),
+        );
+        assert!(!clock.is_moving());
+        let (lp, rp) = clock.advance_frame(t2 + Duration::from_millis(100), 3);
+        assert!((rp - r1).abs() < 1e-4 && (lp - l1).abs() < 1e-4);
+
+        // Unpausing and letting time pass without new samples eventually hits hard_limit and idles.
+        let mut t_cur = t2 + Duration::from_millis(100);
+        clock.on_snapshot(Timestamp100Ns::new(30_000_000), Some(1000), false, t_cur);
+        for _ in 0..40 {
+            t_cur += Duration::from_millis(100);
+            let _ = clock.advance_frame(t_cur, 10);
+        }
+        assert!(
+            !clock.is_moving(),
+            "stale smooth clock must stop requesting frames once it reaches its lag limit"
+        );
     }
 }
