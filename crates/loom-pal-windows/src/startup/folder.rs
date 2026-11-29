@@ -1,9 +1,12 @@
 //! Startup folder enumeration and offline bounded MS-SHLLINK (`.lnk`) local-path parser.
 
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use loom_pal_api::PalError;
 use loom_types::{StartupEntry, StartupImpact};
+use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows_sys::Win32::System::Registry::HKEY;
 
 use crate::slow_prober::{ensure_com_initialized, extract_icon_rgba, is_unc_path};
@@ -11,8 +14,62 @@ use crate::slow_prober::{ensure_com_initialized, extract_icon_rgba, is_unc_path}
 use super::WindowsStartupManager;
 use super::registry::{APPROVED_FOLDER_SUBKEY, read_approved_map};
 
+/// Relative path under `%APPDATA%` for the per-user Windows Startup folder.
+pub(super) const USER_STARTUP_SUBPATH: &str = r"Microsoft\Windows\Start Menu\Programs\Startup";
+
+/// Relative path under `%PROGRAMDATA%` for the machine-wide Common Startup folder.
+pub(super) const COMMON_STARTUP_SUBPATH: &str = r"Microsoft\Windows\Start Menu\Programs\StartUp";
+
 /// Maximum `.lnk` shortcut file size inspected by the offline local-path parser.
 const MAX_LNK_INSPECT_BYTES: u64 = 64 * 1024;
+
+/// Resolves a Windows Startup folder path from its standard environment variable (`APPDATA` or
+/// `PROGRAMDATA`) and relative Start Menu subpath.
+pub(super) fn resolve_startup_folder_dir(env_var: &str, relative_subpath: &str) -> Option<PathBuf> {
+    std::env::var_os(env_var).map(|base| PathBuf::from(base).join(relative_subpath))
+}
+
+/// Validates that a Startup folder target name is a safe single filename with no path traversal,
+/// drive/stream specifiers, or NUL characters.
+pub(super) fn validate_startup_folder_filename(name: &str) -> Result<(), PalError> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['\\', '/', ':', '\0']) {
+        return Err(PalError::InvalidArgument(format!(
+            "invalid startup folder filename: {name:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Verifies that `file_name` exists inside `folder` as a regular file (never a directory).
+pub(super) fn verify_startup_folder_file_exists(
+    folder: &Path,
+    file_name: &str,
+) -> Result<(), PalError> {
+    validate_startup_folder_filename(file_name)?;
+    let target_path = folder.join(file_name);
+    match std::fs::metadata(&target_path) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(PalError::OsError {
+            code: ERROR_FILE_NOT_FOUND as i32,
+            message: format!(
+                "startup folder target is not a regular file: {}",
+                target_path.display()
+            ),
+        }),
+        Err(err) if err.kind() == ErrorKind::NotFound => Err(PalError::OsError {
+            code: ERROR_FILE_NOT_FOUND as i32,
+            message: format!("startup folder target not found: {}", target_path.display()),
+        }),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => Err(PalError::ElevationRequired),
+        Err(err) => Err(PalError::OsError {
+            code: err.raw_os_error().unwrap_or(ERROR_FILE_NOT_FOUND as i32),
+            message: format!(
+                "failed to stat startup folder target {}: {err}",
+                target_path.display()
+            ),
+        }),
+    }
+}
 
 pub(super) fn collect_startup_folder(
     mgr: &WindowsStartupManager,
@@ -20,14 +77,43 @@ pub(super) fn collect_startup_folder(
     approved_root: HKEY,
     approved_sam_extra: u32,
     id_prefix: &str,
-    out: &mut Vec<StartupEntry>,
-) {
-    let Ok(read_dir) = std::fs::read_dir(folder) else {
-        return;
+) -> Result<Vec<StartupEntry>, PalError> {
+    let read_dir = match std::fs::read_dir(folder) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            return Err(PalError::ElevationRequired);
+        }
+        Err(err) => {
+            return Err(PalError::OsError {
+                code: err.raw_os_error().unwrap_or(-1),
+                message: format!(
+                    "failed to enumerate startup folder {}: {err}",
+                    folder.display()
+                ),
+            });
+        }
     };
-    let approved = read_approved_map(approved_root, APPROVED_FOLDER_SUBKEY, approved_sam_extra);
+    let approved = read_approved_map(approved_root, APPROVED_FOLDER_SUBKEY, approved_sam_extra)?;
+    let mut out = Vec::new();
 
-    for entry in read_dir.flatten() {
+    for entry_res in read_dir {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                return Err(PalError::ElevationRequired);
+            }
+            Err(err) => {
+                return Err(PalError::OsError {
+                    code: err.raw_os_error().unwrap_or(-1),
+                    message: format!(
+                        "failed to read entry in startup folder {}: {err}",
+                        folder.display()
+                    ),
+                });
+            }
+        };
         let path = entry.path();
         if !path.is_file() {
             continue;
@@ -89,6 +175,8 @@ pub(super) fn collect_startup_folder(
             impact,
         });
     }
+
+    Ok(out)
 }
 
 /// Offline bounded MS-SHLLINK (`.lnk`) local base path extractor.

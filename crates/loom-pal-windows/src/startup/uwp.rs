@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 
+use loom_pal_api::PalError;
 use loom_types::{ExeIconRgba, StartupEntry, StartupImpact};
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, S_OK};
 use windows_sys::Win32::Storage::Packaging::Appx::{
@@ -20,7 +21,9 @@ use crate::slow_prober::{
 };
 
 use super::WindowsStartupManager;
-use super::registry::{UWP_STARTUP_ROOT, enum_reg_subkeys, open_reg_key, read_reg_dword};
+use super::registry::{
+    UWP_STARTUP_ROOT, enum_reg_subkeys, open_reg_key, open_reg_key_optional, read_reg_dword,
+};
 
 /// Maximum `AppxManifest.xml` file size read during UWP startup metadata resolution.
 const MAX_MANIFEST_BYTES: u64 = 512 * 1024;
@@ -59,16 +62,27 @@ pub(super) struct ParsedStartupTask {
     pub(super) executable: Option<String>,
 }
 
-pub(super) fn collect_uwp_startup_tasks(mgr: &WindowsStartupManager, out: &mut Vec<StartupEntry>) {
-    let Some(root_key) = open_reg_key(HKEY_CURRENT_USER, UWP_STARTUP_ROOT, KEY_READ) else {
-        return;
+pub(super) fn collect_uwp_startup_tasks(
+    mgr: &WindowsStartupManager,
+) -> Result<Vec<StartupEntry>, PalError> {
+    let Some(root_key) = open_reg_key_optional(
+        HKEY_CURRENT_USER,
+        UWP_STARTUP_ROOT,
+        KEY_READ,
+        "RegOpenKeyExW(UWP StartupRoot)",
+    )?
+    else {
+        return Ok(Vec::new());
     };
 
-    for pkg in enum_reg_subkeys(root_key.as_raw()) {
+    let mut out = Vec::new();
+    for pkg in enum_reg_subkeys(root_key.as_raw())? {
         let Some(pkg_key) = open_reg_key(root_key.as_raw(), &pkg, KEY_READ) else {
             continue;
         };
-        let tasks = enum_reg_subkeys(pkg_key.as_raw());
+        let Ok(tasks) = enum_reg_subkeys(pkg_key.as_raw()) else {
+            continue;
+        };
         let valid_tasks: Vec<(String, u32)> = tasks
             .into_iter()
             .filter_map(|task| {
@@ -145,6 +159,8 @@ pub(super) fn collect_uwp_startup_tasks(mgr: &WindowsStartupManager, out: &mut V
             });
         }
     }
+
+    Ok(out)
 }
 
 pub(super) fn resolve_uwp_package_meta_uncached(
