@@ -813,3 +813,87 @@ fn rapid_lease_drop_and_reacquire_while_paused_recovers_after_skipped_poll() {
 
     coord.shutdown();
 }
+
+#[test]
+fn start_dormant_skips_boot_tick_until_awakened_and_trim_dormant_memory_clears_tables() {
+    let mut app = MockProcSpec::new(401, 2_000, 0, "loom-test.exe");
+    app.category = ProcessCategory::App;
+    app.cpu_delta_per_tick = 500_000;
+
+    let state = MockState::new(vec![app]);
+    let backend = MockBackend::from_state(Arc::clone(&state));
+    let settings = AppSettings {
+        refresh_speed: RefreshSpeed::High500Ms,
+        ..AppSettings::default()
+    };
+    let config = EngineConfig {
+        startup_calibration_delay: Duration::from_millis(30),
+        start_dormant: true,
+        ..EngineConfig::default()
+    };
+    let coord = EngineCoordinator::with_config(backend, settings, config).unwrap();
+
+    // While started dormant (`--start-in-tray`), zero sampling ticks must run on boot.
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        state.sample_proc_calls.load(Ordering::Acquire),
+        0,
+        "start_dormant must skip Tick 0 until awakened"
+    );
+    assert_eq!(coord.snapshot().revisions.processes, 0);
+
+    // Wake from dormant startup -> Tick 0 runs immediately and populates processes.
+    coord
+        .send_command_with_reply(EngineCommand::SetWindowDormant(false))
+        .unwrap()
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(1), || {
+            !coord.snapshot().processes.rows.is_empty()
+        }),
+        "waking from start_dormant must populate process rows"
+    );
+
+    // Enter Stage 2 dormancy and trim dormant memory -> heavy snapshot slices clear without
+    // bumping revisions or triggering extra ticks.
+    coord
+        .send_command_with_reply(EngineCommand::SetWindowDormant(true))
+        .unwrap()
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap();
+    let rev_before_trim = coord.snapshot().revisions;
+    let calls_before_trim = state.sample_proc_calls.load(Ordering::Acquire);
+    coord
+        .send_command_with_reply(EngineCommand::TrimDormantMemory)
+        .unwrap()
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap();
+
+    let trimmed = coord.snapshot();
+    assert!(
+        trimmed.processes.rows.is_empty(),
+        "TrimDormantMemory must release heavy process rows while dormant"
+    );
+    assert_eq!(trimmed.revisions, rev_before_trim);
+    assert_eq!(
+        state.sample_proc_calls.load(Ordering::Acquire),
+        calls_before_trim
+    );
+
+    // Waking back up re-projects fresh process rows cleanly.
+    coord
+        .send_command_with_reply(EngineCommand::SetWindowDormant(false))
+        .unwrap()
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(1), || {
+            !coord.snapshot().processes.rows.is_empty()
+                && coord.snapshot().revisions.processes > rev_before_trim.processes
+        }),
+        "waking after TrimDormantMemory must immediately re-populate processes"
+    );
+
+    coord.shutdown();
+}

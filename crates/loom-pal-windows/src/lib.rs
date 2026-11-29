@@ -99,12 +99,24 @@ impl PlatformBackend for WindowsBackend {
         fast_sampler::boost_self_priority();
     }
 
+    fn set_self_background_mode(background: bool) {
+        fast_sampler::set_self_background_mode(background);
+    }
+
+    fn trim_self_working_set() {
+        fast_sampler::trim_self_working_set();
+    }
+
     fn set_main_window_always_on_top(enabled: bool) {
         window::set_main_window_always_on_top(enabled);
     }
 
     fn is_main_window_minimized() -> bool {
         window::is_main_window_minimized()
+    }
+
+    fn hide_main_window() -> bool {
+        window::hide_main_window()
     }
 
     fn restore_and_focus_main_window() {

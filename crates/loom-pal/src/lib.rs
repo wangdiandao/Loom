@@ -42,7 +42,13 @@ pub mod window {
         NativeBackend::is_main_window_minimized()
     }
 
-    /// Restores Loom's primary native window (if minimized) and brings it to foreground focus.
+    /// Hides Loom's primary native window without destroying its GPU surface for instant wake.
+    #[inline]
+    pub fn hide_main_window() -> bool {
+        NativeBackend::hide_main_window()
+    }
+
+    /// Restores Loom's primary native window (if minimized or hidden) and brings it to foreground focus.
     #[inline]
     pub fn restore_and_focus_main_window() {
         NativeBackend::restore_and_focus_main_window();
@@ -52,6 +58,23 @@ pub mod window {
     #[inline]
     pub fn system_accent_color() -> Option<(u8, u8, u8)> {
         NativeBackend::system_accent_color()
+    }
+}
+
+/// Cross-platform static facade for self-process power throttling and working-set trimming.
+pub mod power {
+    use crate::{NativeBackend, PlatformBackend};
+
+    /// Switches Loom into (`true`) or out of (`false`) low-power background mode (EcoQoS / normal priority).
+    #[inline]
+    pub fn set_background_mode(background: bool) {
+        NativeBackend::set_self_background_mode(background);
+    }
+
+    /// Hints the OS memory manager to trim idle physical pages from Loom's working set.
+    #[inline]
+    pub fn trim_working_set() {
+        NativeBackend::trim_self_working_set();
     }
 }
 

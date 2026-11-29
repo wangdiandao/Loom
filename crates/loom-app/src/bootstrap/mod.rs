@@ -1,30 +1,28 @@
-//! Progressive startup pipeline, window lifecycle orchestration, tray residency, and PAL window helpers.
+//! Progressive startup pipeline, two-stage tray dormancy, headless tray boot, and PAL window helpers.
 
 mod assets;
 mod cli;
 mod signals;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, BorrowAppContext as _, Bounds, Entity, Global, QuitMode,
-    Subscription, Window, WindowBounds, WindowDecorations, WindowKind, WindowOptions, point, px,
-    size,
+    AnyWindowHandle, App, AppContext as _, BorrowAppContext as _, Bounds, Entity, Global,
+    GraphicalEnvironment, QuitMode, Subscription, Task, Window, WindowBounds, WindowOptions,
+    WindowingRequest, point, px, size,
 };
 use loom_config::{AppSettings, ConfigStore, WindowGeometry};
 use loom_engine::{EngineCommand, EngineCoordinator};
 use loom_pal::{
     GlobalHotkeyController, NativeBackend, PalError, PlatformBackend, SingleInstanceGuard,
 };
-use loom_types::{CapabilityFlags, ProcessKey};
+use loom_types::CapabilityFlags;
 
 use crate::bridge::{UiStore, apply_theme};
 use crate::i18n;
-use crate::shell::{
-    AppShell, NavigationIntent, Route, TRAY_OVERVIEW_HEIGHT, TRAY_OVERVIEW_WIDTH, TrayAction,
-    TrayController, TrayEventSignal, TrayOverviewView,
-};
+use crate::shell::{AppShell, Route, TrayAction, TrayController, TrayEventSignal};
 use crate::startup_trace;
 
 use self::assets::LoomAssets;
@@ -34,20 +32,27 @@ use self::signals::{ActivationWakeSignal, HotkeyWakeSignal};
 /// Single-instance OS mutex identifier shared across normal launches of Loom.
 const SINGLE_INSTANCE_ID: &str = "io.github.wangdiandao.loom.single-instance";
 
+/// Idle window in Stage 1 shallow tray dormancy (`SW_HIDE`, instant `< 5 ms` wakeup) before
+/// transitioning to Stage 2 deep headless dormancy (window teardown, `VSyncProvider` stop,
+/// `DirectXDevices` release, dormant engine memory trim, EcoQoS, and working-set trim).
+const DEEP_DORMANCY_DELAY: Duration = Duration::from_secs(20);
+
 const DEFAULT_WINDOW_WIDTH: f32 = 1120.0;
 const DEFAULT_WINDOW_HEIGHT: f32 = 720.0;
 const MIN_WINDOW_WIDTH: f32 = 760.0;
 const MIN_WINDOW_HEIGHT: f32 = 500.0;
 
-/// Application-wide GPUI global managing the active windows, tray icon, global hotkey, and exit policy.
+/// Application-wide GPUI global managing the active window, tray icon, two-stage dormancy,
+/// global hotkey, and exit policy.
 struct AppRuntime {
     store: Entity<UiStore>,
     active_window: Option<AnyWindowHandle>,
-    active_shell: Option<Entity<AppShell>>,
     main_window_visible: bool,
-    tray_overview_window: Option<AnyWindowHandle>,
+    shallow_hidden_in_tray: bool,
+    deep_dormant_headless: bool,
+    waking_windowed: bool,
+    deep_dormancy_task: Option<Task<()>>,
     active_route: Route,
-    pending_details_highlight: Option<ProcessKey>,
     hiding_to_tray: bool,
     explicit_exit: bool,
     post_frame_initialized: bool,
@@ -67,7 +72,8 @@ pub(crate) fn run(args: LaunchArgs, raw_args: Vec<String>) {
     // 1. Optional cross-UIPI single-instance mutex lock (bypassed when `--allow-multiple` is set).
     //    Pass `on_activate = None` here so we acquire only the named mutex without creating a
     //    hidden receiver window or thread on the cold-start critical path; the `WM_COPYDATA`
-    //    receiver starts non-blockingly once the first UI frame paints.
+    //    receiver starts non-blockingly once the first UI frame paints (or immediately when
+    //    booting headless into the tray).
     let activation_signal = ActivationWakeSignal::default();
     let single_instance = if args.allow_multiple {
         None
@@ -116,14 +122,16 @@ pub(crate) fn run(args: LaunchArgs, raw_args: Vec<String>) {
     let initial_route = args
         .restore_route
         .unwrap_or_else(|| Route::from_startup_page(settings.startup_page));
+    let start_in_tray = args.start_in_tray;
 
     // 4. Spawn EngineCoordinator BEFORE opening the window so sampler construction, slow-pool
-    //    creation, and Tick 0 execute on `loom-fast-sampler` in parallel with GPUI/DirectX init!
-    //    Enable MonitorDomain::Processes lease gating so switching away from the Processes
-    //    tab (with no tray quick-overview open) skips per-tick Processes table projection.
+    //    creation, and Tick 0 execute on `loom-fast-sampler` in parallel with GPUI/DirectX init.
+    //    When `--start-in-tray` is set, start the coordinator dormant (skipping Tick 0 until
+    //    the user first wakes Loom).
     let engine_config = loom_engine::EngineConfig {
         gate_processes_by_lease: true,
-        project_processes_on_boot: initial_route == Route::Processes,
+        project_processes_on_boot: !start_in_tray && initial_route == Route::Processes,
+        start_dormant: start_in_tray,
         ..loom_engine::EngineConfig::default()
     };
     let coordinator = match NativeBackend::initialize().and_then(|backend| {
@@ -137,68 +145,98 @@ pub(crate) fn run(args: LaunchArgs, raw_args: Vec<String>) {
     };
     startup_trace::mark("engine_spawned");
 
-    // 5. Launch GPUI Kit application event loop and open the main window.
-    //    Use `QuitMode::Explicit` so closing the window with `close_to_tray` / `minimize_to_tray`
-    //    enabled destroys the GPUI window (0% GPU) while keeping the tray icon alive.
-    gpui_kit::application()
+    // 5. Launch GPUI Kit application event loop.
+    //    Use `QuitMode::Explicit` so hiding/closing to tray can tear down GPUI windows and
+    //    detach GPU/VSync cleanly while keeping the system tray alive.
+    let app = gpui_kit::application()
         .with_assets(LoomAssets)
-        .with_quit_mode(QuitMode::Explicit)
-        .run(move |cx| {
-            startup_trace::mark("gpui_app_ready");
-            gpui_kit::init(cx);
-            startup_trace::mark("gpui_kit_init");
+        .with_quit_mode(QuitMode::Explicit);
+    let app = if start_in_tray {
+        app.with_windowing(WindowingRequest::Headless)
+    } else {
+        app
+    };
 
-            let initial_hotkey = settings.global_hotkey.clone();
-            let store = cx.new(|cx| UiStore::new(coordinator, config_store, settings, cx));
-            startup_trace::mark("store_created");
+    app.run(move |cx| {
+        startup_trace::mark("gpui_app_ready");
+        gpui_kit::init(cx);
+        startup_trace::mark("gpui_kit_init");
 
-            cx.set_global(AppRuntime {
-                store,
-                active_window: None,
-                active_shell: None,
-                main_window_visible: false,
-                tray_overview_window: None,
-                active_route: initial_route,
-                pending_details_highlight: None,
-                hiding_to_tray: false,
-                explicit_exit: false,
-                post_frame_initialized: false,
-                initial_hotkey,
-                tray: None,
-                hotkey: None,
-                hotkey_signal: None,
-                activation_signal: Some(activation_signal),
-                _window_closed_sub: None,
-                single_instance,
-            });
+        let initial_hotkey = settings.global_hotkey.clone();
+        let store = cx.new(|cx| {
+            UiStore::new_with_dormancy(coordinator, config_store, settings, start_in_tray, cx)
+        });
+        startup_trace::mark("store_created");
 
-            let closed_sub = cx.on_window_closed(|cx, closed_id| {
-                handle_window_closed(cx, closed_id);
-            });
-            cx.update_global::<AppRuntime, _>(|runtime, _| {
-                runtime._window_closed_sub = Some(closed_sub);
-            });
+        cx.set_global(AppRuntime {
+            store,
+            active_window: None,
+            main_window_visible: false,
+            shallow_hidden_in_tray: false,
+            deep_dormant_headless: false,
+            waking_windowed: false,
+            deep_dormancy_task: None,
+            active_route: initial_route,
+            hiding_to_tray: false,
+            explicit_exit: false,
+            post_frame_initialized: false,
+            initial_hotkey,
+            tray: None,
+            hotkey: None,
+            hotkey_signal: None,
+            activation_signal: Some(activation_signal),
+            _window_closed_sub: None,
+            single_instance,
+        });
 
-            // Open the main window first (applying theme/accent once with `Some(window)`).
-            // Single-instance receiver, Explorer tray icon, and global hotkey are deferred
-            // strictly past first-frame paint via `window.on_next_frame` inside `open_main_window`.
-            if let Err(err) = open_main_window(cx) {
-                tracing::error!(%err, "failed to open Loom main window");
-                cx.quit();
+        let closed_sub = cx.on_window_closed(|cx, closed_id| {
+            handle_window_closed(cx, closed_id);
+        });
+        cx.update_global::<AppRuntime, _>(|runtime, _| {
+            runtime._window_closed_sub = Some(closed_sub);
+        });
+
+        if start_in_tray {
+            initialize_post_frame_shell(cx);
+            if cx.global::<AppRuntime>().tray.is_some() {
+                cx.update_global::<AppRuntime, _>(|runtime, _| {
+                    runtime.deep_dormant_headless = true;
+                });
+                loom_pal::power::set_background_mode(true);
+                loom_pal::power::trim_working_set();
+                startup_trace::mark("headless_tray_ready");
+                complete_taskmgr_handshakes(true, cx);
+                loom_pal::admin::acknowledge(&raw_args);
                 return;
             }
-            startup_trace::mark("main_window_opened");
-
-            // Complete any pending startup Task Manager readiness handshake and acknowledge any
-            // persistent administrator broker waiting for this window to appear.
-            complete_taskmgr_handshakes(false, cx);
+            // Fall back to windowed launch if the desktop session cannot host a tray icon.
+            show_or_reopen_main_window(cx);
+            complete_taskmgr_handshakes(true, cx);
             loom_pal::admin::acknowledge(&raw_args);
-        });
+            return;
+        }
+
+        // Open the main window first (applying theme/accent once with `Some(window)`).
+        // Single-instance receiver, Explorer tray icon, and global hotkey are deferred
+        // strictly past first-frame paint via `window.on_next_frame` inside `open_main_window`.
+        if let Err(err) = open_main_window(cx) {
+            tracing::error!(%err, "failed to open Loom main window");
+            cx.quit();
+            return;
+        }
+        startup_trace::mark("main_window_opened");
+
+        // Complete any pending startup Task Manager readiness handshake and acknowledge any
+        // persistent administrator broker waiting for this window to appear.
+        complete_taskmgr_handshakes(false, cx);
+        loom_pal::admin::acknowledge(&raw_args);
+    });
 }
 
-/// Completes non-critical desktop shell integrations strictly after the first frame has painted:
-/// starts the deferred cross-UIPI `WM_COPYDATA` receiver, registers the system tray icon, and
-/// registers any configured global wakeup hotkey.
+/// Completes non-critical desktop shell integrations strictly after the first frame has painted
+/// (or immediately during headless `--start-in-tray` startup): starts the deferred cross-UIPI
+/// `WM_COPYDATA` receiver, registers the system tray icon, and registers any configured global
+/// wakeup hotkey.
 fn initialize_post_frame_shell(cx: &mut App) {
     if !cx.has_global::<AppRuntime>() {
         return;
@@ -263,10 +301,6 @@ fn spawn_tray_event_loop(signal: TrayEventSignal, cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Some(action) = signal.next().await {
             let should_continue = cx.update(|cx| match action {
-                TrayAction::QuickOverview => {
-                    toggle_tray_overview_window(cx);
-                    true
-                }
                 TrayAction::Show => {
                     show_or_reopen_main_window(cx);
                     true
@@ -356,42 +390,13 @@ fn build_window_options(settings: &AppSettings) -> WindowOptions {
     }
 }
 
-fn build_tray_overview_window_options(cx: &App) -> WindowOptions {
-    let margin_x = px(12.0);
-    let margin_bottom = px(12.0);
-    let win_size = size(px(TRAY_OVERVIEW_WIDTH), px(TRAY_OVERVIEW_HEIGHT));
-
-    let origin = if let Some(display) = cx.primary_display() {
-        let visible = display.visible_bounds();
-        let x = (visible.right() - win_size.width - margin_x).max(visible.left());
-        let y = (visible.bottom() - win_size.height - margin_bottom).max(visible.top());
-        point(x, y)
-    } else {
-        point(px(640.0), px(220.0))
-    };
-
-    WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, win_size))),
-        titlebar: None,
-        focus: true,
-        show: true,
-        kind: WindowKind::PopUp,
-        is_movable: false,
-        is_resizable: false,
-        is_minimizable: false,
-        window_decorations: Some(WindowDecorations::Client),
-        ..Default::default()
-    }
-}
-
 fn sync_dormancy(cx: &mut App) {
     if !cx.has_global::<AppRuntime>() {
         return;
     }
     let (store, should_be_dormant) = {
         let runtime = cx.global::<AppRuntime>();
-        let any_active_surface = (runtime.active_window.is_some() && runtime.main_window_visible)
-            || runtime.tray_overview_window.is_some();
+        let any_active_surface = runtime.active_window.is_some() && runtime.main_window_visible;
         (runtime.store.clone(), !any_active_surface)
     };
     store.update(cx, |store, cx| {
@@ -399,72 +404,139 @@ fn sync_dormancy(cx: &mut App) {
     });
 }
 
-fn close_tray_overview_window(cx: &mut App) {
-    if !cx.has_global::<AppRuntime>() {
-        return;
-    }
-    let existing =
-        cx.update_global::<AppRuntime, _>(|runtime, _| runtime.tray_overview_window.take());
-    if let Some(handle) = existing {
-        let _ = handle.update(cx, |_, window, _| {
-            window.remove_window();
+fn cancel_deep_dormancy_timer(cx: &mut App) {
+    if cx.has_global::<AppRuntime>() {
+        cx.update_global::<AppRuntime, _>(|runtime, _| {
+            runtime.deep_dormancy_task = None;
         });
     }
 }
 
-fn toggle_tray_overview_window(cx: &mut App) {
+fn schedule_deep_dormancy(cx: &mut App) {
     if !cx.has_global::<AppRuntime>() {
         return;
     }
-    if cx.global::<AppRuntime>().tray_overview_window.is_some() {
-        close_tray_overview_window(cx);
-        sync_dormancy(cx);
+    let task = cx.spawn(async move |cx| {
+        cx.background_executor().timer(DEEP_DORMANCY_DELAY).await;
+        cx.update(|cx| {
+            transition_shallow_to_deep_dormancy(cx);
+        });
+    });
+    cx.update_global::<AppRuntime, _>(|runtime, _| {
+        runtime.deep_dormancy_task = Some(task);
+    });
+}
+
+/// Transitions Stage 1 shallow tray dormancy (`SW_HIDE`) into Stage 2 deep headless dormancy
+/// once [`DEEP_DORMANCY_DELAY`] elapses without user wakeup.
+fn transition_shallow_to_deep_dormancy(cx: &mut App) {
+    if !cx.has_global::<AppRuntime>() {
         return;
     }
-
-    let (store, theme, accent_color) = {
-        let runtime = cx.global::<AppRuntime>();
-        let store = runtime.store.clone();
-        let settings = store.read(cx).settings();
-        (store, settings.theme, settings.accent_color)
+    let window_to_close = {
+        let runtime = cx.global_mut::<AppRuntime>();
+        runtime.deep_dormancy_task = None;
+        if runtime.explicit_exit
+            || runtime.main_window_visible
+            || !runtime.shallow_hidden_in_tray
+            || runtime.waking_windowed
+        {
+            return;
+        }
+        runtime.shallow_hidden_in_tray = false;
+        runtime.hiding_to_tray = true;
+        runtime.active_window
     };
 
-    // Wake sampling before opening the popover so vitals & top processes update immediately.
-    store.update(cx, |store, cx| {
-        store.set_window_dormant(false, cx);
-        let _ = store.dispatch_command(EngineCommand::ForceRefresh);
-    });
-
-    let options = build_tray_overview_window_options(cx);
-    match gpui_kit::open_window(options, cx, move |window, cx| {
-        apply_theme(theme, accent_color, Some(window), cx);
-        cx.new(|cx| TrayOverviewView::new(store, window, cx))
-    }) {
-        Ok((handle, _view)) => {
+    if let Some(handle) = window_to_close {
+        let removed = handle.update(cx, |_, window, _| {
+            window.remove_window();
+        });
+        if removed.is_err() {
             cx.update_global::<AppRuntime, _>(|runtime, _| {
-                runtime.tray_overview_window = Some(handle);
+                runtime.active_window = None;
+                runtime.hiding_to_tray = false;
             });
+            cx.defer(enter_deep_tray_dormancy);
         }
-        Err(err) => {
-            tracing::error!(%err, "failed to open tray quick overview popover");
-            sync_dormancy(cx);
-        }
+    } else {
+        cx.defer(enter_deep_tray_dormancy);
     }
 }
 
+/// Completes Stage 2 deep tray dormancy once zero GPUI windows remain open:
+/// releases all window-scoped GPU resources (swap chain, DirectComposition target, texture
+/// atlas, and mounted views), trims dormant engine caches, enables Windows EcoQoS + normal
+/// priority, and flushes idle physical pages.
+///
+/// Note: once a windowed session has created the shared platform `DirectXDevices`, we keep it
+/// warm instead of cycling `WindowingRequest::Headless` (`detach_gpu`) -> `Windowed` (`attach_gpu`),
+/// because repeated `D3D11CreateDevice` calls leak ~100 driver worker threads and ~40 MB of
+/// private commit per cycle on NVIDIA/DX11 drivers, whereas tearing down the window alone already
+/// achieves `0 ms` CPU and ~5 MB working set with zero thread/memory growth across wake cycles.
+/// Pure headless boot via `--start-in-tray` still starts with `WindowingRequest::Headless` so GPU
+/// initialization is skipped completely (~1.9 MB WS, ~10 threads) until the first user wakeup.
+fn enter_deep_tray_dormancy(cx: &mut App) {
+    if !cx.has_global::<AppRuntime>() {
+        return;
+    }
+    let store = {
+        let runtime = cx.global_mut::<AppRuntime>();
+        if runtime.explicit_exit
+            || runtime.active_window.is_some()
+            || runtime.main_window_visible
+            || runtime.waking_windowed
+        {
+            return;
+        }
+        runtime.shallow_hidden_in_tray = false;
+        runtime.deep_dormancy_task = None;
+        runtime.deep_dormant_headless = true;
+        runtime.store.clone()
+    };
+
+    store.update(cx, |store, _| {
+        store.trim_dormant_memory();
+    });
+    loom_pal::power::set_background_mode(true);
+    loom_pal::power::trim_working_set();
+
+    // Trim working set a second time once `WindowsWindow::drop`'s async `DestroyWindow` finishes
+    // releasing the swap chain, texture atlas, and DirectComposition surfaces.
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(200))
+            .await;
+        cx.update(|cx| {
+            if cx.has_global::<AppRuntime>() {
+                let runtime = cx.global::<AppRuntime>();
+                if !runtime.explicit_exit
+                    && runtime.active_window.is_none()
+                    && !runtime.main_window_visible
+                    && !runtime.waking_windowed
+                {
+                    loom_pal::power::trim_working_set();
+                }
+            }
+        });
+    })
+    .detach();
+
+    tracing::info!("Loom entered Stage 2 deep tray dormancy (window torn down, EcoQoS active)");
+}
+
 fn open_main_window(cx: &mut App) -> gpui_kit::Result<()> {
-    let (store, route, pending_highlight, settings) = {
+    let (store, route, settings) = {
         let runtime = cx.global_mut::<AppRuntime>();
         let store = runtime.store.clone();
         let route = runtime.active_route;
-        let pending_highlight = runtime.pending_details_highlight.take();
         let settings = store.read(cx).settings().clone();
-        (store, route, pending_highlight, settings)
+        (store, route, settings)
     };
 
     let options = build_window_options(&settings);
     let needs_post_frame = !cx.global::<AppRuntime>().post_frame_initialized;
-    let (window_handle, shell) = gpui_kit::open_window(options, cx, move |window, cx| {
+    let (window_handle, _shell) = gpui_kit::open_window(options, cx, move |window, cx| {
         let initial_system_accent =
             apply_theme(settings.theme, settings.accent_color, Some(window), cx);
         if needs_post_frame {
@@ -478,39 +550,45 @@ fn open_main_window(cx: &mut App) -> gpui_kit::Result<()> {
                 });
             });
         }
-        cx.new(|cx| {
-            AppShell::new_with_highlight(
-                store,
-                route,
-                pending_highlight,
-                initial_system_accent,
-                window,
-                cx,
-            )
-        })
+        cx.new(|cx| AppShell::new_with_accent(store, route, initial_system_accent, window, cx))
     })?;
 
     cx.update_global::<AppRuntime, _>(|runtime, _| {
         runtime.active_window = Some(window_handle);
-        runtime.active_shell = Some(shell);
         runtime.main_window_visible = true;
+        runtime.shallow_hidden_in_tray = false;
+        runtime.deep_dormant_headless = false;
         runtime.hiding_to_tray = false;
+        runtime.deep_dormancy_task = None;
     });
 
     Ok(())
 }
 
 fn show_or_reopen_main_window(cx: &mut App) {
-    close_tray_overview_window(cx);
+    if !cx.has_global::<AppRuntime>() {
+        return;
+    }
 
-    let (existing, was_visible, store) = {
+    cancel_deep_dormancy_timer(cx);
+
+    let (existing, was_visible, waking_windowed, store) = {
         let runtime = cx.global::<AppRuntime>();
+        if runtime.explicit_exit {
+            return;
+        }
         (
             runtime.active_window,
             runtime.main_window_visible,
+            runtime.waking_windowed,
             runtime.store.clone(),
         )
     };
+
+    // Always restore HIGH_PRIORITY_CLASS and clear EcoQoS before waking UI or sampling.
+    loom_pal::power::set_background_mode(false);
+
+    // Stage 1 instant wake path: main window is still mounted (hidden via SW_HIDE or minimized).
     if let Some(handle) = existing {
         loom_pal::window::restore_and_focus_main_window();
         let updated = handle.update(cx, |_, window, _| {
@@ -519,6 +597,8 @@ fn show_or_reopen_main_window(cx: &mut App) {
         if updated.is_ok() {
             cx.update_global::<AppRuntime, _>(|runtime, _| {
                 runtime.main_window_visible = true;
+                runtime.shallow_hidden_in_tray = false;
+                runtime.deep_dormant_headless = false;
             });
             sync_dormancy(cx);
             if !was_visible {
@@ -528,74 +608,71 @@ fn show_or_reopen_main_window(cx: &mut App) {
         }
     }
 
+    if waking_windowed {
+        return;
+    }
+
+    // Stage 2 parallel wakeup pipeline:
+    // Wake the fast-lane sampler and enqueue `ForceRefresh` BEFORE re-attaching GPU / creating
+    // the window so fresh OS sampling overlaps completely with DirectX initialization.
     store.update(cx, |store, cx| {
         store.set_window_dormant(false, cx);
         let _ = store.dispatch_command(EngineCommand::ForceRefresh);
     });
 
-    if let Err(err) = open_main_window(cx) {
-        tracing::error!(%err, "failed to reopen Loom window from system tray");
-    }
-}
-
-/// Restores or reopens the main Loom window from the tray Quick Overview popover,
-/// optionally navigating directly to `Details` highlighted at `jump_key`.
-pub(crate) fn open_main_window_from_tray_overview(jump_key: Option<ProcessKey>, cx: &mut App) {
-    if !cx.has_global::<AppRuntime>() {
-        return;
-    }
-
-    close_tray_overview_window(cx);
-
-    if let Some(key) = jump_key {
-        let existing = {
-            let runtime = cx.global::<AppRuntime>();
-            runtime.active_window.zip(runtime.active_shell.clone())
-        };
-        if let Some((handle, shell)) = existing {
-            loom_pal::window::restore_and_focus_main_window();
-            let updated = handle.update(cx, |_, window, cx| {
-                window.activate_window();
-                shell.update(cx, |shell, cx| {
-                    shell.handle_external_intent(NavigationIntent::JumpToDetails(key), window, cx);
-                });
-            });
-            if updated.is_ok() {
-                cx.update_global::<AppRuntime, _>(|runtime, _| {
-                    runtime.main_window_visible = true;
-                });
-                sync_dormancy(cx);
-                return;
-            }
-        }
-
+    if cx.graphical_environment().is_none() {
         cx.update_global::<AppRuntime, _>(|runtime, _| {
-            runtime.active_route = Route::Details;
-            runtime.pending_details_highlight = Some(key);
+            runtime.waking_windowed = true;
+            runtime.deep_dormant_headless = false;
         });
+        let attach_task =
+            cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect()));
+        cx.spawn(async move |cx| {
+            let attach_res = attach_task.await;
+            cx.update(|cx| {
+                if !cx.has_global::<AppRuntime>() {
+                    return;
+                }
+                let explicit_exit = cx.update_global::<AppRuntime, _>(|runtime, _| {
+                    runtime.waking_windowed = false;
+                    runtime.explicit_exit
+                });
+                if explicit_exit {
+                    return;
+                }
+                match attach_res {
+                    Ok(()) => {
+                        if let Err(err) = open_main_window(cx) {
+                            tracing::error!(
+                                %err,
+                                "failed to reopen Loom window after GPU re-attach"
+                            );
+                            sync_dormancy(cx);
+                        } else {
+                            loom_pal::window::restore_and_focus_main_window();
+                        }
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            %err,
+                            "failed to re-attach GPU from headless tray dormancy"
+                        );
+                        sync_dormancy(cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    } else if let Err(err) = open_main_window(cx) {
+        tracing::error!(%err, "failed to reopen Loom window from system tray");
+        sync_dormancy(cx);
+    } else {
+        loom_pal::window::restore_and_focus_main_window();
     }
-
-    show_or_reopen_main_window(cx);
 }
 
 fn handle_window_closed(cx: &mut App, closed_id: gpui_kit::WindowId) {
     if !cx.has_global::<AppRuntime>() {
-        return;
-    }
-
-    // First check if the closed window was the lightweight tray Quick Overview popover.
-    let closed_tray_overview = cx.update_global::<AppRuntime, _>(|runtime, _| {
-        let matched = runtime
-            .tray_overview_window
-            .is_some_and(|handle| handle.window_id() == closed_id);
-        if matched {
-            runtime.tray_overview_window = None;
-        }
-        matched
-    });
-    if closed_tray_overview {
-        tracing::debug!("tray quick overview popover destroyed (0% GPU)");
-        sync_dormancy(cx);
         return;
     }
 
@@ -608,8 +685,9 @@ fn handle_window_closed(cx: &mut App, closed_id: gpui_kit::WindowId) {
             return;
         }
         runtime.active_window = None;
-        runtime.active_shell = None;
         runtime.main_window_visible = false;
+        runtime.shallow_hidden_in_tray = false;
+        runtime.deep_dormancy_task = None;
         let hiding = std::mem::take(&mut runtime.hiding_to_tray);
         let explicit_exit = runtime.explicit_exit;
         let has_tray = runtime.tray.is_some();
@@ -624,8 +702,9 @@ fn handle_window_closed(cx: &mut App, closed_id: gpui_kit::WindowId) {
     }
 
     if stay_in_tray {
-        tracing::info!("Loom window closed to system tray (0% GPU dormant mode)");
+        tracing::info!("Loom window closed to system tray; entering Stage 2 deep tray dormancy");
         sync_dormancy(cx);
+        cx.defer(enter_deep_tray_dormancy);
     } else {
         quit_application(cx);
     }
@@ -642,9 +721,13 @@ fn quit_application(cx: &mut App) {
         return;
     }
 
-    let (store, active_window, tray_overview_window) = {
+    let (store, active_window) = {
         let runtime = cx.global_mut::<AppRuntime>();
         runtime.explicit_exit = true;
+        runtime.deep_dormancy_task = None;
+        runtime.shallow_hidden_in_tray = false;
+        runtime.deep_dormant_headless = false;
+        runtime.waking_windowed = false;
         if let Some(signal) = runtime.hotkey_signal.take() {
             signal.close();
         }
@@ -654,20 +737,9 @@ fn quit_application(cx: &mut App) {
         runtime.hotkey = None;
         runtime.tray = None;
         runtime.single_instance = None;
-        runtime.active_shell = None;
         runtime.main_window_visible = false;
-        (
-            runtime.store.clone(),
-            runtime.active_window.take(),
-            runtime.tray_overview_window.take(),
-        )
+        (runtime.store.clone(), runtime.active_window.take())
     };
-
-    if let Some(handle) = tray_overview_window {
-        let _ = handle.update(cx, |_, window, _| {
-            window.remove_window();
-        });
-    }
 
     if let Some(handle) = active_window {
         let _ = handle.update(cx, |_, window, _| {
@@ -677,6 +749,74 @@ fn quit_application(cx: &mut App) {
 
     store.read(cx).coordinator().shutdown();
     cx.quit();
+}
+
+/// Attempts Stage 1 shallow hide (`SW_HIDE`) when the user clicks the window close button with
+/// `close_to_tray` enabled.
+///
+/// Returns `true` when the window was hidden in Stage 1 (caller should cancel close via
+/// `on_window_should_close -> false`), or `false` when the window should proceed to close
+/// normally (either exiting or falling back to immediate teardown on platforms without `SW_HIDE`).
+pub(crate) fn try_hide_main_window_on_close(cx: &mut App) -> bool {
+    if !cx.has_global::<AppRuntime>() {
+        return false;
+    }
+    let can_hide = {
+        let runtime = cx.global::<AppRuntime>();
+        !runtime.explicit_exit
+            && runtime.tray.is_some()
+            && runtime.store.read(cx).settings().close_to_tray
+    };
+    if !can_hide {
+        return false;
+    }
+    if !loom_pal::window::hide_main_window() {
+        return false;
+    }
+
+    cx.update_global::<AppRuntime, _>(|runtime, _| {
+        runtime.main_window_visible = false;
+        runtime.shallow_hidden_in_tray = true;
+    });
+    sync_dormancy(cx);
+    schedule_deep_dormancy(cx);
+    tracing::info!(
+        delay_secs = DEEP_DORMANCY_DELAY.as_secs(),
+        "Loom hidden to tray (Stage 1 shallow dormancy; instant wakeup)"
+    );
+    true
+}
+
+/// Hides a minimized main window into Stage 1 shallow tray dormancy (`SW_HIDE`) when
+/// `minimize_to_tray` is enabled, falling back to immediate window teardown if the platform
+/// cannot hide the native window.
+pub(crate) fn hide_minimized_window_to_tray(window: &mut Window, cx: &mut App) {
+    if !cx.has_global::<AppRuntime>() {
+        return;
+    }
+    let has_tray = cx.global::<AppRuntime>().tray.is_some();
+    if !has_tray {
+        set_main_window_visible(false, cx);
+        return;
+    }
+
+    if loom_pal::window::hide_main_window() {
+        cx.update_global::<AppRuntime, _>(|runtime, _| {
+            runtime.main_window_visible = false;
+            runtime.shallow_hidden_in_tray = true;
+        });
+        sync_dormancy(cx);
+        schedule_deep_dormancy(cx);
+        tracing::info!(
+            delay_secs = DEEP_DORMANCY_DELAY.as_secs(),
+            "Loom minimized to tray (Stage 1 shallow dormancy; instant wakeup)"
+        );
+    } else {
+        cx.update_global::<AppRuntime, _>(|runtime, _| {
+            runtime.hiding_to_tray = true;
+        });
+        window.remove_window();
+    }
 }
 
 /// Records the active [`Route`] so reopening from the system tray restores the same page.
@@ -697,27 +837,26 @@ pub(crate) fn active_route(cx: &App) -> Option<Route> {
     }
 }
 
-/// Updates the main window visibility state and reconciles engine dormancy across all shell windows.
+/// Updates the main window visibility state and reconciles engine dormancy.
 ///
 /// Returns `true` when [`AppRuntime`] handled dormancy orchestration, or `false` in standalone tests.
 pub(crate) fn set_main_window_visible(visible: bool, cx: &mut App) -> bool {
     if cx.has_global::<AppRuntime>() {
+        if visible {
+            cancel_deep_dormancy_timer(cx);
+            loom_pal::power::set_background_mode(false);
+        }
         cx.update_global::<AppRuntime, _>(|runtime, _| {
             runtime.main_window_visible = visible;
+            if visible {
+                runtime.shallow_hidden_in_tray = false;
+                runtime.deep_dormant_headless = false;
+            }
         });
         sync_dormancy(cx);
         true
     } else {
         false
-    }
-}
-
-/// Marks the upcoming window close as an intentional hide-to-tray triggered by minimizing.
-pub(crate) fn mark_hiding_to_tray(cx: &mut App) {
-    if cx.has_global::<AppRuntime>() {
-        cx.update_global::<AppRuntime, _>(|runtime, _| {
-            runtime.hiding_to_tray = true;
-        });
     }
 }
 

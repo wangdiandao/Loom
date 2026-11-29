@@ -63,10 +63,23 @@ impl UiStore {
     ///
     /// Snapshot and command-event synchronization is strictly event-driven via
     /// [`EngineCoordinator::snapshot_wake_signal`] with zero timer polling.
+    #[cfg(test)]
     pub(crate) fn new(
         coordinator: Arc<EngineCoordinator<NativeBackend>>,
         config_store: ConfigStore,
         settings: AppSettings,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_dormancy(coordinator, config_store, settings, false, cx)
+    }
+
+    /// Creates a new [`UiStore`], optionally starting directly in dormant tray mode
+    /// (skipping the foreground snapshot wake loop until awakened).
+    pub(crate) fn new_with_dormancy(
+        coordinator: Arc<EngineCoordinator<NativeBackend>>,
+        config_store: ConfigStore,
+        settings: AppSettings,
+        initial_dormant: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let snapshot = coordinator.snapshot();
@@ -90,10 +103,12 @@ impl UiStore {
             last_revisions,
             search_query: String::new(),
             event_rx,
-            dormant: false,
+            dormant: initial_dormant,
             wake_task: None,
         };
-        store.start_wake_loop(cx);
+        if !initial_dormant {
+            store.start_wake_loop(cx);
+        }
         store
     }
 
@@ -283,6 +298,27 @@ impl UiStore {
             self.sync_from_coordinator(cx);
             self.start_wake_loop(cx);
         }
+    }
+
+    /// Requests the engine to trim dormant caches and drops heavy table-row slices held by
+    /// `self.snapshot` while deeply dormant in the system tray.
+    pub(crate) fn trim_dormant_memory(&mut self) {
+        if !self.dormant {
+            return;
+        }
+        let _ = self.dispatch_command(EngineCommand::TrimDormantMemory);
+        // Immediately drop our UI-side reference to heavy table row vectors while preserving
+        // platform metadata, capabilities, elevation state, and performance history.
+        let prev = &self.snapshot;
+        let trimmed = AppSnapshot {
+            platform: prev.platform,
+            capabilities: prev.capabilities,
+            is_elevated: prev.is_elevated,
+            revisions: prev.revisions,
+            performance: Arc::clone(&prev.performance),
+            ..AppSnapshot::default()
+        };
+        self.snapshot = Arc::new(trimmed);
     }
 
     /// Returns `true` when the store is currently in dormant tray mode.
@@ -522,12 +558,38 @@ mod tests {
             "sync_from_coordinator must suppress SnapshotUpdated when revisions did not change"
         );
 
-        // Entering dormancy cancels the wake task cleanly; waking restarts it.
+        // Entering dormancy cancels the wake task cleanly; trimming drops heavy rows; waking restarts.
         store.update(cx, |s, cx| s.set_window_dormant(true, cx));
         assert!(store.read_with(cx, |s, _| s.is_dormant() && !s.has_active_wake_task()));
 
+        store.update(cx, |s, _| s.trim_dormant_memory());
+        assert!(store.read_with(cx, |s, _| s.snapshot().processes.rows.is_empty()));
+
         store.update(cx, |s, cx| s.set_window_dormant(false, cx));
         assert!(store.read_with(cx, |s, _| !s.is_dormant() && s.has_active_wake_task()));
+
+        coordinator.shutdown();
+    }
+
+    #[gpui_kit::test]
+    fn ui_store_new_with_dormancy_starts_silent_without_wake_task(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let config_store = ConfigStore::new(dir.path().join("settings.toml"));
+        let settings = AppSettings::default();
+        let backend = NativeBackend::initialize().expect("init native backend");
+        let config = loom_engine::EngineConfig {
+            start_dormant: true,
+            ..loom_engine::EngineConfig::default()
+        };
+        let coordinator = Arc::new(
+            EngineCoordinator::with_config(backend, settings.clone(), config)
+                .expect("start dormant coordinator"),
+        );
+
+        let store = cx.new(|cx| {
+            UiStore::new_with_dormancy(Arc::clone(&coordinator), config_store, settings, true, cx)
+        });
+        assert!(store.read_with(cx, |s, _| s.is_dormant() && !s.has_active_wake_task()));
 
         coordinator.shutdown();
     }

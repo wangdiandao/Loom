@@ -29,7 +29,7 @@ Target budgets measured against modern multi-core desktops (16 cores / 32 logica
 | **Cold-start time to interactive** | **`< 50 ms`** (immediate priority boost, `< 35 ms` first interactive process table) | `800 – 3000+ ms` due to XAML Islands, COM, and WMI/PDH startup stalls |
 | **Fault resilience on launch** | **Slow-I/O bulkhead + `300 ms` circuit breakers** | Prone to stalls or blank windows on hung apps, spun-down HDDs, faulty USB drives, or unreachable SMB shares |
 | **Steady-state CPU (1s refresh)** | **`< 0.15%`** (`< 1 ms` single kernel sweep + delta calculation) | Commonly `0.8% – 3%+`, spiking on core grids or fast scrolling |
-| **Idle & minimized GPU load** | **Event-driven redraw at refresh cadence (e.g. `1 FPS` at 1s); `0% GPU` when minimized / closed to tray** | Higher XAML composition bridge overhead |
+| **Idle & minimized GPU load** | **Event-driven redraw at refresh cadence (e.g. `1 FPS` at 1s); two-stage tray dormancy (`SW_HIDE` instant `< 5 ms` wake for 20s, then full window/swap-chain teardown + dormant cache trim + EcoQoS + working-set trim for `0% GPU` / `0 ms` CPU); `--start-in-tray` pure headless boot (`WindowingRequest::Headless`)** | Higher XAML composition bridge overhead |
 | **Private working set (RAM)** | **`30 – 45 MB`** (target `< 45 MB`; reused scratch arenas + `20×20` icon cache) | Typically `80 – 160+ MB` |
 | **Process OS thread count** | **`6 – 8` threads maximum** | Commonly spawns `30 – 60+` COM, XAML, WMI, and thread-pool workers |
 
@@ -59,7 +59,7 @@ sequenceDiagram
 ```
 
 - Release builds enable `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` on Windows alongside `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), avoiding Windows console host allocation overhead and shrinking binary footprint; `[profile.diagnostics]` inherits `[profile.release]` with `debug = "full"` and `strip = false` for separated-PDB symbolicated diagnostic builds.
-- `loom-app` exposes an opt-in, zero-overhead-when-disabled `--startup-trace` / `--startup-trace=<path>` CLI flag recording microsecond phase milestones from `main_start` through `first_frame_painted`, `post_frame_shell_init`, and `tick0_snapshot_ready`.
+- `loom-app` exposes an opt-in, zero-overhead-when-disabled `--startup-trace` / `--startup-trace=<path>` CLI flag recording microsecond phase milestones from `main_start` through `first_frame_painted`, `post_frame_shell_init`, and `tick0_snapshot_ready`, as well as `--start-in-tray` (alias `--minimized`) for silent zero-GPU headless tray boot (`WindowingRequest::Headless` + `EngineConfig::start_dormant`, deferring DirectX, VSync, window creation, and Tick 0 until first user wakeup).
 
 ### 2.3 Six Windows anti-hang constraints
 
@@ -208,8 +208,7 @@ crates/loom-app/src/
 │   ├── nav.rs               # Declarative route registry & cross-view NavigationIntent bus
 │   ├── dialogs/             # Cross-view shell dialogs (run_new_task, confirm_end_task, minidump, file_locks)
 │   ├── diagnostic_summary.rs# Privacy-safe diagnostic & list-telemetry summary formatter
-│   ├── tray.rs              # Resident tray controller (destroys GPUI window on close to free VRAM)
-│   └── tray_overview.rs     # Zero-GPU-when-closed lightweight tray quick-overview popover
+│   └── tray.rs              # Resident tray controller (minimal Show/Exit menu; two-stage dormancy & headless boot)
 └── features/                # Shared table helpers + 8 autonomous vertical slices (no cross-imports)
     ├── table_columns/       # Shared column layout, menus, budgeted icon cache, IME search, viewport & telemetry
     ├── processes/           # Categorized groups / parent-child tree toggle + heatmap table + menu
@@ -228,7 +227,7 @@ Feature-specific dialogs (such as `Set affinity` and `Analyze wait chain` inside
 
 `AppSnapshot` partitions state into independent `Arc` slices pre-sorted, pre-filtered, and tree-flattened off the UI thread inside `loom-engine`:
 
-- `processes: Arc<ProcessTableSlice>` (flattened `Vec<ProcessRowProjection>`; selection and right-click actions anchor to `ProcessKey` rather than row index so dynamic resorts do not target the wrong process; supports `MonitorDomain::Processes` RAII lease gating so desktop sessions skip per-tick process table projection while away from the Processes tab and tray quick-overview; `ProjectionEngine` is parameterized by `PlatformBackend::PLATFORM` so Windows Task Manager-aligned shell un-nesting and multi-process app aggregation apply strictly to `PlatformKind::Windows` without altering Linux/macOS grouping or true OS `Process Tree` views)
+- `processes: Arc<ProcessTableSlice>` (flattened `Vec<ProcessRowProjection>`; selection and right-click actions anchor to `ProcessKey` rather than row index so dynamic resorts do not target the wrong process; supports `MonitorDomain::Processes` RAII lease gating so desktop sessions skip per-tick process table projection while away from the Processes tab; `ProjectionEngine` is parameterized by `PlatformBackend::PLATFORM` so Windows Task Manager-aligned shell un-nesting and multi-process app aggregation apply strictly to `PlatformKind::Windows` without altering Linux/macOS grouping or true OS `Process Tree` views)
 - `details: Arc<DetailsTableSlice>` (projected only while `Details` holds an active `MonitorLease`)
 - `performance: Arc<PerformanceSlice>` (device summaries, 60-point quantized history rings, and static hardware metadata)
 - `services: Arc<ServicesSlice>` / `startup: Arc<StartupSlice>` / `users: Arc<UsersSlice>` / `app_history: Arc<AppHistorySlice>` (gated by `MonitorLease`; no polling overhead while unmounted, and when active their filtering, Schwartzian sorting, and `Users` session-tree flattening also run off the UI thread inside `loom-engine`)
@@ -257,7 +256,7 @@ Feature-specific dialogs (such as `Set affinity` and `Analyze wait chain` inside
 | **CPU kernel-time overlay & core grid** | Multi-series `AreaChart` / `Plot` + adaptive grid | Both Overall and per-core Logical Processors views render dual-series total + per-core kernel utilization (`per_core_kernel_history`) gradients; adaptive logical-core grid (`compute_core_grid_layout` with `8%` resize hysteresis and `Full`/`Short`/`Hidden` header tiers) colors `P`/`E`/`LP-E` cores distinctly |
 | **Disk dual charts / NIC / GPU engines** | `AreaChart` / `Plot` + `Select` | Supports `Classic` linear stepping and Argus-inspired `Smooth` rendering (monotone cubic Hermite splines + frame-paced continuous horizontal scrolling that idles at zero frames when paused/frozen/hidden); stepped ceilings (`stepped_throughput_ceiling` / `stepped_network_ceiling`) eliminate axis jitter; GPU `2×2` grid auto-selects active `>= 1%` engines (`select_active_gpu_engines`) while preserving user `Select` overrides |
 | **Memory composition bar** | `h_flex` + `relative(ratio)` + `Tooltip` | Proportional Flexbox segments (`In use / Modified / Standby / Free`) with hover `Tooltip` |
-| **Run Task / Affinity / WCT / File Locks / Tray** | `Dialog`, `Input`, `Checkbox`, `Tree`, `Notification` | Wait-chain blocking graphs render in `Tree`; Restart Manager file-lock finder surfaces lock holders; `ElevationRequired` surfaces a relaunch `Notification`; `0%`-GPU tray quick-overview popover shows live CPU/RAM/top processes without mounting the main window |
+| **Run Task / Affinity / WCT / File Locks / Tray** | `Dialog`, `Input`, `Checkbox`, `Tree`, `Notification` | Wait-chain blocking graphs render in `Tree`; Restart Manager file-lock finder surfaces lock holders; `ElevationRequired` surfaces a relaunch `Notification`; resident system tray provides Show/Exit actions with two-stage dormancy wakeup |
 
 <a id="core-backend-subsystems"></a>
 

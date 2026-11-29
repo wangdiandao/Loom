@@ -79,15 +79,14 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_with_highlight(store, initial_route, None, None, window, cx)
+        Self::new_with_accent(store, initial_route, None, window, cx)
     }
 
-    /// Constructs a new [`AppShell`] positioned on `initial_route`, optionally highlighting
-    /// a [`ProcessKey`] when opening directly into [`Route::Details`].
-    pub(crate) fn new_with_highlight(
+    /// Constructs a new [`AppShell`] positioned on `initial_route`, reusing an already-queried
+    /// Windows system accent color when available to avoid redundant startup DWM/registry reads.
+    pub(crate) fn new_with_accent(
         store: Entity<UiStore>,
         initial_route: Route,
-        initial_details_highlight: Option<ProcessKey>,
         initial_system_accent: Option<(u8, u8, u8)>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -199,7 +198,8 @@ impl AppShell {
             }
         }));
 
-        // Pause fast-lane ticks while hidden/minimized and optionally hide to tray on minimize.
+        // Pause fast-lane ticks while hidden/minimized and enter two-stage tray dormancy when
+        // minimizing with `minimize_to_tray` enabled.
         let store_for_visibility = store.clone();
         subscriptions.push(
             window.observe_window_visibility(move |visibility, window, cx| match visibility {
@@ -207,8 +207,7 @@ impl AppShell {
                     let minimize_to_tray =
                         store_for_visibility.read(cx).settings().minimize_to_tray;
                     if minimize_to_tray && bootstrap::is_main_window_minimized() {
-                        bootstrap::mark_hiding_to_tray(cx);
-                        window.remove_window();
+                        bootstrap::hide_minimized_window_to_tray(window, cx);
                     } else if !bootstrap::set_main_window_visible(false, cx) {
                         store_for_visibility.update(cx, |store, cx| {
                             store.set_window_dormant(true, cx);
@@ -225,12 +224,14 @@ impl AppShell {
             }),
         );
 
-        // Persist window geometry right before closing; actual quit vs tray residency is handled
-        // cleanly by `bootstrap::AppRuntime`'s `on_window_closed` observer.
+        // Persist window geometry right before closing. When `close_to_tray` is active and the
+        // platform supports hiding (`SW_HIDE`), enter Stage 1 shallow dormancy (`return false`)
+        // for instant wakeup; after the idle window elapses, Stage 2 tears down the window and
+        // detaches GPU/VSync cleanly.
         let store_for_close = store.clone();
         window.on_window_should_close(cx, move |window, cx| {
             bootstrap::persist_window_geometry(&store_for_close, window, cx);
-            true
+            !bootstrap::try_hide_main_window_on_close(cx)
         });
 
         // Apply initial Always-on-Top state once the native window is mapped.
@@ -247,15 +248,8 @@ impl AppShell {
         }
 
         let shell_handle = Self::make_shell_handle(cx);
-        let active_page = Self::mount_route(
-            &store,
-            initial_route,
-            initial_details_highlight,
-            None,
-            shell_handle,
-            window,
-            cx,
-        );
+        let active_page =
+            Self::mount_route(&store, initial_route, None, None, shell_handle, window, cx);
         bootstrap::record_active_route(initial_route, cx);
         focus_handle.focus(window, cx);
 
@@ -273,16 +267,6 @@ impl AppShell {
             semantic_colors: CachedSemanticColors::new(),
             _subscriptions: subscriptions,
         }
-    }
-
-    /// Handles a navigation intent initiated externally (e.g., from the tray Quick Overview popover).
-    pub(crate) fn handle_external_intent(
-        &mut self,
-        intent: NavigationIntent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.handle_intent(intent, window, cx);
     }
 
     #[cfg(test)]

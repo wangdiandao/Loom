@@ -43,6 +43,9 @@ pub(super) fn collect_visible_windows(
 ) {
     window_map.clear();
     window_titles.clear();
+    if utf16_title_buf.len() < MAX_WINDOW_TITLE_CHARS {
+        utf16_title_buf.resize(MAX_WINDOW_TITLE_CHARS, 0);
+    }
 
     let mut state = WindowEnumState {
         map: window_map,
