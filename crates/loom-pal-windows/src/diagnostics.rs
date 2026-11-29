@@ -6,18 +6,27 @@
 //! leaks sessions or kernel handles.
 
 use std::collections::HashMap;
-use std::ffi::c_void;
-use std::fs::OpenOptions;
+use std::ffi::{OsStr, OsString, c_void};
 use std::mem::{size_of, zeroed};
-use std::os::windows::io::AsRawHandle;
-use std::path::Path;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use loom_pal_api::PalError;
 use loom_types::{ProcessKey, WaitChainNode};
-use windows_sys::Win32::Foundation::{ERROR_CANCELLED, FALSE, FILETIME, GetLastError, HANDLE};
+use windows_sys::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, ERROR_BUSY, ERROR_CANCELLED, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
+    ERROR_INVALID_HANDLE, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, FALSE, FILETIME,
+    GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+    FileDispositionInfo, FlushFileBuffers, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
@@ -30,6 +39,7 @@ use windows_sys::core::BOOL;
 pub(crate) use crate::handle::OwnedModule;
 use crate::handle::{
     OwnedHandle, decode_wide_nul_nonempty, filetime_to_u64, map_win32_error, open_verified_process,
+    os_str_to_wide_null,
 };
 
 /// Maximum WCT chain length per Win32 `WCT_MAX_NODE_COUNT`.
@@ -388,6 +398,408 @@ fn resolve_process_identity(
 }
 
 // ---------------------------------------------------------------------------
+// Lock-free `dbghelp.dll` concurrency gate
+// ---------------------------------------------------------------------------
+
+/// Process-wide lock-free serialization gate for `dbghelp.dll::MiniDumpWriteDump`.
+///
+/// `dbghelp.dll` is not reentrant across threads. Using a single `AtomicBool` (instead of a
+/// blocking mutex) also allows a future native crash handler (`SetUnhandledExceptionFilter`)
+/// to coordinate without risking deadlock.
+static DBGHELP_DUMP_GATE: AtomicBool = AtomicBool::new(false);
+
+/// Monotonic counter generating unique sibling temporary filenames for atomic minidumps.
+static MINIDUMP_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Maximum `CreateFileW(CREATE_NEW)` attempts on transient filename collisions.
+const MAX_TEMP_CREATE_ATTEMPTS: usize = 32;
+
+/// Attempts to acquire the process-wide lock-free `dbghelp.dll` minidump gate.
+///
+/// Returns `true` if the caller now exclusively owns `dbghelp.dll` dumping and must
+/// subsequently call [`release_dbghelp_dump`]. Returns `false` if another dump is in progress.
+pub(crate) fn try_acquire_dbghelp_dump() -> bool {
+    DBGHELP_DUMP_GATE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+/// Releases the process-wide lock-free `dbghelp.dll` minidump gate acquired via
+/// [`try_acquire_dbghelp_dump`].
+pub(crate) fn release_dbghelp_dump() {
+    DBGHELP_DUMP_GATE.store(false, Ordering::Release);
+}
+
+/// RAII guard for `DBGHELP_DUMP_GATE` that automatically releases the gate on drop.
+struct DbgHelpDumpGuard(());
+
+impl DbgHelpDumpGuard {
+    fn try_acquire() -> Option<Self> {
+        if try_acquire_dbghelp_dump() {
+            Some(Self(()))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for DbgHelpDumpGuard {
+    fn drop(&mut self) {
+        release_dbghelp_dump();
+    }
+}
+
+/// Process-wide test mutex serializing tests that touch `DBGHELP_DUMP_GATE` or `write_minidump`.
+#[cfg(test)]
+pub(crate) fn lock_dbghelp_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_GATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TEST_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ---------------------------------------------------------------------------
+// Path safety, reparse-point checks, and atomic sibling temporary dump files
+// ---------------------------------------------------------------------------
+
+/// Classification of Win32 file attributes returned by `GetFileAttributesW`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathAttrKind {
+    Missing,
+    RegularFile,
+    Directory,
+    ReparsePoint,
+}
+
+/// Classifies raw Win32 attributes returned by `GetFileAttributesW`.
+///
+/// Reparse points take precedence over directory/file bits so directory junctions and
+/// symbolic links are always rejected as [`PathAttrKind::ReparsePoint`].
+fn classify_file_attributes(attrs: u32) -> PathAttrKind {
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        PathAttrKind::Missing
+    } else if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        PathAttrKind::ReparsePoint
+    } else if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        PathAttrKind::Directory
+    } else {
+        PathAttrKind::RegularFile
+    }
+}
+
+/// Queries Win32 attributes for `path` without traversing a final-component reparse point.
+fn query_path_attr_kind(path: &Path) -> Result<PathAttrKind, PalError> {
+    let wide = os_str_to_wide_null(path.as_os_str());
+    // SAFETY: `wide` is a valid null-terminated UTF-16 path string.
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        // SAFETY: Reads thread-local Win32 error set by `GetFileAttributesW`.
+        let err = unsafe { GetLastError() };
+        if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+            return Ok(PathAttrKind::Missing);
+        }
+        return Err(map_win32_error(err, None, "GetFileAttributesW"));
+    }
+    Ok(classify_file_attributes(attrs))
+}
+
+/// Returns `true` if `path` ends with a Windows path separator (`\` or `/`).
+fn has_trailing_separator(path: &Path) -> bool {
+    matches!(
+        path.as_os_str().encode_wide().last(),
+        Some(ch) if ch == u16::from(b'\\') || ch == u16::from(b'/')
+    )
+}
+
+/// Verifies that `dest` is neither an existing directory nor a reparse point.
+fn validate_dest_target_attributes(dest: &Path) -> Result<(), PalError> {
+    match query_path_attr_kind(dest)? {
+        PathAttrKind::Missing | PathAttrKind::RegularFile => Ok(()),
+        PathAttrKind::Directory => Err(PalError::InvalidArgument(format!(
+            "minidump destination must not be an existing directory: {}",
+            dest.display()
+        ))),
+        PathAttrKind::ReparsePoint => Err(PalError::InvalidArgument(format!(
+            "minidump destination must not be a reparse point: {}",
+            dest.display()
+        ))),
+    }
+}
+
+/// Validates that `dest` includes a file name and does not target a directory or reparse point.
+///
+/// Also rejects an existing parent path that is a reparse point or non-directory without
+/// mutating the filesystem.
+fn validate_dest_path(dest: &Path) -> Result<&OsStr, PalError> {
+    if has_trailing_separator(dest) {
+        return Err(PalError::InvalidArgument(format!(
+            "minidump destination path must include a file name: {}",
+            dest.display()
+        )));
+    }
+    let Some(file_name) = dest.file_name() else {
+        return Err(PalError::InvalidArgument(format!(
+            "minidump destination path must include a file name: {}",
+            dest.display()
+        )));
+    };
+    if file_name.is_empty() {
+        return Err(PalError::InvalidArgument(format!(
+            "minidump destination path must include a file name: {}",
+            dest.display()
+        )));
+    }
+
+    validate_dest_target_attributes(dest)?;
+
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        match query_path_attr_kind(parent)? {
+            PathAttrKind::ReparsePoint => {
+                return Err(PalError::InvalidArgument(format!(
+                    "minidump destination parent directory must not be a reparse point: {}",
+                    parent.display()
+                )));
+            }
+            PathAttrKind::RegularFile => {
+                return Err(PalError::InvalidArgument(format!(
+                    "minidump destination parent path is not a directory: {}",
+                    parent.display()
+                )));
+            }
+            PathAttrKind::Directory | PathAttrKind::Missing => {}
+        }
+    }
+
+    Ok(file_name)
+}
+
+/// Ensures `dest.parent()` (if non-empty) exists as a real directory and is not a reparse point.
+fn ensure_safe_parent_dir(dest: &Path) -> Result<PathBuf, PalError> {
+    let Some(parent) = dest.parent() else {
+        return Ok(PathBuf::new());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(PathBuf::new());
+    }
+
+    match query_path_attr_kind(parent)? {
+        PathAttrKind::ReparsePoint => {
+            return Err(PalError::InvalidArgument(format!(
+                "minidump destination parent directory must not be a reparse point: {}",
+                parent.display()
+            )));
+        }
+        PathAttrKind::RegularFile => {
+            return Err(PalError::InvalidArgument(format!(
+                "minidump destination parent path is not a directory: {}",
+                parent.display()
+            )));
+        }
+        PathAttrKind::Directory | PathAttrKind::Missing => {}
+    }
+
+    std::fs::create_dir_all(parent)?;
+
+    match query_path_attr_kind(parent)? {
+        PathAttrKind::Directory => Ok(parent.to_path_buf()),
+        PathAttrKind::ReparsePoint => Err(PalError::InvalidArgument(format!(
+            "minidump destination parent directory must not be a reparse point: {}",
+            parent.display()
+        ))),
+        PathAttrKind::RegularFile | PathAttrKind::Missing => {
+            Err(PalError::InvalidArgument(format!(
+                "minidump destination parent is not an existing directory: {}",
+                parent.display()
+            )))
+        }
+    }
+}
+
+/// Formats a sibling temporary filename in `parent` (`.<filename>.loom-tmp-<pid>-<seq>.dmp`).
+fn build_sibling_temp_path(parent: &Path, file_name: &OsStr, pid: u32, seq: u64) -> PathBuf {
+    let mut temp_name = OsString::from(".");
+    temp_name.push(file_name);
+    temp_name.push(format!(".loom-tmp-{pid}-{seq}.dmp"));
+    if parent.as_os_str().is_empty() {
+        PathBuf::from(temp_name)
+    } else {
+        parent.join(temp_name)
+    }
+}
+
+/// RAII wrapper over an exclusively created sibling temporary minidump file.
+///
+/// Closes the Win32 file handle and deletes the temporary file on drop unless disarmed
+/// after an atomic `MoveFileExW` commit succeeds.
+struct PartialDumpFile {
+    path: PathBuf,
+    handle: Option<OwnedHandle>,
+    delete_on_close: bool,
+}
+
+impl PartialDumpFile {
+    /// Creates an exclusively owned sibling temporary file in `dest`'s parent directory.
+    fn create_sibling(dest: &Path) -> Result<Self, PalError> {
+        let file_name = validate_dest_path(dest)?;
+        let parent = ensure_safe_parent_dir(dest)?;
+        let pid = std::process::id();
+
+        for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
+            let seq = MINIDUMP_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let temp_path = build_sibling_temp_path(&parent, file_name, pid, seq);
+            let wide = os_str_to_wide_null(temp_path.as_os_str());
+
+            // SAFETY: `wide` is a valid null-terminated UTF-16 path; `CREATE_NEW` enforces
+            // exclusive creation, `GENERIC_READ | GENERIC_WRITE` satisfies `MiniDumpWriteDump`,
+            // `dwShareMode = 0` prevents external scanners from opening the temp file while we
+            // write, `DELETE` permits handle-anchored `FileDispositionInfo` deletion on drop, and
+            // `FILE_FLAG_OPEN_REPARSE_POINT` prevents reparse traversal.
+            let raw = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE | DELETE,
+                    0,
+                    ptr::null(),
+                    CREATE_NEW,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                    ptr::null_mut(),
+                )
+            };
+
+            if let Some(handle) = OwnedHandle::from_raw(raw) {
+                return Ok(Self {
+                    path: temp_path,
+                    handle: Some(handle),
+                    delete_on_close: true,
+                });
+            }
+
+            // SAFETY: Reads thread-local Win32 error set by `CreateFileW`.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS {
+                continue;
+            }
+            return Err(map_win32_error(err, None, "CreateFileW"));
+        }
+
+        Err(PalError::OsError {
+            code: ERROR_ALREADY_EXISTS as i32,
+            message: format!(
+                "CreateFileW: failed to create unique temporary minidump file after {MAX_TEMP_CREATE_ATTEMPTS} attempts"
+            ),
+        })
+    }
+
+    #[inline]
+    fn handle_raw(&self) -> Option<HANDLE> {
+        self.handle.as_ref().map(OwnedHandle::as_raw)
+    }
+
+    #[inline]
+    fn close_handle(&mut self) {
+        drop(self.handle.take());
+    }
+
+    #[inline]
+    fn disarm(&mut self) {
+        self.delete_on_close = false;
+    }
+}
+
+impl Drop for PartialDumpFile {
+    fn drop(&mut self) {
+        if self.delete_on_close {
+            // Prefer handle-anchored kernel deletion (`FileDispositionInfo`) while we still hold
+            // the exclusive `DELETE` handle so external AV scanners cannot race between
+            // `CloseHandle` and `remove_file`.
+            let mut disposed_via_handle = false;
+            if let Some(handle) = self.handle.as_ref() {
+                let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+                // SAFETY: `handle` was opened with `DELETE` access and `info` matches
+                // `FileDispositionInfo`'s `FILE_DISPOSITION_INFO` layout.
+                let ok = unsafe {
+                    SetFileInformationByHandle(
+                        handle.as_raw(),
+                        FileDispositionInfo,
+                        (&info as *const FILE_DISPOSITION_INFO).cast::<c_void>(),
+                        size_of::<FILE_DISPOSITION_INFO>() as u32,
+                    )
+                };
+                disposed_via_handle = ok != 0;
+            }
+            // Always close the Win32 file handle to finalize handle-anchored deletion or allow
+            // path-based removal fallback.
+            drop(self.handle.take());
+            if !disposed_via_handle {
+                remove_file_with_retry(&self.path);
+            }
+        } else {
+            drop(self.handle.take());
+        }
+    }
+}
+
+/// Removes a closed temporary file, retrying briefly on transient `ERROR_SHARING_VIOLATION`
+/// caused by filesystem minifilters (e.g., Windows Defender) inspecting newly closed files.
+fn remove_file_with_retry(path: &Path) {
+    for attempt in 0..5u32 {
+        match std::fs::remove_file(path) {
+            Ok(()) => return,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err)
+                if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) && attempt < 4 =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// Flushes, closes, re-verifies `dest`, and atomically commits `partial` onto `dest`.
+///
+/// On any failure prior to a successful `MoveFileExW`, `partial` remains armed and its
+/// `Drop` implementation deletes the sibling temporary file cleanly.
+fn commit_partial_dump(mut partial: PartialDumpFile, dest: &Path) -> Result<(), PalError> {
+    // Re-validate `dest` while `partial` still holds its exclusive `DELETE` handle so a raced
+    // directory/reparse destination triggers handle-anchored `FileDispositionInfo` deletion.
+    validate_dest_target_attributes(dest)?;
+
+    if let Some(handle) = partial.handle.as_ref() {
+        // SAFETY: `handle` is an open writable file handle owned by `partial`.
+        let flushed = unsafe { FlushFileBuffers(handle.as_raw()) };
+        if flushed == 0 {
+            // SAFETY: Reads thread-local Win32 error set by `FlushFileBuffers`.
+            let err = unsafe { GetLastError() };
+            return Err(map_win32_error(err, None, "FlushFileBuffers"));
+        }
+    }
+
+    partial.close_handle();
+    validate_dest_target_attributes(dest)?;
+
+    let temp_wide = os_str_to_wide_null(partial.path.as_os_str());
+    let dest_wide = os_str_to_wide_null(dest.as_os_str());
+    // SAFETY: Both `temp_wide` and `dest_wide` are valid null-terminated UTF-16 paths and
+    // `partial`'s file handle has already been closed.
+    let moved = unsafe {
+        MoveFileExW(
+            temp_wide.as_ptr(),
+            dest_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        // SAFETY: Reads thread-local Win32 error set by `MoveFileExW`.
+        let err = unsafe { GetLastError() };
+        return Err(map_win32_error(err, None, "MoveFileExW"));
+    }
+
+    partial.disarm();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Streaming MiniDump (`dbghelp.dll::MiniDumpWriteDump` with `CancelCallback`)
 // ---------------------------------------------------------------------------
 
@@ -467,8 +879,11 @@ unsafe extern "system" fn minidump_cancel_callback(
 
 /// Streams a process memory minidump to `dest`, periodically checking `cancel`.
 ///
-/// If cancelled or if an error occurs, the file handle is closed and any partial `.DMP` file
-/// is removed cleanly before returning.
+/// Serializes `dbghelp.dll` access via the lock-free `DBGHELP_DUMP_GATE`, rejects reparse points
+/// and directories, streams into an exclusively created sibling temporary file, and atomically
+/// commits via `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`. If cancelled
+/// or if an error occurs, the temporary file handle is closed and removed cleanly without
+/// corrupting any existing file at `dest`.
 pub(crate) fn write_minidump(
     key: ProcessKey,
     dest: &Path,
@@ -483,6 +898,13 @@ pub(crate) fn write_minidump(
     if cancel.load(Ordering::Relaxed) {
         return Err(PalError::Cancelled);
     }
+
+    let _dump_guard = DbgHelpDumpGuard::try_acquire().ok_or_else(|| PalError::OsError {
+        code: ERROR_BUSY as i32,
+        message: "another minidump operation is already in progress".into(),
+    })?;
+
+    validate_dest_path(dest)?;
 
     let proc_handle = open_verified_process(key, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)?;
 
@@ -501,17 +923,11 @@ pub(crate) fn write_minidump(
         return Err(PalError::Cancelled);
     }
 
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(dest)?;
+    let partial = PartialDumpFile::create_sibling(dest)?;
+    let temp_handle = partial.handle_raw().ok_or_else(|| PalError::OsError {
+        code: ERROR_INVALID_HANDLE as i32,
+        message: "temporary minidump file handle was unexpectedly closed".into(),
+    })?;
 
     let callback_info = MiniDumpCallbackInformation {
         callback_routine: minidump_cancel_callback,
@@ -523,31 +939,29 @@ pub(crate) fn write_minidump(
         | MINIDUMP_WITH_UNLOADED_MODULES
         | MINIDUMP_WITH_THREAD_INFO;
 
-    // SAFETY: `proc_handle` has `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`, `file` is open
-    // for writing, and `callback_info` + `cancel` outlive the synchronous `MiniDumpWriteDump` call.
+    // SAFETY: `proc_handle` has `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`, `temp_handle` is
+    // an open writable file handle owned by `partial`, and `callback_info` + `cancel` outlive
+    // the synchronous `MiniDumpWriteDump` call.
     let ok = unsafe {
         write_dump(
             proc_handle.as_raw(),
             key.pid,
-            file.as_raw_handle() as HANDLE,
+            temp_handle,
             dump_type,
             ptr::null(),
             ptr::null(),
             &callback_info,
         )
     };
-    // SAFETY: Captures Win32 error immediately before dropping the file handle.
+    // SAFETY: Captures Win32 error immediately before closing or removing the temp file.
     let last_err = if ok == 0 {
         unsafe { GetLastError() }
     } else {
         0
     };
 
-    // Always close the file handle before attempting any cleanup removal.
-    drop(file);
-
     if ok == 0 {
-        let _ = std::fs::remove_file(dest);
+        drop(partial);
         if cancel.load(Ordering::Relaxed)
             || last_err == ERROR_CANCELLED
             || last_err == HRESULT_ERROR_CANCELLED
@@ -558,18 +972,64 @@ pub(crate) fn write_minidump(
     }
 
     if cancel.load(Ordering::Relaxed) {
-        let _ = std::fs::remove_file(dest);
+        drop(partial);
         return Err(PalError::Cancelled);
     }
 
-    Ok(())
+    commit_partial_dump(partial, dest)
 }
 
 #[cfg(test)]
 mod tests {
     use std::mem::{offset_of, size_of};
 
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_ARCHIVE, WriteFile};
+
     use super::*;
+
+    /// Monotonic counter isolating temporary test directories across parallel unit tests.
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    /// RAII temporary directory automatically deleted when dropped.
+    struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        fn new(label: &str) -> Self {
+            let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "loom-diag-test-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_all_handle(handle: HANDLE, bytes: &[u8]) {
+        let mut written: u32 = 0;
+        // SAFETY: `handle` is an open writable Win32 handle and `bytes` is valid for `bytes.len()`.
+        let ok = unsafe {
+            WriteFile(
+                handle,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+                &mut written,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(ok, 0, "WriteFile to temp minidump handle should succeed");
+        assert_eq!(written as usize, bytes.len());
+    }
 
     #[test]
     fn abi_struct_layouts_match_windows_sdk() {
@@ -600,5 +1060,252 @@ mod tests {
         assert_eq!(wct_object_type_label(WCT_PROCESS_WAIT_TYPE), "ProcessWait");
         assert_eq!(wct_object_type_label(WCT_THREAD_TYPE), "Thread");
         assert_eq!(wct_object_type_label(999), "Unknown");
+    }
+
+    #[test]
+    fn dbghelp_dump_guard_enforces_mutual_exclusion_and_raii_release() {
+        let _lock = lock_dbghelp_for_test();
+
+        let guard = DbgHelpDumpGuard::try_acquire().expect("first acquisition must succeed");
+        assert!(
+            DbgHelpDumpGuard::try_acquire().is_none(),
+            "second concurrent acquisition must fail while gate is held"
+        );
+        assert!(
+            !try_acquire_dbghelp_dump(),
+            "raw lock-free acquire must also observe contention"
+        );
+
+        // Contention error path in `write_minidump` must return ERROR_BUSY before touching files.
+        let dir = TempTestDir::new("gate-busy");
+        let dest = dir.path().join("contended.dmp");
+        let cancel = AtomicBool::new(false);
+        let err = write_minidump(ProcessKey::new(std::process::id(), 1), &dest, &cancel)
+            .expect_err("write_minidump must fail while dbghelp gate is held");
+        match err {
+            PalError::OsError { code, message } => {
+                assert_eq!(code, ERROR_BUSY as i32);
+                assert!(
+                    message.contains("already in progress"),
+                    "unexpected busy error message: {message}"
+                );
+            }
+            other => panic!("expected PalError::OsError(ERROR_BUSY), got {other:?}"),
+        }
+        assert!(
+            !dest.exists(),
+            "contended write_minidump must not create destination files"
+        );
+
+        drop(guard);
+
+        let reacquired =
+            DbgHelpDumpGuard::try_acquire().expect("gate must be released after guard drop");
+        drop(reacquired);
+
+        // Verify raw try_acquire / release API used by future native crash handlers.
+        assert!(try_acquire_dbghelp_dump());
+        assert!(!try_acquire_dbghelp_dump());
+        release_dbghelp_dump();
+        assert!(try_acquire_dbghelp_dump());
+        release_dbghelp_dump();
+    }
+
+    #[test]
+    fn partial_dump_file_cleans_up_on_drop_and_preserves_when_disarmed() {
+        let dir = TempTestDir::new("partial-raii");
+        let dest = dir.path().join("target.dmp");
+
+        // Armed drop must close handle and delete the sibling temporary file.
+        let temp_path_armed = {
+            let partial =
+                PartialDumpFile::create_sibling(&dest).expect("create armed sibling temp file");
+            let temp_path = partial.path.clone();
+            assert_eq!(temp_path.parent(), Some(dir.path()));
+            assert!(temp_path.exists(), "temp file must exist while open");
+            write_all_handle(
+                partial.handle_raw().expect("handle open"),
+                b"PARTIAL_ABORTED_DUMP",
+            );
+            temp_path
+        };
+        assert!(
+            !temp_path_armed.exists(),
+            "armed PartialDumpFile must delete temporary file on drop"
+        );
+        assert!(!dest.exists(), "aborted dump must never create destination");
+
+        // Disarmed drop must preserve the file on disk.
+        let temp_path_disarmed = {
+            let mut partial =
+                PartialDumpFile::create_sibling(&dest).expect("create disarmed sibling temp file");
+            let temp_path = partial.path.clone();
+            write_all_handle(
+                partial.handle_raw().expect("handle open"),
+                b"PRESERVED_CONTENT",
+            );
+            partial.disarm();
+            temp_path
+        };
+        assert!(
+            temp_path_disarmed.exists(),
+            "disarmed PartialDumpFile must preserve file on drop"
+        );
+        assert_eq!(
+            std::fs::read(&temp_path_disarmed).expect("read preserved temp file"),
+            b"PRESERVED_CONTENT"
+        );
+    }
+
+    #[test]
+    fn attribute_classification_and_directory_destination_rejection() {
+        assert_eq!(
+            classify_file_attributes(INVALID_FILE_ATTRIBUTES),
+            PathAttrKind::Missing
+        );
+        assert_eq!(
+            classify_file_attributes(FILE_ATTRIBUTE_NORMAL),
+            PathAttrKind::RegularFile
+        );
+        assert_eq!(
+            classify_file_attributes(FILE_ATTRIBUTE_ARCHIVE),
+            PathAttrKind::RegularFile
+        );
+        assert_eq!(
+            classify_file_attributes(FILE_ATTRIBUTE_DIRECTORY),
+            PathAttrKind::Directory
+        );
+        assert_eq!(
+            classify_file_attributes(FILE_ATTRIBUTE_REPARSE_POINT),
+            PathAttrKind::ReparsePoint
+        );
+        assert_eq!(
+            classify_file_attributes(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT),
+            PathAttrKind::ReparsePoint,
+            "directory reparse points (junctions/symlinks) must classify as ReparsePoint"
+        );
+
+        let _lock = lock_dbghelp_for_test();
+        let dir = TempTestDir::new("dest-validation");
+        let existing_subdir = dir.path().join("existing-dir");
+        std::fs::create_dir_all(&existing_subdir).expect("create existing subdir");
+
+        // Reject existing directory destination via both helper and `write_minidump`.
+        let err = validate_dest_path(&existing_subdir)
+            .expect_err("directory destination must be rejected");
+        assert!(matches!(err, PalError::InvalidArgument(_)));
+
+        let cancel = AtomicBool::new(false);
+        let err = write_minidump(
+            ProcessKey::new(std::process::id(), 1),
+            &existing_subdir,
+            &cancel,
+        )
+        .expect_err("write_minidump must reject directory destination");
+        assert!(matches!(err, PalError::InvalidArgument(_)));
+
+        // Reject paths without a file name or with a trailing separator.
+        assert!(matches!(
+            validate_dest_path(Path::new("")),
+            Err(PalError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            validate_dest_path(Path::new(r"C:\")),
+            Err(PalError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            validate_dest_path(Path::new(r"C:\temp\dir\")),
+            Err(PalError::InvalidArgument(_))
+        ));
+
+        // Reject parent path that is an existing regular file.
+        let file_as_parent = dir.path().join("not-a-dir");
+        std::fs::write(&file_as_parent, b"file").expect("create regular file");
+        let bad_child = file_as_parent.join("dump.dmp");
+        assert!(matches!(
+            validate_dest_path(&bad_child),
+            Err(PalError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn commit_partial_dump_atomically_creates_and_replaces_without_temp_artifacts() {
+        let dir = TempTestDir::new("atomic-commit");
+        let nested_dest = dir.path().join("nested").join("app.dmp");
+
+        // 1. Atomic creation (including automatic safe parent directory creation).
+        let partial_create =
+            PartialDumpFile::create_sibling(&nested_dest).expect("create first sibling temp");
+        let temp_create_path = partial_create.path.clone();
+        write_all_handle(
+            partial_create.handle_raw().expect("handle open"),
+            b"FIRST_VALID_MINIDUMP",
+        );
+        commit_partial_dump(partial_create, &nested_dest).expect("atomic commit create");
+
+        assert_eq!(
+            std::fs::read(&nested_dest).expect("read committed dump"),
+            b"FIRST_VALID_MINIDUMP"
+        );
+        assert!(
+            !temp_create_path.exists(),
+            "temp file path must not remain after commit"
+        );
+        let entries: Vec<_> = std::fs::read_dir(nested_dest.parent().unwrap())
+            .expect("list parent dir")
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![OsString::from("app.dmp")],
+            "no leftover temporary files may remain after creation commit"
+        );
+
+        // 2. Atomic replacement of an existing file at `nested_dest`.
+        let partial_replace =
+            PartialDumpFile::create_sibling(&nested_dest).expect("create replacement temp");
+        let temp_replace_path = partial_replace.path.clone();
+        write_all_handle(
+            partial_replace.handle_raw().expect("handle open"),
+            b"SECOND_REPLACED_MINIDUMP_PAYLOAD",
+        );
+        commit_partial_dump(partial_replace, &nested_dest).expect("atomic commit replace");
+
+        assert_eq!(
+            std::fs::read(&nested_dest).expect("read replaced dump"),
+            b"SECOND_REPLACED_MINIDUMP_PAYLOAD"
+        );
+        assert!(
+            !temp_replace_path.exists(),
+            "replacement temp file path must not remain after commit"
+        );
+        let entries_after_replace: Vec<_> = std::fs::read_dir(nested_dest.parent().unwrap())
+            .expect("list parent dir after replace")
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries_after_replace,
+            vec![OsString::from("app.dmp")],
+            "no leftover temporary files may remain after replacement commit"
+        );
+
+        // 3. Failure during commit (destination becomes a directory) cleans up the temp file.
+        let raced_dest = dir.path().join("raced.dmp");
+        let partial_raced =
+            PartialDumpFile::create_sibling(&raced_dest).expect("create raced sibling temp");
+        let temp_raced_path = partial_raced.path.clone();
+        write_all_handle(
+            partial_raced.handle_raw().expect("handle open"),
+            b"RACED_PAYLOAD",
+        );
+        std::fs::create_dir(&raced_dest).expect("turn destination into directory before commit");
+
+        let err = commit_partial_dump(partial_raced, &raced_dest)
+            .expect_err("commit must reject destination turned into directory");
+        assert!(matches!(err, PalError::InvalidArgument(_)));
+        assert!(
+            !temp_raced_path.exists(),
+            "failed commit must clean up sibling temporary file via Drop"
+        );
     }
 }
