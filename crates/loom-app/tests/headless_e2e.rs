@@ -269,9 +269,10 @@ fn headless_windows_e2e_lifecycle() {
         .filter(|row| row.kind == ProcessRowKind::Process)
     {
         assert!(
-            seen_grouped_keys.insert(row.key),
-            "Grouped mode must not contain duplicate ProcessKey {:?}",
-            row.key
+            seen_grouped_keys.insert((row.key, row.is_group_header)),
+            "Grouped mode must not contain duplicate (ProcessKey, is_group_header) ({:?}, {})",
+            row.key,
+            row.is_group_header
         );
     }
 

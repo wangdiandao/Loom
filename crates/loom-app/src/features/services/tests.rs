@@ -192,6 +192,7 @@ fn resolve_process_key_by_pid_finds_live_process_row() {
             depth: 0,
             has_children: false,
             is_expanded: false,
+            is_group_header: false,
             child_count: 0,
             name: Arc::from("svchost.exe"),
             display_name: Arc::from("Host Process for Windows Services"),

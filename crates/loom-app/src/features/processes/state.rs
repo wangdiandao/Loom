@@ -65,12 +65,15 @@ pub(crate) fn next_sort_direction(
     }
 }
 
-/// Looks up the currently selected process row strictly by [`ProcessKey`] (never row index).
+/// Looks up the currently selected process row by `(ProcessKey, is_group_header)`,
+/// falling back to matching [`ProcessKey`] alone when group-header state transitions
+/// (for example after collapsing an expanded group or shrinking a 2-process group to 1).
 pub(crate) fn find_selected_row(
     rows: &[ProcessRowProjection],
     selected_key: Option<ProcessKey>,
+    is_group_header: bool,
 ) -> Option<&ProcessRowProjection> {
-    find_selected_row_fast(rows, selected_key, None)
+    find_selected_row_fast(rows, selected_key, is_group_header, None)
 }
 
 /// Fast-path variant of [`find_selected_row`] checking `hint_idx` in `O(1)` before scanning.
@@ -78,6 +81,7 @@ pub(crate) fn find_selected_row(
 pub(crate) fn find_selected_row_fast(
     rows: &[ProcessRowProjection],
     selected_key: Option<ProcessKey>,
+    is_group_header: bool,
     hint_idx: Option<usize>,
 ) -> Option<&ProcessRowProjection> {
     let key = selected_key?;
@@ -85,7 +89,15 @@ pub(crate) fn find_selected_row_fast(
         && let Some(row) = rows.get(idx)
         && row.kind == ProcessRowKind::Process
         && row.key == key
+        && row.is_group_header == is_group_header
     {
+        return Some(row);
+    }
+    if let Some(row) = rows.iter().find(|row| {
+        row.kind == ProcessRowKind::Process
+            && row.key == key
+            && row.is_group_header == is_group_header
+    }) {
         return Some(row);
     }
     rows.iter()
@@ -145,12 +157,29 @@ pub(crate) fn search_online_query(row: &ProcessRowProjection) -> String {
     }
 }
 
-/// Computes a deterministic, allocation-free element ID discriminator from [`ProcessKey`].
+/// Computes a deterministic, allocation-free element ID discriminator from
+/// `(ProcessKey, is_group_header)` so a Windows synthetic group header and its
+/// expanded leader member row never collide in GPUI element IDs.
 #[inline]
-pub(crate) fn stable_row_id(key: ProcessKey) -> usize {
-    let mixed = u64::from(key.pid).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+pub(crate) fn stable_row_id(key: ProcessKey, is_group_header: bool) -> usize {
+    let mut mixed = u64::from(key.pid).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ key.create_time_100ns.rotate_left(17);
+    if is_group_header {
+        mixed ^= 0x517C_C1B7_2722_0A95;
+    }
     mixed as usize
+}
+
+/// Returns a distinct [`ProcessKey`] for [`loom_ui_kit::RowTextCache`] lookups so a
+/// Windows group header's aggregated metrics never thrash its expanded leader member's
+/// individual cached strings across frames.
+#[inline]
+pub(crate) const fn row_cache_key(key: ProcessKey, is_group_header: bool) -> ProcessKey {
+    if is_group_header {
+        ProcessKey::new(key.pid, key.create_time_100ns ^ (1u64 << 63))
+    } else {
+        key
+    }
 }
 
 /// Formats the short `Ctrl+C` clipboard text (`"<name> (<pid>)"`) for a process row.
@@ -259,6 +288,7 @@ mod tests {
             depth: 0,
             has_children: false,
             is_expanded: false,
+            is_group_header: false,
             child_count: 0,
             name: Arc::from(name),
             display_name: Arc::from(display_name),
@@ -317,7 +347,7 @@ mod tests {
         ];
 
         // Initially at index 2.
-        let found_initial = find_selected_row_fast(&initial_rows, Some(target_key), Some(2))
+        let found_initial = find_selected_row_fast(&initial_rows, Some(target_key), false, Some(2))
             .expect("target should be found at initial position via O(1) hint");
         assert_eq!(found_initial.key, target_key);
         assert_eq!(found_initial.display_name.as_ref(), "Target App");
@@ -344,8 +374,9 @@ mod tests {
         ];
 
         // Stale hint (index 2 now holds other_key) falls back cleanly to scanning by ProcessKey.
-        let found_reordered = find_selected_row_fast(&reordered_rows, Some(target_key), Some(2))
-            .expect("target must stay anchored to ProcessKey after re-sort");
+        let found_reordered =
+            find_selected_row_fast(&reordered_rows, Some(target_key), false, Some(2))
+                .expect("target must stay anchored to ProcessKey after re-sort");
         assert_eq!(found_reordered.key, target_key);
         assert_eq!(found_reordered.display_name.as_ref(), "Target App");
 
@@ -359,7 +390,7 @@ mod tests {
             ProcessCategory::App,
             ProcessStatusFlags::empty(),
         )];
-        assert!(find_selected_row(&recycled_rows, Some(target_key)).is_none());
+        assert!(find_selected_row(&recycled_rows, Some(target_key), false).is_none());
     }
 
     #[test]

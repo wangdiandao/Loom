@@ -108,6 +108,13 @@ pub struct ProcessRowProjection {
     pub has_children: bool,
     /// Whether this row's children are currently expanded.
     pub is_expanded: bool,
+    /// Whether this row is a synthetic aggregated multi-process group header in
+    /// Windows `Grouped` mode.
+    ///
+    /// When `true`, expanding this row lists all `N` member processes (including
+    /// the group leader whose [`ProcessKey`] is shared with the header) at
+    /// `depth + 1`. Always `false` for individual process rows and section headers.
+    pub is_group_header: bool,
     /// Number of direct or grouped child processes under this row.
     pub child_count: u32,
     /// Raw executable/process image name.

@@ -383,7 +383,7 @@ pub(super) struct ProjectionScratch {
     pub(super) idx_to_app_group: Vec<Option<usize>>,
     pub(super) app_group_leaders: Vec<usize>,
     pub(super) app_group_children: Vec<Vec<usize>>,
-    pub(super) visible_apps: Vec<(usize, usize, GroupAggregate)>,
+    pub(super) visible_apps: Vec<(usize, usize, bool, GroupAggregate)>,
     pub(super) pkg_to_group: HashGroupIndex,
     pub(super) exe_to_group: HashGroupIndex,
     pub(super) name_to_groups: HashGroupIndex,

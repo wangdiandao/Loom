@@ -118,6 +118,7 @@ See [versioning and releases](docs/release.md) for the version progression polic
 ### Fixed
 
 - Fixed cold-start missing process icons on Windows (`loom-pal-windows::slow_prober::icon`): serialized `SHGetFileInfoW` calls across slow-lane workers behind a narrow process-global mutex (`SHELL_ICON_LOCK`, released before GDI bitmap extraction and Lanczos3 resampling) to eliminate the `shell32.dll` System Image List initialization race, and added a local-file `ExtractIconExW` fallback with RAII `IconGuard` cleanup while preserving the UNC/network `SHGFI_USEFILEATTRIBUTES` bypass.
+- Fixed Windows `Grouped` process expansion in `loom-engine` and `loom-app` (`ProcessRowProjection::is_group_header`) so expanding any multi-process Apps, Background, or System group lists all `N` member processes (including the group leader with its individual resource metrics) at `depth = 1`, with distinct GPUI element IDs, `RowTextCache` keys, deadband sort recording, and `(ProcessKey, is_group_header)` selection anchoring (#104).
 
 ## 0.1.0 - 2026-11-27
 
