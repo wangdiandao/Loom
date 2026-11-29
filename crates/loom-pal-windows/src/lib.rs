@@ -16,6 +16,7 @@
 pub mod admin;
 pub mod app_history;
 pub mod circuit_breaker;
+pub mod crash;
 pub mod diagnostics;
 pub(crate) mod etw_net;
 pub mod fast_sampler;

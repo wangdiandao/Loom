@@ -41,7 +41,7 @@ pub use schema::{
     AppSettings, CURRENT_SCHEMA_VERSION, MAX_RUN_TASK_HISTORY, TableColumnSetting, WindowGeometry,
     migrate_toml_value,
 };
-pub use store::{CONFIG_FILE_NAME, ConfigStore, default_config_path};
+pub use store::{CONFIG_FILE_NAME, ConfigStore, default_config_path, default_crash_dir};
 
 #[cfg(test)]
 mod tests {
@@ -385,6 +385,15 @@ mod tests {
             Some(CONFIG_FILE_NAME)
         );
         assert_eq!(ConfigStore::default_store().path(), path.as_path());
+    }
+
+    #[test]
+    fn default_crash_dir_ends_with_crashes() {
+        let dir = default_crash_dir();
+        assert_eq!(
+            dir.file_name().and_then(|name| name.to_str()),
+            Some("crashes")
+        );
     }
 
     #[test]
