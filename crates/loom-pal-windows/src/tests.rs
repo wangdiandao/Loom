@@ -852,9 +852,25 @@ fn write_minidump_writes_mdmp_magic_and_pre_cancel_leaves_no_file() {
     );
 
     // 2. Live dump on child must succeed and begin with the `MDMP` magic header.
+    //    A freshly spawned child on a busy CI VM can briefly return
+    //    `HRESULT_FROM_WIN32(ERROR_BAD_LENGTH)` (`0x80070018`) while its loader/PEB is still
+    //    initializing; allow brief settle retries for that transient startup race.
+    const HRESULT_ERROR_BAD_LENGTH: i32 = 0x8007_0018u32 as i32;
     let active_cancel = AtomicBool::new(false);
-    op.write_minidump(child_key, &dump_path, &active_cancel)
-        .expect("write_minidump on child must succeed");
+    let mut dump_result = Ok(());
+    for attempt in 0..4u32 {
+        dump_result = op.write_minidump(child_key, &dump_path, &active_cancel);
+        match &dump_result {
+            Ok(()) => break,
+            Err(PalError::OsError { code, .. })
+                if *code == HRESULT_ERROR_BAD_LENGTH && attempt < 3 =>
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => break,
+        }
+    }
+    dump_result.expect("write_minidump on child must succeed");
 
     let mut magic = [0u8; 4];
     {

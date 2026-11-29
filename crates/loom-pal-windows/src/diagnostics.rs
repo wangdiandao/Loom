@@ -19,7 +19,7 @@ use loom_types::{ProcessKey, WaitChainNode};
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_BUSY, ERROR_CANCELLED, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
     ERROR_INVALID_HANDLE, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, FALSE, FILETIME,
-    GENERIC_WRITE, GetLastError, HANDLE,
+    GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
@@ -650,13 +650,14 @@ impl PartialDumpFile {
             let wide = os_str_to_wide_null(temp_path.as_os_str());
 
             // SAFETY: `wide` is a valid null-terminated UTF-16 path; `CREATE_NEW` enforces
-            // exclusive creation, `dwShareMode = 0` prevents external scanners from opening the
-            // temp file while we write, `DELETE` permits handle-anchored `FileDispositionInfo`
-            // deletion on drop, and `FILE_FLAG_OPEN_REPARSE_POINT` prevents reparse traversal.
+            // exclusive creation, `GENERIC_READ | GENERIC_WRITE` satisfies `MiniDumpWriteDump`,
+            // `dwShareMode = 0` prevents external scanners from opening the temp file while we
+            // write, `DELETE` permits handle-anchored `FileDispositionInfo` deletion on drop, and
+            // `FILE_FLAG_OPEN_REPARSE_POINT` prevents reparse traversal.
             let raw = unsafe {
                 CreateFileW(
                     wide.as_ptr(),
-                    GENERIC_WRITE | DELETE,
+                    GENERIC_READ | GENERIC_WRITE | DELETE,
                     0,
                     ptr::null(),
                     CREATE_NEW,
