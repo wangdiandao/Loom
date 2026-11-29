@@ -110,6 +110,7 @@ details:
   arch_x64: "64-bit"
   arch_x86: "32-bit"
   arch_arm64: "ARM64"
+  arch_arm64ec: "ARM64EC"
   arch_unknown: "Unknown"
   uac_enabled: "Enabled"
   uac_disabled: "Disabled"
