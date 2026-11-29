@@ -26,6 +26,8 @@ processes:
   col_cpu: "CPU"
   col_memory: "内存"
   col_disk: "磁盘"
+  col_disk_io: "磁盘 (I/O)"
+  col_disk_io_tooltip: "非管理员模式下显示进程总 I/O（含管道与缓存）。以管理员身份运行可启用内核 ETW 物理磁盘读写统计，与任务管理器口径一致。"
   col_network: "网络"
   col_gpu: "GPU"
   col_publisher: "发布者"

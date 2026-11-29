@@ -54,6 +54,8 @@ bitflags! {
         const TASK_MANAGER_REPLACEMENT = 1 << 18;
         /// Supports persistent UAC-free administrator startup (e.g., Windows Task Scheduler).
         const ADMIN_STARTUP = 1 << 19;
+        /// Supports elevated per-process physical disk I/O attribution (e.g., real-time ETW).
+        const ELEVATED_PROCESS_DISK = 1 << 20;
     }
 }
 

@@ -59,6 +59,7 @@ pub(super) struct FastLaneRunner<B: PlatformBackend> {
     pub(super) dormant_perf_ticks: u64,
     pub(super) temp_frozen: bool,
     pub(super) process_net_enabled: bool,
+    pub(super) process_disk_enabled: bool,
     pub(super) pending_history_gap: bool,
     pub(super) last_sample_instant: Option<Instant>,
     pub(super) last_sample_timestamp: Option<Timestamp100Ns>,
@@ -163,10 +164,14 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
             }
         }
 
-        // Stop elevated ETW per-process network session immediately on shutdown.
+        // Stop elevated ETW per-process network & disk sessions immediately on shutdown.
         if self.process_net_enabled {
             self.fast_sampler.set_per_process_network_enabled(false);
             self.process_net_enabled = false;
+        }
+        if self.process_disk_enabled {
+            self.fast_sampler.set_per_process_disk_enabled(false);
+            self.process_disk_enabled = false;
         }
 
         // Flush dirty accumulated AppHistory cleanly once on shutdown.
@@ -196,11 +201,23 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
     }
 
     pub(super) fn sync_process_network_state(&mut self) {
-        let desired = !self.window_dormant && self.leases.is_active(MonitorDomain::ProcessNetwork);
-        if desired != self.process_net_enabled {
-            self.fast_sampler.set_per_process_network_enabled(desired);
-            self.process_net_enabled = desired;
+        let desired_net =
+            !self.window_dormant && self.leases.is_active(MonitorDomain::ProcessNetwork);
+        if desired_net != self.process_net_enabled {
+            self.fast_sampler
+                .set_per_process_network_enabled(desired_net);
+            self.process_net_enabled = desired_net;
         }
+        let desired_disk = !self.window_dormant
+            && (self.processes_projection_active()
+                || self.leases.is_active(MonitorDomain::Details)
+                || self.leases.is_active(MonitorDomain::Users));
+        if desired_disk != self.process_disk_enabled {
+            self.fast_sampler.set_per_process_disk_enabled(desired_disk);
+            self.process_disk_enabled = desired_disk;
+        }
+        self.projection
+            .set_disk_io_is_physical(self.fast_sampler.is_per_process_disk_physical());
     }
 
     /// Releases non-essential cached tables, inactive domain inventories, and excess scratch
@@ -259,8 +276,10 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
         // Replace heavy table slices in the published snapshot with lightweight empty slices
         // while preserving revision counters, platform/capabilities, and performance history.
         let revs = self.current_snapshot.revisions;
+        let disk_io_is_physical = self.current_snapshot.processes.disk_io_is_physical;
         self.current_snapshot.processes = Arc::new(ProcessTableSlice {
             revision: revs.processes,
+            disk_io_is_physical,
             ..ProcessTableSlice::default()
         });
         self.current_snapshot.details = Arc::new(DetailsTableSlice {

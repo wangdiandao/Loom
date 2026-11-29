@@ -225,7 +225,7 @@ pub struct DetailsRowProjection {
 }
 
 /// Published snapshot slice for the Processes view.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessTableSlice {
     /// Monotonic revision counter for this slice.
     pub revision: u64,
@@ -249,8 +249,32 @@ pub struct ProcessTableSlice {
     pub total_net_bytes_per_sec: u64,
     /// Aggregate system GPU utilization in permille (`0..=1000`).
     pub total_gpu_permille: u16,
+    /// `true` when per-process disk throughput reflects physical storage I/O (e.g., elevated
+    /// Windows ETW `Microsoft-Windows-Kernel-Disk`, Linux `/proc/[pid]/io`, macOS `rusage`);
+    /// `false` when falling back to total process I/O transfer counters (including pipes/cache).
+    pub disk_io_is_physical: bool,
     /// Pre-sorted, pre-filtered flattened rows ready for virtual table rendering.
     pub rows: Vec<ProcessRowProjection>,
+}
+
+impl Default for ProcessTableSlice {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            timestamp: Timestamp100Ns::default(),
+            view_mode: ProcessViewMode::default(),
+            sort_column: ProcessSortColumn::default(),
+            sort_direction: SortDirection::default(),
+            total_process_count: 0,
+            total_cpu_permille: 0,
+            total_memory_permille: 0,
+            total_disk_bytes_per_sec: 0,
+            total_net_bytes_per_sec: 0,
+            total_gpu_permille: 0,
+            disk_io_is_physical: true,
+            rows: Vec::new(),
+        }
+    }
 }
 
 /// Published snapshot slice for the Details view.

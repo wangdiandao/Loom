@@ -226,18 +226,19 @@ impl ProjectionEngine {
 
                     let (pkg, exe) = process_identity_slices(cold_cache, proc.key);
 
-                    let matched_group = pkg
-                        .and_then(|p| {
-                            let h = hash_session_ascii_ci(proc.session_id, p);
-                            pkg_to_group.find(h, |_g_idx, sample_idx| {
-                                let s = &computed[sample_idx];
-                                s.session_id == proc.session_id
-                                    && process_app_group_id(cold_cache, s.key)
-                                        .is_some_and(|sp| sp.eq_ignore_ascii_case(p))
-                            })
+                    let matched_by_pkg = pkg.and_then(|p| {
+                        let h = hash_session_ascii_ci(proc.session_id, p);
+                        pkg_to_group.find(h, |_g_idx, sample_idx| {
+                            let s = &computed[sample_idx];
+                            s.session_id == proc.session_id
+                                && process_app_group_id(cold_cache, s.key)
+                                    .is_some_and(|sp| sp.eq_ignore_ascii_case(p))
                         })
-                        .or_else(|| {
-                            exe.and_then(|e| {
+                    });
+
+                    let matched_group = matched_by_pkg.or_else(|| {
+                        let candidate = exe
+                            .and_then(|e| {
                                 let h = hash_session_ascii_ci(proc.session_id, e);
                                 exe_to_group.find(h, |_g_idx, sample_idx| {
                                     let s = &computed[sample_idx];
@@ -246,24 +247,36 @@ impl ProjectionEngine {
                                             .is_some_and(|se| se.eq_ignore_ascii_case(e))
                                 })
                             })
-                        })
-                        .or_else(|| {
-                            if proc.name.is_empty() || is_windows_shell_launcher(&proc.name) {
-                                return None;
-                            }
-                            let h = hash_session_ascii_ci(proc.session_id, &proc.name);
-                            name_to_groups.find(h, |g_idx, sample_idx| {
-                                let s = &computed[sample_idx];
-                                if s.session_id != proc.session_id
-                                    || !s.name.eq_ignore_ascii_case(&proc.name)
-                                {
-                                    return false;
+                            .or_else(|| {
+                                if proc.name.is_empty() || is_windows_shell_launcher(&proc.name) {
+                                    return None;
                                 }
-                                let leader_key = computed[app_group_leaders[g_idx]].key;
-                                exe_paths_compatible(cold_cache, leader_key, proc.key)
-                                    && app_group_ids_compatible(cold_cache, leader_key, proc.key)
-                            })
-                        });
+                                let h = hash_session_ascii_ci(proc.session_id, &proc.name);
+                                name_to_groups.find(h, |g_idx, sample_idx| {
+                                    let s = &computed[sample_idx];
+                                    if s.session_id != proc.session_id
+                                        || !s.name.eq_ignore_ascii_case(&proc.name)
+                                    {
+                                        return false;
+                                    }
+                                    let leader_key = computed[app_group_leaders[g_idx]].key;
+                                    exe_paths_compatible(cold_cache, leader_key, proc.key)
+                                        && app_group_ids_compatible(
+                                            cold_cache, leader_key, proc.key,
+                                        )
+                                })
+                            });
+                        candidate.filter(|&g_idx| {
+                            !is_detached_from_app_group(
+                                computed,
+                                latest_tree,
+                                idx,
+                                g_idx,
+                                cold_cache,
+                                idx_to_app_group,
+                            )
+                        })
+                    });
 
                     if let Some(g_idx) = matched_group {
                         app_group_children[g_idx].push(idx);
@@ -747,6 +760,49 @@ fn hash_session_ascii_ci(session_id: u32, s: &str) -> u64 {
 #[inline]
 fn is_windows_shell_launcher(image_name: &str) -> bool {
     image_name.eq_ignore_ascii_case("explorer.exe")
+}
+
+/// Returns `true` when a windowless `Background` process matching a non-packaged `App` group's
+/// executable identity has a verified live parent from an unrelated different-executable process
+/// (for example `cmd.exe` hosting an `ELECTRON_RUN_AS_NODE` MCP worker), breaking the contiguous
+/// app process tree.
+///
+/// Direct and nested same-identity descendants of the App group, processes launched by the
+/// desktop shell (`explorer.exe`), and orphaned helpers whose parent already exited return
+/// `false` so they still attach to their matching `App` group.
+fn is_detached_from_app_group(
+    computed: &[ComputedProcess],
+    latest_tree: &ProcessTree,
+    idx: usize,
+    target_group: usize,
+    cold_cache: &ColdMetaCache,
+    idx_to_app_group: &[Option<usize>],
+) -> bool {
+    let proc = &computed[idx];
+    let session = proc.session_id;
+
+    let mut cur = idx;
+    let mut hops = 0usize;
+    while let Some(p_idx) = latest_tree.parent_index(cur) {
+        if hops >= 32 {
+            break;
+        }
+        hops += 1;
+        if idx_to_app_group[p_idx] == Some(target_group) {
+            return false;
+        }
+        let parent = &computed[p_idx];
+        if parent.session_id != session {
+            break;
+        }
+        if same_windows_app_identity(proc, parent, cold_cache) {
+            cur = p_idx;
+            continue;
+        }
+        return !is_windows_shell_launcher(&parent.name);
+    }
+
+    false
 }
 
 #[inline]

@@ -286,6 +286,7 @@ impl<B: PlatformBackend> EngineCoordinator<B> {
                     dormant_perf_ticks: 0,
                     temp_frozen: false,
                     process_net_enabled: false,
+                    process_disk_enabled: false,
                     pending_history_gap: false,
                     last_sample_instant: None,
                     last_sample_timestamp: None,

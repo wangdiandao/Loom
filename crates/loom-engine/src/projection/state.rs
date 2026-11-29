@@ -48,6 +48,9 @@ pub(super) struct DeltaTracker {
     prev_timestamp: Option<Timestamp100Ns>,
     prev_counters: HashMap<ProcessKey, PrevProcCounters, FastBuildHasher>,
     next_counters: HashMap<ProcessKey, PrevProcCounters, FastBuildHasher>,
+    /// Set for one tick when the per-process disk telemetry source transitions (e.g., between
+    /// elevated ETW physical disk counters and fallback transfer counters) to prevent a spike.
+    skip_disk_delta: bool,
 }
 
 impl DeltaTracker {
@@ -56,7 +59,12 @@ impl DeltaTracker {
             prev_timestamp: None,
             prev_counters: HashMap::with_capacity_and_hasher(cap, FastBuildHasher),
             next_counters: HashMap::with_capacity_and_hasher(cap, FastBuildHasher),
+            skip_disk_delta: false,
         }
+    }
+
+    pub(super) fn reset_disk_baselines(&mut self) {
+        self.skip_disk_delta = true;
     }
 
     pub(super) fn begin_tick(&mut self, timestamp: Timestamp100Ns) -> u64 {
@@ -102,10 +110,14 @@ impl DeltaTracker {
             .checked_div(denom)
             .map_or(0, |scaled| scaled.min(1_000) as u16);
 
-        let delta_disk = disk_bytes.saturating_sub(prev.disk_bytes);
-        let disk_bps = ((u128::from(delta_disk) * u128::from(Timestamp100Ns::TICKS_PER_SEC))
-            / u128::from(elapsed_100ns))
-        .min(u128::from(u64::MAX)) as u64;
+        let disk_bps = if self.skip_disk_delta {
+            0
+        } else {
+            let delta_disk = disk_bytes.saturating_sub(prev.disk_bytes);
+            ((u128::from(delta_disk) * u128::from(Timestamp100Ns::TICKS_PER_SEC))
+                / u128::from(elapsed_100ns))
+            .min(u128::from(u64::MAX)) as u64
+        };
 
         let delta_net = net_bytes.saturating_sub(prev.net_bytes);
         let net_bps = ((u128::from(delta_net) * u128::from(Timestamp100Ns::TICKS_PER_SEC))
@@ -129,6 +141,7 @@ impl DeltaTracker {
     pub(super) fn finish_tick(&mut self, timestamp: Timestamp100Ns) {
         std::mem::swap(&mut self.prev_counters, &mut self.next_counters);
         self.prev_timestamp = Some(timestamp);
+        self.skip_disk_delta = false;
     }
 }
 

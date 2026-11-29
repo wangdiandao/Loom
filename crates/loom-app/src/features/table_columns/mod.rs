@@ -39,7 +39,8 @@ pub(crate) use widgets::{
     WebView2RoleLabels, expand_chevron_button, leak_warning_badge_with_prefix,
     render_ime_preedit_badge, render_metric_cell, render_mono_numeric_cell,
     render_mono_preview_cell, render_mono_text_cell, render_table_empty_state,
-    render_table_header_row, render_table_th_cell, render_text_cell, webview2_role_badge,
+    render_table_header_row, render_table_th_cell, render_table_th_cell_with_tooltip,
+    render_text_cell, webview2_role_badge,
 };
 
 // Preserved crate-internal re-exports for compatibility with sibling feature modules and tests.

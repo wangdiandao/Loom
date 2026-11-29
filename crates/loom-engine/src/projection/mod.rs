@@ -189,6 +189,7 @@ pub struct ProjectionEngine {
     total_disk_bytes_per_sec: u64,
     total_net_bytes_per_sec: u64,
     total_gpu_permille: u16,
+    disk_io_is_physical: bool,
     cpu_history: HistoryRing<60>,
     cpu_kernel_history: HistoryRing<60>,
     mem_history: HistoryRing<60>,
@@ -251,6 +252,7 @@ impl ProjectionEngine {
             total_disk_bytes_per_sec: 0,
             total_net_bytes_per_sec: 0,
             total_gpu_permille: 0,
+            disk_io_is_physical: true,
             cpu_history: HistoryRing::new(),
             cpu_kernel_history: HistoryRing::new(),
             mem_history: HistoryRing::new(),
@@ -273,6 +275,16 @@ impl ProjectionEngine {
             prev_details_deadband: HashMap::with_capacity_and_hasher(512, FastBuildHasher),
             next_deadband_scratch: HashMap::with_capacity_and_hasher(512, FastBuildHasher),
             scratch: ProjectionScratch::with_capacity(512),
+        }
+    }
+
+    /// Updates whether per-process disk counters come from physical storage telemetry (e.g.,
+    /// elevated Windows ETW `Microsoft-Windows-Kernel-Disk`) or total process I/O fallback,
+    /// resetting per-process disk delta baselines across transitions to prevent spikes.
+    pub fn set_disk_io_is_physical(&mut self, is_physical: bool) {
+        if self.disk_io_is_physical != is_physical {
+            self.disk_io_is_physical = is_physical;
+            self.delta_tracker.reset_disk_baselines();
         }
     }
 

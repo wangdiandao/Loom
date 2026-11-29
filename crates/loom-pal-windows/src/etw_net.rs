@@ -1,12 +1,13 @@
-//! Clean-room elevated-only per-process network byte collector backed by a private
-//! real-time Windows ETW (`Microsoft-Windows-Kernel-Network`) session.
+//! Clean-room elevated-only per-process network & physical disk I/O byte collector backed by
+//! a single private real-time Windows ETW session (`Microsoft-Windows-Kernel-Network` and
+//! `Microsoft-Windows-Kernel-Disk`).
 //!
 //! Design invariants:
-//! - **Strictly elevated-only**: [`EtwProcessNetCollector::start`] immediately returns
+//! - **Strictly elevated-only**: enabling either provider immediately returns
 //!   [`PalError::ElevationRequired`] unless the caller confirms `is_elevated == true`.
 //! - **Bounded thread budget**: runs `ProcessTrace` on at most **1** dedicated worker
-//!   thread (`"loom-etw-net"`).
-//! - **Zero session / handle leaks**: [`EtwProcessNetCollector::stop`] (and `Drop`)
+//!   thread (`"loom-etw-io"`), shared across both network and physical disk providers.
+//! - **Zero session / handle leaks**: [`EtwProcessIoCollector::stop`] (and `Drop`)
 //!   stops the ETW controller session via `ControlTraceW(EVENT_TRACE_CONTROL_STOP)`,
 //!   joins the consumer thread, and releases the session cleanly.
 //! - **Zero external crate additions**: dynamically loads `advapi32.dll` (falling back
@@ -37,12 +38,23 @@ const KERNEL_NETWORK_PROVIDER_GUID: Guid = Guid {
     data4: [0x8d, 0xfd, 0x43, 0xd9, 0x79, 0x15, 0x3a, 0x88],
 };
 
+/// `Microsoft-Windows-Kernel-Disk` ETW provider GUID:
+/// `{c7bde69a-e1e0-4177-b6ef-283ad1525271}`.
+const KERNEL_DISK_PROVIDER_GUID: Guid = Guid {
+    data1: 0xc7bd_e69a,
+    data2: 0xe1e0,
+    data3: 0x4177,
+    data4: [0xb6, 0xef, 0x28, 0x3a, 0xd1, 0x52, 0x52, 0x71],
+};
+
 /// `WNODE_FLAG_TRACED_GUID` (`wmistr.h`).
 const WNODE_FLAG_TRACED_GUID: u32 = 0x0002_0000;
 /// `EVENT_TRACE_REAL_TIME_MODE` (`evntrace.h`).
 const EVENT_TRACE_REAL_TIME_MODE: u32 = 0x0000_0100;
 /// `EVENT_TRACE_CONTROL_STOP` (`evntrace.h`).
 const EVENT_TRACE_CONTROL_STOP: u32 = 1;
+/// `EVENT_CONTROL_CODE_DISABLE_PROVIDER` (`evntrace.h`).
+const EVENT_CONTROL_CODE_DISABLE_PROVIDER: u32 = 0;
 /// `EVENT_CONTROL_CODE_ENABLE_PROVIDER` (`evntrace.h`).
 const EVENT_CONTROL_CODE_ENABLE_PROVIDER: u32 = 1;
 /// `TRACE_LEVEL_INFORMATION` (`evntrace.h`).
@@ -386,12 +398,24 @@ enum NetDirection {
     Send,
 }
 
+/// Direction of a parsed `Microsoft-Windows-Kernel-Disk` event payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskDirection {
+    Read,
+    Write,
+}
+
 /// Shared state updated by the ETW consumer thread and read by the fast sampler.
 #[derive(Default)]
 struct EtwSharedState {
     stop_requested: AtomicBool,
-    /// Cumulative `(recv_bytes, sent_bytes)` per PID.
-    totals: Mutex<HashMap<u32, (u64, u64)>>,
+    /// Cumulative `(recv_bytes, sent_bytes)` per PID from `Microsoft-Windows-Kernel-Network`.
+    net_totals: Mutex<HashMap<u32, (u64, u64)>>,
+    /// Cumulative `(read_bytes, write_bytes)` per PID from `Microsoft-Windows-Kernel-Disk`.
+    disk_totals: Mutex<HashMap<u32, (u64, u64)>>,
+    /// Best-effort `TID -> PID` lookup refreshed on every fast-lane process scan for disk
+    /// completion events emitted without a valid `EventHeader.ProcessId`.
+    tid_to_pid: Mutex<HashMap<u32, u32>>,
 }
 
 struct ActiveEtwSession {
@@ -399,31 +423,31 @@ struct ActiveEtwSession {
     session_handle: u64,
     wide_session_name: Vec<u16>,
     worker: Option<JoinHandle<()>>,
+    net_enabled: bool,
+    disk_enabled: bool,
 }
 
-/// Elevated-only private real-time ETW collector tracking per-PID network throughput.
-///
-/// Tracks cumulative `(recv_bytes, sent_bytes)` per PID from `Microsoft-Windows-Kernel-Network`
-/// and computes overflow-safe delta rates via [`Self::take_delta_rates`].
-pub(crate) struct EtwProcessNetCollector {
+/// Elevated-only private real-time ETW collector tracking per-PID network and physical disk I/O
+/// throughput on a single shared consumer thread.
+pub(crate) struct EtwProcessIoCollector {
     shared: Arc<EtwSharedState>,
     active: Option<ActiveEtwSession>,
-    prev_totals: HashMap<u32, (u64, u64)>,
+    prev_net_totals: HashMap<u32, (u64, u64)>,
 }
 
-impl Default for EtwProcessNetCollector {
+impl Default for EtwProcessIoCollector {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl EtwProcessNetCollector {
+impl EtwProcessIoCollector {
     /// Creates an idle collector (starts no ETW session and spawns zero threads).
     pub(crate) fn new() -> Self {
         Self {
             shared: Arc::new(EtwSharedState::default()),
             active: None,
-            prev_totals: HashMap::new(),
+            prev_net_totals: HashMap::new(),
         }
     }
 
@@ -433,20 +457,96 @@ impl EtwProcessNetCollector {
         self.active.is_some()
     }
 
-    /// Starts the private real-time ETW network session if and only if `is_elevated == true`.
+    /// Returns `true` when `Microsoft-Windows-Kernel-Network` is actively enabled.
+    pub(crate) fn is_net_active(&self) -> bool {
+        self.active.as_ref().is_some_and(|s| s.net_enabled)
+    }
+
+    /// Returns `true` when `Microsoft-Windows-Kernel-Disk` is actively enabled.
+    pub(crate) fn is_disk_active(&self) -> bool {
+        self.active.as_ref().is_some_and(|s| s.disk_enabled)
+    }
+
+    /// Reconciles which kernel ETW providers (`network`, `disk`) are active on the shared
+    /// single-thread real-time ETW session.
     ///
-    /// Calling `start` while already running is an idempotent no-op.
-    #[allow(dead_code)]
-    pub(crate) fn start(&mut self, is_elevated: bool) -> Result<(), PalError> {
+    /// - When both `enable_net` and `enable_disk` are `false`, stops the session cleanly.
+    /// - When either is `true`, requires `is_elevated == true` or returns
+    ///   [`PalError::ElevationRequired`] without spawning threads.
+    /// - Provider enablement is independent: if one provider succeeds while the other fails
+    ///   `EnableTraceEx2`, the working provider stays active and [`Self::is_net_active`] /
+    ///   [`Self::is_disk_active`] accurately report which providers are live.
+    pub(crate) fn set_providers(
+        &mut self,
+        is_elevated: bool,
+        enable_net: bool,
+        enable_disk: bool,
+    ) -> Result<(), PalError> {
+        if !enable_net && !enable_disk {
+            self.stop();
+            return Ok(());
+        }
         if !is_elevated {
             return Err(PalError::ElevationRequired);
         }
-        if self.active.is_some() {
+
+        if let Some(session) = self.active.as_mut() {
+            if enable_net != session.net_enabled {
+                let rc = toggle_provider(
+                    &session.api,
+                    session.session_handle,
+                    &KERNEL_NETWORK_PROVIDER_GUID,
+                    enable_net,
+                );
+                if rc == ERROR_SUCCESS {
+                    session.net_enabled = enable_net;
+                    if !enable_net {
+                        self.shared.net_totals.lock().clear();
+                        self.prev_net_totals.clear();
+                    }
+                } else if !enable_net {
+                    session.net_enabled = false;
+                    self.shared.net_totals.lock().clear();
+                    self.prev_net_totals.clear();
+                } else {
+                    tracing::debug!(
+                        win32_rc = rc,
+                        "EnableTraceEx2 failed for Microsoft-Windows-Kernel-Network"
+                    );
+                }
+            }
+
+            if enable_disk != session.disk_enabled {
+                let rc = toggle_provider(
+                    &session.api,
+                    session.session_handle,
+                    &KERNEL_DISK_PROVIDER_GUID,
+                    enable_disk,
+                );
+                if rc == ERROR_SUCCESS {
+                    session.disk_enabled = enable_disk;
+                    if !enable_disk {
+                        self.shared.disk_totals.lock().clear();
+                    }
+                } else if !enable_disk {
+                    session.disk_enabled = false;
+                    self.shared.disk_totals.lock().clear();
+                } else {
+                    tracing::debug!(
+                        win32_rc = rc,
+                        "EnableTraceEx2 failed for Microsoft-Windows-Kernel-Disk"
+                    );
+                }
+            }
+
+            if !session.net_enabled && !session.disk_enabled {
+                self.stop();
+            }
             return Ok(());
         }
 
         let api = Arc::new(EtwApi::load()?);
-        let session_name = format!("LoomNetTrace-{}", std::process::id());
+        let session_name = format!("LoomIoTrace-{}", std::process::id());
         let mut wide_session_name = to_wide_null(&session_name);
 
         // Stop any stale session left behind by an earlier crash of the same PID.
@@ -499,28 +599,46 @@ impl EtwProcessNetCollector {
             return Err(map_win32_error(rc, None, "StartTraceW"));
         }
 
-        // Enable `Microsoft-Windows-Kernel-Network` provider on our private session.
-        // SAFETY: `session_handle` is active and `KERNEL_NETWORK_PROVIDER_GUID` is valid.
-        let enable_rc = unsafe {
-            (api.enable_trace_ex2)(
-                session_handle,
-                &KERNEL_NETWORK_PROVIDER_GUID,
-                EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                TRACE_LEVEL_INFORMATION,
-                u64::MAX,
-                0,
-                0,
-                ptr::null(),
-            )
-        };
-        if enable_rc != ERROR_SUCCESS {
+        let mut net_active = false;
+        let mut disk_active = false;
+        let mut last_enable_rc = ERROR_SUCCESS;
+
+        if enable_net {
+            let enable_rc =
+                toggle_provider(&api, session_handle, &KERNEL_NETWORK_PROVIDER_GUID, true);
+            if enable_rc == ERROR_SUCCESS {
+                net_active = true;
+            } else {
+                last_enable_rc = enable_rc;
+                tracing::debug!(
+                    win32_rc = enable_rc,
+                    "EnableTraceEx2 failed for Microsoft-Windows-Kernel-Network"
+                );
+            }
+        }
+
+        if enable_disk {
+            let enable_rc = toggle_provider(&api, session_handle, &KERNEL_DISK_PROVIDER_GUID, true);
+            if enable_rc == ERROR_SUCCESS {
+                disk_active = true;
+            } else {
+                last_enable_rc = enable_rc;
+                tracing::debug!(
+                    win32_rc = enable_rc,
+                    "EnableTraceEx2 failed for Microsoft-Windows-Kernel-Disk"
+                );
+            }
+        }
+
+        if !net_active && !disk_active {
             stop_etw_controller(&api, session_handle, &wide_session_name);
-            return Err(map_win32_error(enable_rc, None, "EnableTraceEx2"));
+            return Err(map_win32_error(last_enable_rc, None, "EnableTraceEx2"));
         }
 
         self.shared.stop_requested.store(false, Ordering::Release);
-        self.shared.totals.lock().clear();
-        self.prev_totals.clear();
+        self.shared.net_totals.lock().clear();
+        self.shared.disk_totals.lock().clear();
+        self.prev_net_totals.clear();
 
         // SAFETY: `EventTraceLogfileW` is plain C POD zero-initialized before populating fields.
         let mut logfile: EventTraceLogfileW = unsafe { zeroed() };
@@ -537,14 +655,14 @@ impl EtwProcessNetCollector {
             stop_etw_controller(&api, session_handle, &wide_session_name);
             return Err(PalError::OsError {
                 code: -1,
-                message: "OpenTraceW failed for Loom real-time network session".into(),
+                message: "OpenTraceW failed for Loom real-time I/O session".into(),
             });
         }
 
         let worker_api = Arc::clone(&api);
         let worker_shared = Arc::clone(&self.shared);
         let worker = thread::Builder::new()
-            .name("loom-etw-net".to_owned())
+            .name("loom-etw-io".to_owned())
             .spawn(move || {
                 // Keep `worker_shared` alive for the full duration of `ProcessTrace` so the raw
                 // `logfile.context` pointer remains valid in callbacks.
@@ -570,6 +688,8 @@ impl EtwProcessNetCollector {
             session_handle,
             wide_session_name,
             worker: Some(worker),
+            net_enabled: net_active,
+            disk_enabled: disk_active,
         });
         Ok(())
     }
@@ -587,30 +707,68 @@ impl EtwProcessNetCollector {
                 let _ = worker.join();
             }
         }
-        self.shared.totals.lock().clear();
-        self.prev_totals.clear();
+        self.shared.net_totals.lock().clear();
+        self.shared.disk_totals.lock().clear();
+        self.shared.tid_to_pid.lock().clear();
+        self.prev_net_totals.clear();
     }
 
-    /// Copies cumulative `(recv_bytes, sent_bytes)` counters per PID into caller-owned `dst`
-    /// so steady-state fast ticks perform zero `HashMap` allocations.
-    pub(crate) fn snapshot_totals_into(&self, dst: &mut HashMap<u32, (u64, u64)>) {
+    /// Copies cumulative `(recv_bytes, sent_bytes)` network counters per PID into caller-owned
+    /// `dst` so steady-state fast ticks perform zero `HashMap` allocations.
+    pub(crate) fn snapshot_net_totals_into(&self, dst: &mut HashMap<u32, (u64, u64)>) {
         dst.clear();
-        let guard = self.shared.totals.lock();
+        let guard = self.shared.net_totals.lock();
         dst.extend(guard.iter().map(|(&k, &v)| (k, v)));
+    }
+
+    /// Copies cumulative `(read_bytes, write_bytes)` physical disk counters per PID into
+    /// caller-owned `dst` so steady-state fast ticks perform zero `HashMap` allocations.
+    pub(crate) fn snapshot_disk_totals_into(&self, dst: &mut HashMap<u32, (u64, u64)>) {
+        dst.clear();
+        let guard = self.shared.disk_totals.lock();
+        dst.extend(guard.iter().map(|(&k, &v)| (k, v)));
+    }
+
+    /// Replaces the shared `TID -> PID` lookup table from the fast sampler's scratch map.
+    pub(crate) fn sync_tid_to_pid(&self, src: &HashMap<u32, u32>) {
+        let mut guard = self.shared.tid_to_pid.lock();
+        guard.clear();
+        guard.extend(src.iter().map(|(&tid, &pid)| (tid, pid)));
     }
 
     /// Computes per-PID `(recv_bytes_per_sec, sent_bytes_per_sec)` deltas since the previous call
     /// using overflow/underflow-safe saturating subtraction so counter resets never wrap.
     #[allow(dead_code)]
     pub(crate) fn take_delta_rates(&mut self, elapsed_secs: f64) -> HashMap<u32, (u64, u64)> {
-        let current = self.shared.totals.lock().clone();
-        compute_delta_rates(&mut self.prev_totals, &current, elapsed_secs)
+        let current = self.shared.net_totals.lock().clone();
+        compute_delta_rates(&mut self.prev_net_totals, &current, elapsed_secs)
     }
 }
 
-impl Drop for EtwProcessNetCollector {
+impl Drop for EtwProcessIoCollector {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+fn toggle_provider(api: &EtwApi, session_handle: u64, provider: &Guid, enable: bool) -> u32 {
+    let control_code = if enable {
+        EVENT_CONTROL_CODE_ENABLE_PROVIDER
+    } else {
+        EVENT_CONTROL_CODE_DISABLE_PROVIDER
+    };
+    // SAFETY: `session_handle` is active and `provider` points to a static valid GUID.
+    unsafe {
+        (api.enable_trace_ex2)(
+            session_handle,
+            provider,
+            control_code,
+            TRACE_LEVEL_INFORMATION,
+            u64::MAX,
+            0,
+            0,
+            ptr::null(),
+        )
     }
 }
 
@@ -692,6 +850,60 @@ fn parse_network_event_payload(
     Some((pid, direction, u64::from(size)))
 }
 
+/// Parses a `Microsoft-Windows-Kernel-Disk` event descriptor ID and payload into
+/// `(resolved_pid, direction, byte_count)`.
+///
+/// Event IDs in `Microsoft-Windows-Kernel-Disk` (`{c7bde69a-e1e0-4177-b6ef-283ad1525271}`):
+/// - `10` (`DiskRead`): `{ uint32 DiskNumber; hexint32 IrpFlags; uint32 TransferSize; uint32 Reserved; uint64 ByteOffset; ... }`
+/// - `11` (`DiskWrite`): identical layout.
+///
+/// `TransferSize` sits at fixed byte offset `8..12` on both 32-bit and 64-bit Windows.
+/// When `header_pid` is valid (`!= 0 && != u32::MAX`), it is used directly; otherwise
+/// `header_tid` is resolved via `resolve_tid` (falling back to PID `4` `System` for unattributed
+/// kernel/lazy-writer disk flushes where `header_pid == u32::MAX`).
+fn parse_disk_event_payload<F>(
+    event_id: u16,
+    header_pid: u32,
+    header_tid: u32,
+    user_data: &[u8],
+    resolve_tid: F,
+) -> Option<(u32, DiskDirection, u64)>
+where
+    F: FnOnce(u32) -> Option<u32>,
+{
+    let direction = match event_id {
+        10 => DiskDirection::Read,
+        11 => DiskDirection::Write,
+        _ => return None,
+    };
+
+    if user_data.len() < 12 {
+        return None;
+    }
+
+    let transfer_size =
+        u32::from_le_bytes([user_data[8], user_data[9], user_data[10], user_data[11]]);
+    if transfer_size == 0 {
+        return None;
+    }
+
+    let pid = if header_pid != 0 && header_pid != u32::MAX {
+        header_pid
+    } else if header_tid != 0 && header_tid != u32::MAX {
+        resolve_tid(header_tid).unwrap_or(if header_pid == u32::MAX { 4 } else { 0 })
+    } else if header_pid == u32::MAX {
+        4
+    } else {
+        0
+    };
+
+    if pid == 0 {
+        return None;
+    }
+
+    Some((pid, direction, u64::from(transfer_size)))
+}
+
 unsafe extern "system" fn etw_buffer_callback(logfile: *mut EventTraceLogfileW) -> u32 {
     if logfile.is_null() {
         return 1;
@@ -719,6 +931,13 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EventRecord) {
     if rec.user_context.is_null() || rec.user_data.is_null() || rec.user_data_length < 8 {
         return;
     }
+
+    // SAFETY: `user_context` points to `EtwSharedState` kept alive for the lifetime of `ProcessTrace`.
+    let shared = unsafe { &*(rec.user_context as *const EtwSharedState) };
+    if shared.stop_requested.load(Ordering::Relaxed) {
+        return;
+    }
+
     // SAFETY: `user_data` has `user_data_length` readable bytes per `EVENT_RECORD` contract.
     let payload = unsafe {
         std::slice::from_raw_parts(
@@ -726,24 +945,38 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EventRecord) {
             usize::from(rec.user_data_length),
         )
     };
-    let Some((pid, dir, bytes)) = parse_network_event_payload(
-        rec.event_header.event_descriptor.id,
-        rec.event_header.process_id,
-        payload,
-    ) else {
-        return;
-    };
 
-    // SAFETY: `user_context` points to `EtwSharedState` kept alive for the lifetime of `ProcessTrace`.
-    let shared = unsafe { &*(rec.user_context as *const EtwSharedState) };
-    if shared.stop_requested.load(Ordering::Relaxed) {
-        return;
-    }
-    let mut guard = shared.totals.lock();
-    let entry = guard.entry(pid).or_insert((0, 0));
-    match dir {
-        NetDirection::Recv => entry.0 = entry.0.saturating_add(bytes),
-        NetDirection::Send => entry.1 = entry.1.saturating_add(bytes),
+    let provider = rec.event_header.provider_id;
+    if provider == KERNEL_NETWORK_PROVIDER_GUID {
+        let Some((pid, dir, bytes)) = parse_network_event_payload(
+            rec.event_header.event_descriptor.id,
+            rec.event_header.process_id,
+            payload,
+        ) else {
+            return;
+        };
+        let mut guard = shared.net_totals.lock();
+        let entry = guard.entry(pid).or_insert((0, 0));
+        match dir {
+            NetDirection::Recv => entry.0 = entry.0.saturating_add(bytes),
+            NetDirection::Send => entry.1 = entry.1.saturating_add(bytes),
+        }
+    } else if provider == KERNEL_DISK_PROVIDER_GUID {
+        let Some((pid, dir, bytes)) = parse_disk_event_payload(
+            rec.event_header.event_descriptor.id,
+            rec.event_header.process_id,
+            rec.event_header.thread_id,
+            payload,
+            |tid| shared.tid_to_pid.lock().get(&tid).copied(),
+        ) else {
+            return;
+        };
+        let mut guard = shared.disk_totals.lock();
+        let entry = guard.entry(pid).or_insert((0, 0));
+        match dir {
+            DiskDirection::Read => entry.0 = entry.0.saturating_add(bytes),
+            DiskDirection::Write => entry.1 = entry.1.saturating_add(bytes),
+        }
     }
 }
 
@@ -781,13 +1014,17 @@ mod tests {
 
     #[test]
     fn start_refuses_non_elevated_caller_without_spawning_threads() {
-        let mut collector = EtwProcessNetCollector::new();
+        let mut collector = EtwProcessIoCollector::new();
         assert!(!collector.is_running());
+        assert!(!collector.is_net_active());
+        assert!(!collector.is_disk_active());
         let err = collector
-            .start(false)
+            .set_providers(false, true, true)
             .expect_err("non-elevated start must fail");
         assert!(matches!(err, PalError::ElevationRequired));
         assert!(!collector.is_running());
+        assert!(!collector.is_net_active());
+        assert!(!collector.is_disk_active());
     }
 
     #[test]
@@ -826,6 +1063,53 @@ mod tests {
     }
 
     #[test]
+    fn parse_disk_event_payload_decodes_read_write_and_tid_fallback() {
+        let mut payload = [0u8; 48];
+        payload[0..4].copy_from_slice(&0u32.to_le_bytes()); // DiskNumber
+        payload[4..8].copy_from_slice(&0x60000u32.to_le_bytes()); // IrpFlags
+        payload[8..12].copy_from_slice(&65_536u32.to_le_bytes()); // TransferSize
+
+        // Direct header PID attribution for Disk Read (10) and Disk Write (11).
+        assert_eq!(
+            parse_disk_event_payload(10, 1234, 5678, &payload, |_| None),
+            Some((1234, DiskDirection::Read, 65_536))
+        );
+        assert_eq!(
+            parse_disk_event_payload(11, 1234, 5678, &payload, |_| None),
+            Some((1234, DiskDirection::Write, 65_536))
+        );
+
+        // Falls back to TID->PID lookup when header_pid is u32::MAX (DPC completion).
+        assert_eq!(
+            parse_disk_event_payload(11, u32::MAX, 5678, &payload, |tid| {
+                (tid == 5678).then_some(4321)
+            }),
+            Some((4321, DiskDirection::Write, 65_536))
+        );
+
+        // Unattributed kernel/lazy-writer flush (header_pid == u32::MAX, unknown TID) -> System (PID 4).
+        assert_eq!(
+            parse_disk_event_payload(11, u32::MAX, u32::MAX, &payload, |_| None),
+            Some((4, DiskDirection::Write, 65_536))
+        );
+
+        // Flush (14), unknown ID, zero TransferSize, and truncated payload are ignored.
+        assert_eq!(
+            parse_disk_event_payload(14, 1234, 5678, &payload, |_| None),
+            None
+        );
+        assert_eq!(
+            parse_disk_event_payload(10, 1234, 5678, &payload[..8], |_| None),
+            None
+        );
+        payload[8..12].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            parse_disk_event_payload(10, 1234, 5678, &payload, |_| None),
+            None
+        );
+    }
+
+    #[test]
     fn compute_delta_rates_uses_checked_sub_and_handles_resets_and_zero_elapsed() {
         let mut prev = HashMap::new();
         prev.insert(100, (1_000, 500));
@@ -846,5 +1130,72 @@ mod tests {
         assert_eq!(rates.get(&100), Some(&(1_000, 500)));
         assert_eq!(rates.get(&200), None);
         assert_eq!(rates.get(&300), Some(&(200, 0)));
+    }
+
+    #[test]
+    fn elevated_live_etw_disk_provider_captures_physical_disk_io_or_skips_when_standard() {
+        use std::io::Write as _;
+        use std::time::Duration;
+
+        use loom_pal_api::SystemOperator as _;
+
+        if !crate::operator::WindowsSystemOperator.is_elevated() {
+            return;
+        }
+
+        let mut collector = EtwProcessIoCollector::new();
+        collector
+            .set_providers(true, false, true)
+            .expect("elevated ETW disk provider should start");
+        assert!(collector.is_running());
+        assert!(collector.is_disk_active());
+        assert!(!collector.is_net_active());
+
+        // Perform a real flushed disk write so `Microsoft-Windows-Kernel-Disk` emits write events.
+        let tmp_path =
+            std::env::temp_dir().join(format!("loom-etw-disk-test-{}.bin", std::process::id()));
+        {
+            let mut f = std::fs::File::create(&tmp_path).expect("create temp test file");
+            let buf = vec![0xA5u8; 256 * 1024];
+            f.write_all(&buf).expect("write temp test file");
+            f.sync_all().expect("sync temp test file");
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+
+        // Wait slightly longer than the 1 s ETW buffer flush timer.
+        std::thread::sleep(Duration::from_millis(1300));
+
+        let mut disk_totals = HashMap::new();
+        collector.snapshot_disk_totals_into(&mut disk_totals);
+        let total_bytes: u64 = disk_totals
+            .values()
+            .map(|(r, w)| r.saturating_add(*w))
+            .sum();
+        let self_bytes = disk_totals.get(&std::process::id()).copied();
+        eprintln!(
+            "ETW Disk live test: pid_count={} total_bytes={} self_pid={} self_bytes={:?}",
+            disk_totals.len(),
+            total_bytes,
+            std::process::id(),
+            self_bytes
+        );
+
+        // Toggle network on while disk is active, then disable disk, then stop both cleanly.
+        collector
+            .set_providers(true, true, true)
+            .expect("enabling network alongside disk should succeed");
+        assert!(collector.is_net_active());
+        assert!(collector.is_disk_active());
+
+        collector
+            .set_providers(true, false, false)
+            .expect("disabling both providers should stop cleanly");
+        assert!(!collector.is_running());
+        assert!(!collector.is_net_active());
+        assert!(!collector.is_disk_active());
+        assert!(
+            total_bytes > 0,
+            "expected physical disk ETW events after flushed 256 KiB write"
+        );
     }
 }

@@ -136,6 +136,7 @@ impl ProjectionEngine {
             total_disk_bytes_per_sec: self.total_disk_bytes_per_sec,
             total_net_bytes_per_sec: self.total_net_bytes_per_sec,
             total_gpu_permille: self.total_gpu_permille,
+            disk_io_is_physical: self.disk_io_is_physical,
             rows,
         }
     }

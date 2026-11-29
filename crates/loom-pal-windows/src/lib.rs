@@ -92,6 +92,7 @@ impl PlatformBackend for WindowsBackend {
         .union(CapabilityFlags::FILE_LOCKS)
         .union(CapabilityFlags::PROCESS_SOCKETS)
         .union(CapabilityFlags::ELEVATED_PROCESS_NET)
+        .union(CapabilityFlags::ELEVATED_PROCESS_DISK)
         .union(CapabilityFlags::TASK_MANAGER_REPLACEMENT)
         .union(CapabilityFlags::ADMIN_STARTUP);
 
