@@ -1,4 +1,5 @@
-//! Shell icon extraction (`SHGetFileInfoW` + RAII GDI guards) and premultiplied Lanczos3 resampler.
+//! Shell icon extraction (`SHGetFileInfoW` + `ExtractIconExW` fallback + RAII GDI guards)
+//! and premultiplied Lanczos3 resampler.
 
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -6,20 +7,30 @@ use std::ptr;
 use std::sync::Arc;
 
 use loom_types::ExeIconRgba;
+use parking_lot::Mutex;
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HDC, HGDIOBJ,
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows_sys::Win32::UI::Shell::{
-    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES,
-    SHGetFileInfoW,
+    ExtractIconExW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON,
+    SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 
 use crate::handle::to_wide_null;
 
 use super::target_icon_dim;
+
+/// Process-global lock serializing `SHGetFileInfoW` calls across slow-lane worker threads.
+///
+/// On cold start, Windows `shell32.dll` lazily initializes its process-global System Image
+/// List (~30–65 ms). Concurrent `SHGetFileInfoW` calls racing against that initialization can
+/// return a non-zero status with `shfi.hIcon == NULL`, causing callers to permanently cache
+/// `None` for valid executables. The lock is held strictly around `SHGetFileInfoW` and dropped
+/// immediately after acquiring `HICON`, before GDI bitmap readout or Lanczos resampling.
+static SHELL_ICON_LOCK: Mutex<()> = Mutex::new(());
 
 /// RAII guard for Win32 `HICON` handles calling `DestroyIcon` on drop.
 struct IconGuard(HICON);
@@ -158,22 +169,74 @@ fn fetch_shell_icon(
         0
     };
 
-    // SAFETY: `wide_path` is null-terminated and `shfi` has valid size.
-    let res = unsafe {
-        SHGetFileInfoW(
-            wide_path.as_ptr(),
-            file_attrs,
-            &mut shfi,
-            size_of::<SHFILEINFOW>() as u32,
-            flags,
-        )
+    let res = {
+        let _guard = SHELL_ICON_LOCK.lock();
+        // SAFETY: `wide_path` is null-terminated and `shfi` has valid size.
+        unsafe {
+            SHGetFileInfoW(
+                wide_path.as_ptr(),
+                file_attrs,
+                &mut shfi,
+                size_of::<SHFILEINFOW>() as u32,
+                flags,
+            )
+        }
     };
-    if res == 0 || shfi.hIcon.is_null() {
+    if res != 0 && !shfi.hIcon.is_null() {
+        let icon_guard = IconGuard(shfi.hIcon);
+        if let Some(raw) = hicon_to_raw_rgba(icon_guard.0) {
+            return Some(raw);
+        }
+    } else if !shfi.hIcon.is_null() {
+        drop(IconGuard(shfi.hIcon));
+    }
+
+    if !memory_only {
+        return fetch_extract_icon_ex(wide_path, small);
+    }
+
+    None
+}
+
+/// Fallback icon extraction for local executables via `ExtractIconExW` (icon index `0`).
+///
+/// Invoked only for local files (`!memory_only`) when `SHGetFileInfoW` fails or returns a
+/// null `HICON`. Both output handles are immediately wrapped in [`IconGuard`] so any unused
+/// handle is always destroyed via `DestroyIcon`.
+pub(super) fn fetch_extract_icon_ex(
+    wide_path: &[u16],
+    small: bool,
+) -> Option<(usize, usize, Vec<u8>)> {
+    let mut large: HICON = ptr::null_mut();
+    let mut small_icon: HICON = ptr::null_mut();
+    // SAFETY: `wide_path` is null-terminated and both output pointers reference valid `HICON`
+    // slots for `nIcons = 1`.
+    let extracted =
+        unsafe { ExtractIconExW(wide_path.as_ptr(), 0, &mut large, &mut small_icon, 1) };
+    // Wrap both handles immediately so neither can leak regardless of return value or size choice.
+    let large_guard = IconGuard(large);
+    let small_guard = IconGuard(small_icon);
+
+    if extracted == 0 || extracted == u32::MAX {
         return None;
     }
 
-    let icon_guard = IconGuard(shfi.hIcon);
-    hicon_to_raw_rgba(icon_guard.0)
+    let chosen = if small {
+        if !small_guard.0.is_null() {
+            small_guard.0
+        } else {
+            large_guard.0
+        }
+    } else if !large_guard.0.is_null() {
+        large_guard.0
+    } else {
+        small_guard.0
+    };
+    if chosen.is_null() {
+        return None;
+    }
+
+    hicon_to_raw_rgba(chosen)
 }
 
 /// Converts a Win32 `HICON` into tightly packed top-down RGBA8 pixels at its native size,
