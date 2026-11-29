@@ -8,15 +8,16 @@ use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmGetColorizationColor;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
-    InternalGetWindowText, IsIconic, IsWindowVisible, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindow,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetWindow, GetWindowLongPtrW,
+    GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, InternalGetWindowText, IsIconic,
+    IsWindowVisible, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows_sys::core::BOOL;
 
 /// Applies native Windows Always-on-Top (`HWND_TOPMOST` / `HWND_NOTOPMOST`) to Loom's window.
 pub fn set_main_window_always_on_top(enabled: bool) {
-    if let Some(hwnd) = find_main_window_hwnd() {
+    if let Some(hwnd) = find_main_window_hwnd(true) {
         let insert_after = if enabled {
             HWND_TOPMOST
         } else {
@@ -39,32 +40,53 @@ pub fn set_main_window_always_on_top(enabled: bool) {
 
 /// Returns `true` when Loom's native main window is currently minimized (`IsIconic`).
 pub fn is_main_window_minimized() -> bool {
-    find_main_window_hwnd().is_some_and(|hwnd| {
+    find_main_window_hwnd(false).is_some_and(|hwnd| {
         // SAFETY: `hwnd` is owned by the current process.
         unsafe { IsIconic(hwnd) != 0 }
     })
 }
 
-/// Restores Loom's primary native window if minimized and brings it to foreground focus.
+/// Hides Loom's native main window (`SW_HIDE`) without destroying its surface for instant wake.
+///
+/// Returns `true` if a primary application window belonging to the current process was found
+/// and hidden.
+pub fn hide_main_window() -> bool {
+    let Some(hwnd) = find_main_window_hwnd(false) else {
+        return false;
+    };
+    // SAFETY: `hwnd` is a top-level primary window owned by the current process.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    true
+}
+
+/// Restores Loom's primary native window (if minimized or hidden via `SW_HIDE`) and brings it
+/// to foreground focus.
 pub fn restore_and_focus_main_window() {
-    if let Some(hwnd) = find_main_window_hwnd() {
+    if let Some(hwnd) = find_main_window_hwnd(true) {
         // SAFETY: `hwnd` is a top-level window owned by the current process.
         unsafe {
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
+            } else if IsWindowVisible(hwnd) == 0 {
+                ShowWindow(hwnd, SW_SHOW);
             }
             SetForegroundWindow(hwnd);
         }
     }
 }
 
-/// Locates the current process's primary top-level visible Win32 window (`HWND`).
+/// Locates the current process's primary top-level Win32 application window (`HWND`).
 ///
-/// Restricts all checks to `std::process::id()` and inspects the title using
-/// non-blocking `InternalGetWindowText` to uphold Loom's anti-hang red lines.
-fn find_main_window_hwnd() -> Option<HWND> {
+/// Restricts all checks to `std::process::id()`, excludes `WS_EX_TOOLWINDOW` and `WS_POPUP`
+/// auxiliary windows (such as single-instance receivers and tray quick-overview popups), and
+/// inspects the title using non-blocking `InternalGetWindowText` to uphold Loom's anti-hang
+/// red lines.
+fn find_main_window_hwnd(include_hidden: bool) -> Option<HWND> {
     struct SearchCtx {
         pid: u32,
+        include_hidden: bool,
         found: HWND,
     }
 
@@ -75,9 +97,14 @@ fn find_main_window_hwnd() -> Option<HWND> {
         unsafe {
             GetWindowThreadProcessId(hwnd, &mut win_pid);
             if win_pid == ctx.pid
-                && IsWindowVisible(hwnd) != 0
+                && (ctx.include_hidden || IsWindowVisible(hwnd) != 0)
                 && GetWindow(hwnd, GW_OWNER).is_null()
             {
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+                let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                if (style & WS_POPUP) != 0 || (ex_style & WS_EX_TOOLWINDOW) != 0 {
+                    return 1;
+                }
                 let mut title_probe = [0u16; 8];
                 if InternalGetWindowText(hwnd, title_probe.as_mut_ptr(), title_probe.len() as i32)
                     > 0
@@ -92,6 +119,7 @@ fn find_main_window_hwnd() -> Option<HWND> {
 
     let mut ctx = SearchCtx {
         pid: std::process::id(),
+        include_hidden,
         found: std::ptr::null_mut(),
     };
     // SAFETY: `enum_proc` only reads/writes `ctx` while `EnumWindows` executes synchronously.

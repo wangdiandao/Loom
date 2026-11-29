@@ -10,8 +10,9 @@ use loom_pal_api::{
     AppHistoryReader, FastSystemSampler, PerfSampleScratch, PlatformBackend, ProcessSampleScratch,
 };
 use loom_types::{
-    AppHistoryRecord, AppSnapshot, MonitorDomain, ProcessCategory, ProcessKey, RefreshSpeed,
-    ServiceRecord, StartupEntry, Timestamp100Ns, UserSessionRecord,
+    AppHistoryRecord, AppHistorySlice, AppSnapshot, DetailsTableSlice, MonitorDomain,
+    ProcessCategory, ProcessKey, ProcessTableSlice, RefreshSpeed, ServiceRecord, ServicesSlice,
+    StartupEntry, StartupSlice, Timestamp100Ns, UserSessionRecord, UsersSlice,
 };
 
 use super::{EngineConfig, SliceUpdateMask, current_unix_epoch_secs};
@@ -98,13 +99,13 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
     pub(super) fn run(&mut self) {
         self.sync_process_network_state();
 
-        // Tick 0: publish first interactive frame immediately before entering the event loop.
-        // Skip per-process GPU discovery/D3DKMT queries on Tick 0 (GPU utilization deltas are
-        // zero on the first sample anyway) and re-enable immediately for Tick 1 (+250 ms).
-        self.fast_sampler.set_per_process_gpu_enabled(false);
-        self.run_sample_tick();
-        self.fast_sampler.set_per_process_gpu_enabled(true);
-        self.schedule_after_tick(true);
+        if !self.window_dormant {
+            // Tick 0: publish first interactive frame immediately before entering the event loop.
+            self.run_sample_tick();
+            self.schedule_after_tick(true);
+        } else {
+            self.next_tick = None;
+        }
 
         loop {
             let tick_rx = self
@@ -193,6 +194,92 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
         }
     }
 
+    /// Releases non-essential cached tables, inactive domain inventories, and excess scratch
+    /// capacity while the desktop application is deeply dormant in the system tray.
+    ///
+    /// Preserves live Level-1 process names/icons in `ColdMetaCache`, performance history rings,
+    /// and revision counters so waking back to the UI remains responsive and gap-accurate.
+    pub(super) fn trim_dormant_memory(&mut self) {
+        if !self.window_dormant {
+            return;
+        }
+
+        // Flush any dirty AppHistory before clearing snapshot projections? Keep persisted history
+        // intact so AppHistory totals are never lost, only release volatile UI projections.
+        self.cached_services.clear();
+        self.cached_services.shrink_to_fit();
+        self.services_polled_once = false;
+        self.services_projection_dirty = false;
+
+        self.cached_startup_entries.clear();
+        self.cached_startup_entries.shrink_to_fit();
+        self.cached_startup_bios_ms = None;
+        self.startup_polled_once = false;
+        self.startup_projection_dirty = false;
+
+        self.cached_user_sessions.clear();
+        self.cached_user_sessions.shrink_to_fit();
+        self.users_polled_once = false;
+        self.users_projection_dirty = false;
+        if self.app_history_polled_once {
+            self.app_history_projection_dirty = true;
+        }
+
+        self.failed_procs.clear();
+        self.failed_procs.shrink_to_fit();
+        self.pending_procs.clear();
+        self.pending_procs.shrink_to_fit();
+        self.pending_paths.clear();
+        self.pending_paths.shrink_to_fit();
+        self.live_keys_scratch.clear();
+        self.live_keys_scratch.shrink_to_fit();
+        self.probe_candidates_scratch.clear();
+        self.probe_candidates_scratch.shrink_to_fit();
+
+        self.process_scratch.shrink_dormant();
+        self.perf_scratch.shrink_dormant();
+        self.fast_sampler.trim_dormant_buffers();
+        self.cold_cache.trim_dormant();
+
+        self.pending_cold_publish = false;
+        self.cold_flush_deadline = None;
+        self.last_processes_projected_tick = 0;
+        self.last_details_projected_tick = 0;
+        self.last_domain_poll_tick = [0; MonitorDomain::COUNT];
+
+        // Replace heavy table slices in the published snapshot with lightweight empty slices
+        // while preserving revision counters, platform/capabilities, and performance history.
+        let revs = self.current_snapshot.revisions;
+        self.current_snapshot.processes = Arc::new(ProcessTableSlice {
+            revision: revs.processes,
+            ..ProcessTableSlice::default()
+        });
+        self.current_snapshot.details = Arc::new(DetailsTableSlice {
+            revision: revs.details,
+            ..DetailsTableSlice::default()
+        });
+        self.current_snapshot.services = Arc::new(ServicesSlice {
+            revision: revs.services,
+            ..ServicesSlice::default()
+        });
+        self.current_snapshot.startup = Arc::new(StartupSlice {
+            revision: revs.startup,
+            ..StartupSlice::default()
+        });
+        self.current_snapshot.users = Arc::new(UsersSlice {
+            revision: revs.users,
+            ..UsersSlice::default()
+        });
+        self.current_snapshot.app_history = Arc::new(AppHistorySlice {
+            revision: revs.app_history,
+            ..AppHistorySlice::default()
+        });
+
+        // Swap the trimmed snapshot silently without waking the dormant UI.
+        self.snapshot_store
+            .store(Arc::new(self.current_snapshot.clone()));
+    }
+
     pub(super) fn schedule_after_tick(&mut self, use_calibration_delay: bool) {
         if self.window_dormant || self.temp_frozen {
             self.next_tick = None;
@@ -212,10 +299,20 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
     pub(super) fn run_sample_tick(&mut self) {
         self.sync_process_network_state();
         self.process_scratch.clear();
-        let timestamp = match self
+        // Skip cold per-process GPU discovery/D3DKMT queries on Tick 0 (GPU deltas are zero on
+        // the first sample anyway) and re-enable immediately for Tick 1 (+250 ms). Works both
+        // for normal cold starts and first wakeup from silent `--start-in-tray` mode.
+        let is_boot_tick = self.tick_count == 0;
+        if is_boot_tick {
+            self.fast_sampler.set_per_process_gpu_enabled(false);
+        }
+        let sample_result = self
             .fast_sampler
-            .sample_processes(&mut self.process_scratch)
-        {
+            .sample_processes(&mut self.process_scratch);
+        if is_boot_tick {
+            self.fast_sampler.set_per_process_gpu_enabled(true);
+        }
+        let timestamp = match sample_result {
             Ok(ts) => ts,
             Err(err) => {
                 tracing::warn!(%err, "fast-lane process sampling failed");

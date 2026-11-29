@@ -495,13 +495,6 @@ file_locks:
 diag_summary:
   copied_title: "Diagnostic summary copied"
 
-tray_overview:
-  menu_item: "Quick Overview"
-  title: "Loom Quick Overview"
-  top_processes: "Top processes by CPU"
-  empty_processes: "Sampling live processes..."
-  open_loom: "Open Loom"
-
 # Processes & Details UX, CSV export, leak warnings, and WebView2 role labels
 proc_ux_sort_paused_tooltip: "Row order paused while hovering"
 proc_ux_hide_system_tooltip: "Hide Windows system processes"

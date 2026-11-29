@@ -80,6 +80,9 @@ pub enum EngineCommand {
     },
     /// Enters or exits window dormancy (minimized / closed to tray) to suspend fast-lane ticks.
     SetWindowDormant(bool),
+    /// Releases non-essential cached tables, inactive domain lists, and excess scratch capacity
+    /// while deeply dormant in the system tray (no-op if no longer dormant).
+    TrimDormantMemory,
     /// Freezes or unfreezes displayed [`ProcessKey`] row order in the Processes view while live metrics keep updating.
     SetProcessOrderFreeze(bool),
     /// Freezes or unfreezes displayed [`ProcessKey`] row order in the Details view while live metrics keep updating.
@@ -232,6 +235,8 @@ pub enum CommandKind {
     SetAppHistorySort,
     /// [`EngineCommand::SetWindowDormant`]
     SetWindowDormant,
+    /// [`EngineCommand::TrimDormantMemory`]
+    TrimDormantMemory,
     /// [`EngineCommand::SetProcessOrderFreeze`]
     SetProcessOrderFreeze,
     /// [`EngineCommand::SetDetailsOrderFreeze`]
@@ -336,6 +341,7 @@ impl EngineCommand {
             Self::ToggleUserSessionExpanded(_) => CommandKind::ToggleUserSessionExpanded,
             Self::SetAppHistorySort { .. } => CommandKind::SetAppHistorySort,
             Self::SetWindowDormant(_) => CommandKind::SetWindowDormant,
+            Self::TrimDormantMemory => CommandKind::TrimDormantMemory,
             Self::SetProcessOrderFreeze(_) => CommandKind::SetProcessOrderFreeze,
             Self::SetDetailsOrderFreeze(_) => CommandKind::SetDetailsOrderFreeze,
             Self::SetTempFreeze(_) => CommandKind::SetTempFreeze,

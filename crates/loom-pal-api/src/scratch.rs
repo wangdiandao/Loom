@@ -52,6 +52,13 @@ impl<Ext> ProcessSampleScratch<Ext> {
         self.perf = SystemPerfSample::default();
     }
 
+    /// Clears samples and releases excess heap capacity during deep tray dormancy.
+    pub fn shrink_dormant(&mut self) {
+        self.clear();
+        self.samples.shrink_to_fit();
+        self.string_buf.shrink_to_fit();
+    }
+
     /// Appends `s` into the string arena and returns `(byte_offset, byte_len)`.
     ///
     /// Strings longer than `u16::MAX` bytes are safely truncated on a UTF-8 character
@@ -118,5 +125,14 @@ impl PerfSampleScratch {
         self.per_core_kernel_permille.clear();
         self.networks.clear();
         self.gpus.clear();
+    }
+
+    /// Clears performance vectors and releases excess heap capacity during deep tray dormancy.
+    pub fn shrink_dormant(&mut self) {
+        self.clear();
+        self.per_core_permille.shrink_to_fit();
+        self.per_core_kernel_permille.shrink_to_fit();
+        self.networks.shrink_to_fit();
+        self.gpus.shrink_to_fit();
     }
 }

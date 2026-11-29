@@ -14,6 +14,9 @@ pub(crate) struct LaunchArgs {
     pub(crate) config_path: Option<PathBuf>,
     /// Skip the OS single-instance lock when `--allow-multiple` is passed (testing / automation).
     pub(crate) allow_multiple: bool,
+    /// Start silently in the system tray without creating a GPU device or opening the main window
+    /// (`--start-in-tray` or `--minimized`).
+    pub(crate) start_in_tray: bool,
     /// Optional opt-in startup phase trace destination via `--startup-trace[=<path>]`.
     pub(crate) startup_trace: Option<StartupTraceTarget>,
 }
@@ -47,6 +50,8 @@ impl LaunchArgs {
                 }
             } else if arg == "--allow-multiple" {
                 parsed.allow_multiple = true;
+            } else if arg == "--start-in-tray" || arg == "--minimized" {
+                parsed.start_in_tray = true;
             } else if let Some(val) = arg.strip_prefix("--startup-trace=") {
                 let trimmed = val.trim();
                 parsed.startup_trace = Some(if trimmed.is_empty() {
@@ -127,5 +132,13 @@ mod tests {
 
         let empty = LaunchArgs::parse_from(Vec::<&str>::new());
         assert_eq!(empty, LaunchArgs::default());
+        assert!(!empty.start_in_tray);
+
+        let tray_flag = LaunchArgs::parse_from(["--start-in-tray"]);
+        assert!(tray_flag.start_in_tray);
+
+        let minimized_alias = LaunchArgs::parse_from(["--minimized", "--allow-multiple"]);
+        assert!(minimized_alias.start_in_tray);
+        assert!(minimized_alias.allow_multiple);
     }
 }

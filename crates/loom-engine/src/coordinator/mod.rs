@@ -108,6 +108,12 @@ pub struct EngineConfig {
     ///
     /// Defaults to `40 ms`. Set to `Duration::ZERO` to publish every slow-lane batch immediately.
     pub cold_meta_coalesce_window: Duration,
+    /// When `true`, the fast-lane coordinator starts directly in dormant tray mode without
+    /// executing Tick 0 until awakened by `EngineCommand::SetWindowDormant(false)` or
+    /// `EngineCommand::ForceRefresh` (used for silent headless `--start-in-tray` startup).
+    ///
+    /// Defaults to `false`.
+    pub start_dormant: bool,
 }
 
 impl Default for EngineConfig {
@@ -127,6 +133,7 @@ impl Default for EngineConfig {
             gate_processes_by_lease: false,
             project_processes_on_boot: true,
             cold_meta_coalesce_window: Duration::from_millis(40),
+            start_dormant: false,
         }
     }
 }
@@ -239,6 +246,7 @@ impl<B: PlatformBackend> EngineCoordinator<B> {
                     }
                 };
                 let leak_cfg = config.leak_detector;
+                let start_dormant = config.start_dormant;
                 let mut runner = FastLaneRunner {
                     backend: runner_backend,
                     fast_sampler,
@@ -272,7 +280,7 @@ impl<B: PlatformBackend> EngineCoordinator<B> {
                     probe_candidates_scratch: Vec::with_capacity(512),
                     logical_cpu_count,
                     refresh_speed,
-                    window_dormant: false,
+                    window_dormant: start_dormant,
                     temp_frozen: false,
                     process_net_enabled: false,
                     pending_history_gap: false,

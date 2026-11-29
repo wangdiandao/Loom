@@ -31,6 +31,7 @@ use windows_sys::Wdk::System::SystemInformation::{
 use windows_sys::Win32::Foundation::{
     FILETIME, HANDLE, STATUS_INFO_LENGTH_MISMATCH, STATUS_SUCCESS, UNICODE_STRING,
 };
+use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
 use windows_sys::Win32::System::Power::PROCESSOR_POWER_INFORMATION;
 use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows_sys::Win32::System::SystemInformation::{
@@ -38,7 +39,9 @@ use windows_sys::Win32::System::SystemInformation::{
 };
 use windows_sys::Win32::System::Threading::{
     ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetCurrentProcess, HIGH_PRIORITY_CLASS,
-    SetPriorityClass,
+    NORMAL_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
 };
 use windows_sys::Win32::System::WindowsProgramming::{
     SYSTEM_PROCESS_INFORMATION, SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION, SYSTEM_THREAD_INFORMATION,
@@ -125,6 +128,53 @@ pub fn boost_self_priority() {
     // and `SetPriorityClass` safely adjusts our own process priority class.
     unsafe {
         let _ = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    }
+}
+
+/// Switches the current Loom process into (`true`) or out of (`false`) low-power background
+/// mode for deep tray dormancy.
+///
+/// - Entering background mode lowers priority from `HIGH_PRIORITY_CLASS` to
+///   `NORMAL_PRIORITY_CLASS` and enables Windows `EcoQoS` (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`)
+///   so any rare wakeups prefer efficiency cores.
+/// - Exiting background mode clears `EcoQoS` and restores `HIGH_PRIORITY_CLASS`.
+pub fn set_self_background_mode(background: bool) {
+    let throttling = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: if background {
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        } else {
+            0
+        },
+    };
+    let priority = if background {
+        NORMAL_PRIORITY_CLASS
+    } else {
+        HIGH_PRIORITY_CLASS
+    };
+    // SAFETY: `GetCurrentProcess()` returns a valid pseudo-handle; `throttling` is a properly
+    // initialized `PROCESS_POWER_THROTTLING_STATE` matching `ProcessPowerThrottling`.
+    unsafe {
+        let current = GetCurrentProcess();
+        let _ = SetProcessInformation(
+            current,
+            ProcessPowerThrottling,
+            (&throttling as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+        let _ = SetPriorityClass(current, priority);
+    }
+}
+
+/// Hints the Windows memory manager to trim idle physical pages from Loom's working set
+/// while deeply dormant in the system tray.
+pub fn trim_self_working_set() {
+    // Passing `usize::MAX` (`(SIZE_T)-1`) for both min and max asks Windows to empty the
+    // process working set cleanly onto the standby list without shrinking hard limits.
+    // SAFETY: `GetCurrentProcess()` is a valid pseudo-handle for our own process.
+    unsafe {
+        let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
     }
 }
 
@@ -570,6 +620,23 @@ impl FastSystemSampler for WindowsFastSampler {
 
     fn set_per_process_gpu_enabled(&mut self, enabled: bool) {
         self.per_process_gpu_enabled = enabled;
+    }
+
+    fn trim_dormant_buffers(&mut self) {
+        // Release over-grown kernel query and window-title arenas while deeply dormant in tray.
+        // Buffers re-grow lazily on the first wake tick.
+        let baseline_proc_words = INITIAL_PROC_BUF_BYTES / size_of::<u64>();
+        if self.raw_proc_buf.capacity() > baseline_proc_words {
+            self.raw_proc_buf = vec![0u64; baseline_proc_words];
+        }
+        self.window_map.clear();
+        self.window_map.shrink_to_fit();
+        self.window_titles.clear();
+        self.window_titles.shrink_to_fit();
+        self.power_info_buf.clear();
+        self.power_info_buf.shrink_to_fit();
+        self.etw_totals_scratch.clear();
+        self.etw_totals_scratch.shrink_to_fit();
     }
 }
 

@@ -286,6 +286,10 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                 }
                 push_ack(kind, reply, pending_acks);
             }
+            EngineCommand::TrimDormantMemory => {
+                self.trim_dormant_memory();
+                push_ack(kind, reply, pending_acks);
+            }
             EngineCommand::SetProcessOrderFreeze(frozen) => {
                 if frozen {
                     self.view_config

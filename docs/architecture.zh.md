@@ -29,7 +29,7 @@ Loom 是一款基于 **Rust** 与 **GPUI Kit (`gpui-kit` / `gpui-component`)** �
 | **冷启动首帧可交互时间** | **`< 50 ms`**（启动提升优先级，`< 35 ms` 渲染首屏进程表） | XAML Islands / WMI / COM 同步初始化常耗时 `800 ~ 3000+ ms` |
 | **异常环境抗阻塞能力** | **慢 I/O 舱壁隔离 + `300 ms` 熔断旁路** | 遇未响应窗口、休眠机械盘、异常 U 盘或断连网络盘时容易白屏或阻塞 |
 | **稳态后台 CPU 占用（1s 周期）** | **`< 0.15%`**（单次内核扫描 + 差分 `< 1 ms`） | 常达 `0.8% ~ 3%+`，展开多核网格或高频滚动时升高 |
-| **静止与最小化 GPU 占用** | **按刷新周期按需重绘（默认 1s 时约 `1 FPS`）；最小化 / 关窗托盘 `0% GPU`** | 跨框架合成桥接开销较高，最小化仍存在后台布局计算 |
+| **静止与最小化 GPU 占用** | **按刷新周期按需重绘（默认 1s 时约 `1 FPS`）；托盘两级休眠（20s 内 `SW_HIDE` `< 5 ms` 瞬开；超时销毁窗口/交换链/纹理图集 + 裁剪非活跃缓存 + EcoQoS + 工作集回收，`0% GPU` / `0 ms` CPU）；`--start-in-tray` 纯无头零 GPU 启动（`WindowingRequest::Headless`）** | 跨框架合成桥接开销较高，最小化仍存在后台布局计算 |
 | **私有工作集内存（Private WS）** | **`30 ~ 45 MB`**（上限 `< 45 MB`；复用 Scratch 缓冲 + `20×20` 图标缓存） | 常见占用 `80 ~ 160+ MB` |
 | **自身系统线程总数** | **`6 ~ 8` 个系统线程以内** | 常见派生 `30 ~ 60+` 个线程池、COM 与性能计数器线程 |
 
@@ -59,7 +59,7 @@ sequenceDiagram
 ```
 
 - Release 构建在 Windows 上启用 `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`，并配置 `lto = "thin"`、`codegen-units = 1` 与符号裁剪，消除启动时分配控制台宿主的额外延迟并缩减可执行文件体积；另提供 `[profile.diagnostics]`（继承 `[profile.release]`，启用 `debug = "full"` 与 `strip = false`）用于生成分离 PDB 符号的诊断构建。
-- `loom-app` 提供零开销按需开启的启动阶段诊断参数 `--startup-trace` / `--startup-trace=<path>`（未开启时为单次松弛原子读，开启后按微秒精度记录从 `main_start` 到 `first_frame_painted` / `tick0_snapshot_ready` 的完整时间线）。
+- `loom-app` 提供零开销按需开启的启动阶段诊断参数 `--startup-trace` / `--startup-trace=<path>`（未开启时为单次松弛原子读，开启后按微秒精度记录从 `main_start` 到 `first_frame_painted` / `tick0_snapshot_ready` 的完整时间线），以及 `--start-in-tray`（别名 `--minimized`）无头静默托盘启动模式（以 `WindowingRequest::Headless` + `EngineConfig::start_dormant` 启动，跳过 D3D11、VSync 线程、主窗口与 Tick 0，直到首次呼出时并行唤醒采样与 GPU）。
 
 ### 2.3 Windows 六项防卡死约束
 
@@ -208,8 +208,7 @@ crates/loom-app/src/
 │   ├── nav.rs               # 声明式路由表与跨页定位总线 (JumpToDetails / JumpToServices)
 │   ├── dialogs/             # 跨页通用壳层弹窗（run_new_task、confirm_end_task、minidump、file_locks）
 │   ├── diagnostic_summary.rs# 隐私安全诊断摘要与列表渲染遥测汇总
-│   ├── tray.rs              # 托盘常驻控制器（关窗销毁 GPUI 窗口释放显存）
-│   └── tray_overview.rs     # 关窗零 GPU 轻量级托盘速览浮窗
+│   └── tray.rs              # 托盘常驻控制器（精简显示/退出菜单；配合两级休眠与无头静默启动）
 └── features/                # 共享表格底座 + 8 个独立垂直功能切片（互不直接依赖）
     ├── table_columns/       # 共享列布局、列菜单、配额图标缓存、IME 键入搜索、视口脏检查与遥测
     ├── processes/           # 进程页（三段分类视图 / 父子进程树切换 + 热力图表格 + 右键菜单）
@@ -228,7 +227,7 @@ crates/loom-app/src/
 
 `AppSnapshot` 拆分为独立的 `Arc` 子切片，并在 `loom-engine` 后台线程完成排序、搜索过滤与树展开扁平化：
 
-- `processes: Arc<ProcessTableSlice>`（已按当前排序列、搜索词与展开态扁平化的 `Vec<ProcessRowProjection>`，选中态与右键菜单锚定 `ProcessKey`，避免行重排导致误操作；支持 `MonitorDomain::Processes` RAII 租约门控，在桌面应用切离进程页且托盘速览未打开时跳过每拍进程表投影；`ProjectionEngine` 绑定 `PlatformBackend::PLATFORM`，仅在 `PlatformKind::Windows` 分组视图下启用对齐任务管理器的壳层解嵌套与多进程应用聚合，不影响 Linux/macOS 分组与通用 `Process Tree`）
+- `processes: Arc<ProcessTableSlice>`（已按当前排序列、搜索词与展开态扁平化的 `Vec<ProcessRowProjection>`，选中态与右键菜单锚定 `ProcessKey`，避免行重排导致误操作；支持 `MonitorDomain::Processes` RAII 租约门控，在桌面应用切离进程页时跳过每拍进程表投影；`ProjectionEngine` 绑定 `PlatformBackend::PLATFORM`，仅在 `PlatformKind::Windows` 分组视图下启用对齐任务管理器的壳层解嵌套与多进程应用聚合，不影响 Linux/macOS 分组与通用 `Process Tree`）
 - `details: Arc<DetailsTableSlice>`（仅在 `Details` 页激活持有租约时构建投影）
 - `performance: Arc<PerformanceSlice>`（五大类硬件摘要、60 点定长量化历史环与设备元数据）
 - `services: Arc<ServicesSlice>` / `startup: Arc<StartupSlice>` / `users: Arc<UsersSlice>` / `app_history: Arc<AppHistorySlice>`（均受 `MonitorLease` 门控，未查看时无后台轮询与投影开销；激活时同样在引擎后台线程完成过滤、施瓦茨排序与 `Users` 会话树扁平化投影，消除 UI 主线程排序过滤抖动）
@@ -257,7 +256,7 @@ crates/loom-app/src/
 | **CPU 总体+内核双层图 & 多核网格** | 多序列 `AreaChart` / `Plot` + 自适应网格容器 | 总体视图与每逻辑核网格均支持双序列渲染总利用率与每核内核时间（`per_core_kernel_history`）渐变；自适应逻辑核网格（`compute_core_grid_layout`，`8%` 缩放迟滞与 `Full`/`Short`/`Hidden` 渐进标题）按 `P`/`E`/`LP-E` 异构着色 |
 | **磁盘双图 / 网卡吞吐 / GPU 多引擎** | `AreaChart` / `Plot` + `Select` | 支持「经典」与 Argus 风格「平滑」（单调三次 Hermite 样条 + 帧同步连续横滚，暂停/冻结/后台自动停帧零空转）渲染模式；阶梯纵轴上限（`stepped_throughput_ceiling` / `stepped_network_ceiling`）消除抖动；GPU `2×2` 网格按 `>= 1%` 峰值自动优选活跃引擎（`select_active_gpu_engines`）并尊重用户 `Select` 覆盖 |
 | **内存组成四段比例条** | `h_flex` + `relative(ratio)` + `Tooltip` | Flexbox 相对宽度色块拼接「使用中 / 已修改 / 备用 / 可用」，每段挂载 `Tooltip` |
-| **运行新任务 / 相关性 / 等待链 / 文件占用 / 托盘** | `Dialog`、`Input`、`Checkbox`、`Tree`、`Notification` | 等待链阻塞树使用 `Tree`；Restart Manager 文件占用弹窗列出锁持有进程；`ElevationRequired` 弹出提权 `Notification`；`0%` GPU 托盘速览浮窗无需打开主窗口即可查看 CPU/内存与高占用进程 |
+| **运行新任务 / 相关性 / 等待链 / 文件占用 / 托盘** | `Dialog`、`Input`、`Checkbox`、`Tree`、`Notification` | 等待链阻塞树使用 `Tree`；Restart Manager 文件占用弹窗列出锁持有进程；`ElevationRequired` 弹出提权 `Notification`；常驻托盘提供「显示 Loom / 退出」与两级休眠唤醒 |
 
 <a id="core-backend-subsystems"></a>
 

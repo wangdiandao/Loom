@@ -495,13 +495,6 @@ file_locks:
 diag_summary:
   copied_title: "已复制诊断摘要"
 
-tray_overview:
-  menu_item: "快速概览"
-  title: "Loom 快速概览"
-  top_processes: "CPU 占用前 5 进程"
-  empty_processes: "正在采样活动进程..."
-  open_loom: "打开 Loom"
-
 # Processes & Details UX, CSV export, leak warnings, and WebView2 role labels
 proc_ux_sort_paused_tooltip: "悬停时已暂停行排序"
 proc_ux_hide_system_tooltip: "隐藏 Windows 系统进程"

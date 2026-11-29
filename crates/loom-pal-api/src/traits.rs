@@ -53,6 +53,15 @@ pub trait PlatformBackend: Send + Sync + 'static {
     /// remains responsive under 100% CPU contention.
     fn boost_self_priority();
 
+    /// Transitions the current Loom process into or out of low-power background mode
+    /// (e.g., Windows `NORMAL_PRIORITY_CLASS` + `EcoQoS` while deeply dormant in the tray,
+    /// restoring `HIGH_PRIORITY_CLASS` on wake).
+    fn set_self_background_mode(_background: bool) {}
+
+    /// Hints the OS memory manager to trim idle physical pages from Loom's working set
+    /// while deeply dormant in the system tray.
+    fn trim_self_working_set() {}
+
     /// Toggles native always-on-top z-order for Loom's primary application window.
     fn set_main_window_always_on_top(_enabled: bool) {}
 
@@ -61,7 +70,13 @@ pub trait PlatformBackend: Send + Sync + 'static {
         false
     }
 
-    /// Restores Loom's primary native window (if minimized) and brings it to foreground focus.
+    /// Hides Loom's primary native window (`SW_HIDE`) without destroying its surface,
+    /// enabling instant shallow-dormancy wakeup. Returns `true` when the window was hidden.
+    fn hide_main_window() -> bool {
+        false
+    }
+
+    /// Restores Loom's primary native window (if minimized or hidden) and brings it to foreground focus.
     fn restore_and_focus_main_window() {}
 
     /// Reads the operating system's active accent color as `(r, g, b)`, if available.
@@ -125,6 +140,10 @@ pub trait FastSystemSampler: Send {
     /// per-process GPU queries on Tick 0 so the initial boot snapshot publishes immediately
     /// before cold GPU adapter discovery and per-process kernel queries run on Tick 1.
     fn set_per_process_gpu_enabled(&mut self, _enabled: bool) {}
+
+    /// Releases or shrinks over-grown reusable scratch buffers while the engine is deeply
+    /// dormant in the system tray.
+    fn trim_dormant_buffers(&mut self) {}
 }
 
 /// Slow-lane bulkhead metadata prober for operations that may touch disk or Shell APIs.

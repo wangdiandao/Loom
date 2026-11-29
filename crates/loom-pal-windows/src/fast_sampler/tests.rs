@@ -178,3 +178,36 @@ fn cpu_cycle_accountant_supports_multiple_processor_groups() {
     assert_eq!(t2, 320); // (1.2e9 + 0.4e9) / (3.0e9 + 2.0e9) = 1.6 / 5.0 = 320 permille
     assert!(k2 <= t2);
 }
+
+#[test]
+fn self_background_mode_and_working_set_trim_roundtrip_cleanly() {
+    use loom_pal_api::{FastSystemSampler as _, PerfSampleScratch, ProcessSampleScratch};
+
+    super::set_self_background_mode(true);
+    super::trim_self_working_set();
+    super::set_self_background_mode(false);
+
+    let mut sampler = super::WindowsFastSampler::new();
+    let mut proc_scratch = ProcessSampleScratch::default();
+    let mut perf_scratch = PerfSampleScratch::default();
+
+    sampler
+        .sample_processes(&mut proc_scratch)
+        .expect("initial process sample should succeed");
+    assert!(!proc_scratch.samples.is_empty());
+
+    sampler.trim_dormant_buffers();
+    proc_scratch.shrink_dormant();
+    perf_scratch.shrink_dormant();
+
+    // Sampling again after trimming dormant buffers must re-grow cleanly without faulting in
+    // Win32 `InternalGetWindowText` or `NtQuerySystemInformation`.
+    sampler
+        .sample_processes(&mut proc_scratch)
+        .expect("post-trim process sample should succeed");
+    assert!(!proc_scratch.samples.is_empty());
+    sampler
+        .sample_performance(&mut perf_scratch)
+        .expect("post-trim system perf sample should succeed");
+    assert!(perf_scratch.sample.mem_total_bytes > 0);
+}

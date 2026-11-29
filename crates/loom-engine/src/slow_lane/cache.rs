@@ -380,6 +380,29 @@ impl ColdMetaCache {
         }
     }
 
+    /// Reclaims unreferenced Level-2 executable assets and excess hashmap capacity during deep
+    /// tray dormancy while retaining metadata/icons for currently live processes so waking back
+    /// to the Processes table avoids redundant slow-lane probes.
+    pub fn trim_dormant(&mut self) {
+        if !self.exe_assets.is_empty() {
+            let mut active_paths: HashSet<Arc<str>, FastBuildHasher> =
+                HashSet::with_capacity_and_hasher(self.proc_meta.len(), FastBuildHasher);
+            for slot in self.proc_meta.values() {
+                if let Some(ref key) = slot.exe_path_key {
+                    active_paths.insert(Arc::clone(key));
+                }
+                if let Some(ref asset) = slot.entry.meta.asset {
+                    active_paths.insert(normalize_exe_path_key(&asset.normalized_path));
+                }
+            }
+            self.exe_assets.retain(|k, _| active_paths.contains(k));
+        }
+        self.proc_meta.shrink_to_fit();
+        self.exe_assets.shrink_to_fit();
+        self.eco_overrides.shrink_to_fit();
+        self.uac_overrides.shrink_to_fit();
+    }
+
     fn insert_asset_arc(
         &mut self,
         key: Arc<str>,
