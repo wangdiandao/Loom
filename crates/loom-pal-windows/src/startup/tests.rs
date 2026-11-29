@@ -1,11 +1,23 @@
 use std::sync::Arc;
 
+use loom_pal_api::{PalError, StartupManager};
+use loom_types::{StartupEntry, StartupImpact};
+use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_BINARY, REG_DWORD, REG_SZ};
+
+use super::folder::{validate_startup_folder_filename, verify_startup_folder_file_exists};
 use super::registry::{
-    decode_startup_approved_bytes, encode_startup_approved_bytes, extract_executable_path_with_env,
-    pick_win32_run_display_name,
+    APPROVED_FOLDER_SUBKEY, APPROVED_RUN_SUBKEY, decode_startup_approved_bytes,
+    encode_startup_approved_bytes, encode_startup_approved_bytes_for_existing,
+    extract_executable_path_with_env, pick_win32_run_display_name, read_approved_map,
+    validate_registry_value_name, validate_uwp_segment, verify_startup_approved_readback,
+    verify_uwp_state_readback,
 };
 use super::uwp::{ParsedStartupTask, parse_appx_manifest, score_uwp_logo_qualifiers};
-use super::{FileStartupMeta, StartupIdTarget, parse_startup_id};
+use super::{
+    FileStartupMeta, StartupIdTarget, StartupSource, WindowsStartupManager, merge_source_results,
+    parse_startup_id,
+};
 
 #[test]
 fn startup_approved_binary_decode_and_encode_round_trip() {
@@ -229,4 +241,367 @@ fn uwp_logo_qualifier_scoring_prefers_exact_unplated_icons_over_contrast_and_ups
     let hidpi_24 = score_uwp_logo_qualifiers("targetsize-24_altform-unplated", 24);
     let hidpi_16 = score_uwp_logo_qualifiers("targetsize-16_altform-unplated", 24);
     assert!(hidpi_24 > hidpi_16);
+}
+
+#[test]
+fn startup_approved_preserves_23_and_67_flag_families_and_verifies_readback() {
+    let ft = 133_700_000_000_000_000u64;
+
+    // Default / 2-3 family when no prior value or 0x02/0x03 exists.
+    let new_enabled = encode_startup_approved_bytes_for_existing(true, ft, None);
+    assert_eq!(new_enabled[0], 0x02);
+    assert_eq!(&new_enabled[4..12], &[0u8; 8]);
+    assert!(verify_startup_approved_readback(REG_BINARY, &new_enabled, 0x02, true).is_ok());
+
+    let new_disabled = encode_startup_approved_bytes_for_existing(false, ft, Some(&new_enabled));
+    assert_eq!(new_disabled[0], 0x03);
+    assert_eq!(
+        u64::from_le_bytes(new_disabled[4..12].try_into().unwrap()),
+        ft
+    );
+    assert!(verify_startup_approved_readback(REG_BINARY, &new_disabled, 0x03, false).is_ok());
+
+    // 6-7 family is preserved across disable -> enable -> disable transitions.
+    let existing_6 = [0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let disabled_7 = encode_startup_approved_bytes_for_existing(false, ft, Some(&existing_6));
+    assert_eq!(disabled_7[0], 0x07);
+    assert_eq!(
+        u64::from_le_bytes(disabled_7[4..12].try_into().unwrap()),
+        ft
+    );
+    assert_eq!(decode_startup_approved_bytes(&disabled_7), Some(false));
+    assert!(verify_startup_approved_readback(REG_BINARY, &disabled_7, 0x07, false).is_ok());
+
+    let reenabled_6 = encode_startup_approved_bytes_for_existing(true, ft, Some(&disabled_7));
+    assert_eq!(reenabled_6[0], 0x06);
+    assert_eq!(&reenabled_6[4..12], &[0u8; 8]);
+    assert_eq!(decode_startup_approved_bytes(&reenabled_6), Some(true));
+    assert!(verify_startup_approved_readback(REG_BINARY, &reenabled_6, 0x06, true).is_ok());
+
+    // Readback accepts >12-byte payloads with matching flag and state.
+    let mut extended = [0u8; 16];
+    extended[0] = 0x06;
+    assert!(verify_startup_approved_readback(REG_BINARY, &extended, 0x06, true).is_ok());
+
+    // Readback rejects wrong registry type, short payloads, wrong flag, or mismatched state.
+    assert!(matches!(
+        verify_startup_approved_readback(REG_DWORD, &new_enabled, 0x02, true),
+        Err(PalError::OsError { .. })
+    ));
+    assert!(matches!(
+        verify_startup_approved_readback(REG_SZ, &new_enabled, 0x02, true),
+        Err(PalError::OsError { .. })
+    ));
+    assert!(matches!(
+        verify_startup_approved_readback(REG_BINARY, &new_enabled[..11], 0x02, true),
+        Err(PalError::OsError { .. })
+    ));
+    assert!(matches!(
+        verify_startup_approved_readback(REG_BINARY, &[], 0x02, true),
+        Err(PalError::OsError { .. })
+    ));
+    assert!(matches!(
+        verify_startup_approved_readback(REG_BINARY, &new_enabled, 0x06, true),
+        Err(PalError::OsError { .. })
+    ));
+    assert!(matches!(
+        verify_startup_approved_readback(REG_BINARY, &new_enabled, 0x02, false),
+        Err(PalError::OsError { .. })
+    ));
+    assert!(matches!(
+        verify_startup_approved_readback(REG_BINARY, &disabled_7, 0x03, false),
+        Err(PalError::OsError { .. })
+    ));
+
+    // UWP State DWORD readback helper.
+    assert!(verify_uwp_state_readback(REG_DWORD, 4, 2, 2).is_ok());
+    assert!(verify_uwp_state_readback(REG_DWORD, 4, 1, 1).is_ok());
+    assert!(matches!(
+        verify_uwp_state_readback(REG_DWORD, 4, 1, 2),
+        Err(PalError::OsError { .. })
+    ));
+    assert!(matches!(
+        verify_uwp_state_readback(REG_BINARY, 4, 2, 2),
+        Err(PalError::OsError { .. })
+    ));
+    assert!(matches!(
+        verify_uwp_state_readback(REG_DWORD, 2, 2, 2),
+        Err(PalError::OsError { .. })
+    ));
+}
+
+#[test]
+fn startup_target_name_validators_reject_traversal_separators_and_nul() {
+    // Registry Run value names.
+    assert!(validate_registry_value_name("OneDrive").is_ok());
+    assert!(validate_registry_value_name("My App (x64)").is_ok());
+    assert!(matches!(
+        validate_registry_value_name(""),
+        Err(PalError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        validate_registry_value_name("bad\0name"),
+        Err(PalError::InvalidArgument(_))
+    ));
+
+    // Startup folder single filenames.
+    assert!(validate_startup_folder_filename("MyApp.lnk").is_ok());
+    assert!(validate_startup_folder_filename("agent.v2.exe").is_ok());
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../evil",
+        r"..\evil",
+        r"a\b",
+        "a/b",
+        "C:foo",
+        "foo:bar",
+        "bad\0file.lnk",
+    ] {
+        assert!(
+            matches!(
+                validate_startup_folder_filename(bad),
+                Err(PalError::InvalidArgument(_))
+            ),
+            "expected startup folder filename {bad:?} to be rejected"
+        );
+    }
+
+    // UWP package and task segments.
+    assert!(validate_uwp_segment("Microsoft.Todos_8wekyb3d8bbwe", "package").is_ok());
+    assert!(validate_uwp_segment("TodoStartupTask", "task").is_ok());
+    for bad in [
+        "",
+        "..",
+        "../escape",
+        r"a\b",
+        "a/b",
+        "pkg..name",
+        "bad\0seg",
+    ] {
+        assert!(
+            matches!(
+                validate_uwp_segment(bad, "package"),
+                Err(PalError::InvalidArgument(_))
+            ),
+            "expected UWP segment {bad:?} to be rejected"
+        );
+    }
+}
+
+fn mock_entry(id: &str, name: &str) -> StartupEntry {
+    StartupEntry {
+        id: Arc::from(id),
+        name: Arc::from(name),
+        publisher: None,
+        command: None,
+        file_path: None,
+        icon: None,
+        enabled: true,
+        impact: StartupImpact::NotMeasured,
+    }
+}
+
+#[test]
+fn per_source_failure_isolation_retains_last_known_good_and_clears_normal_empty() {
+    let mut cache: [Vec<StartupEntry>; StartupSource::COUNT] = Default::default();
+
+    // Tick 1: all 6 sources succeed.
+    let merged_1 = merge_source_results(
+        &mut cache,
+        [
+            (
+                StartupSource::HkcuRun,
+                Ok(vec![mock_entry("hkcu-run:OneDrive", "OneDrive")]),
+            ),
+            (
+                StartupSource::HklmRun,
+                Ok(vec![mock_entry("hklm-run:Audio", "Audio Helper")]),
+            ),
+            (StartupSource::HklmRun32, Ok(Vec::new())),
+            (
+                StartupSource::UserFolder,
+                Ok(vec![mock_entry("user-folder:Tool.lnk", "Tool")]),
+            ),
+            (StartupSource::CommonFolder, Ok(Vec::new())),
+            (
+                StartupSource::Uwp,
+                Ok(vec![mock_entry("uwp:Pkg|Task", "Zeta App")]),
+            ),
+        ],
+    )
+    .expect("initial healthy tick must succeed");
+    let ids_1: Vec<&str> = merged_1.iter().map(|e| e.id.as_ref()).collect();
+    assert_eq!(
+        ids_1,
+        vec![
+            "hklm-run:Audio",
+            "hkcu-run:OneDrive",
+            "user-folder:Tool.lnk",
+            "uwp:Pkg|Task",
+        ]
+    );
+
+    // Tick 2: HklmRun fails while UserFolder becomes normally empty and HkcuRun updates.
+    // Failing source retains prior rows; normally empty source clears prior rows.
+    let merged_2 = merge_source_results(
+        &mut cache,
+        [
+            (
+                StartupSource::HkcuRun,
+                Ok(vec![mock_entry("hkcu-run:Discord", "Discord")]),
+            ),
+            (StartupSource::HklmRun, Err(PalError::ElevationRequired)),
+            (StartupSource::HklmRun32, Ok(Vec::new())),
+            (StartupSource::UserFolder, Ok(Vec::new())),
+            (StartupSource::CommonFolder, Ok(Vec::new())),
+            (
+                StartupSource::Uwp,
+                Ok(vec![mock_entry("uwp:Pkg|Task", "Zeta App")]),
+            ),
+        ],
+    )
+    .expect("single failing source must be isolated");
+    let ids_2: Vec<&str> = merged_2.iter().map(|e| e.id.as_ref()).collect();
+    assert_eq!(
+        ids_2,
+        vec!["hklm-run:Audio", "hkcu-run:Discord", "uwp:Pkg|Task"]
+    );
+
+    // Tick 3: all 6 sources fail -> returns first error without wiping cached rows.
+    let err = merge_source_results(
+        &mut cache,
+        [
+            (StartupSource::HkcuRun, Err(PalError::ElevationRequired)),
+            (
+                StartupSource::HklmRun,
+                Err(PalError::OsError {
+                    code: 19,
+                    message: "second".to_owned(),
+                }),
+            ),
+            (
+                StartupSource::HklmRun32,
+                Err(PalError::OsError {
+                    code: 20,
+                    message: "third".to_owned(),
+                }),
+            ),
+            (
+                StartupSource::UserFolder,
+                Err(PalError::OsError {
+                    code: 21,
+                    message: "fourth".to_owned(),
+                }),
+            ),
+            (
+                StartupSource::CommonFolder,
+                Err(PalError::OsError {
+                    code: 22,
+                    message: "fifth".to_owned(),
+                }),
+            ),
+            (
+                StartupSource::Uwp,
+                Err(PalError::OsError {
+                    code: 23,
+                    message: "sixth".to_owned(),
+                }),
+            ),
+        ],
+    )
+    .expect_err("all sources failing must return first error");
+    assert!(matches!(err, PalError::ElevationRequired));
+    assert_eq!(cache[StartupSource::HklmRun.index()].len(), 1);
+}
+
+#[test]
+fn pre_write_verification_rejects_missing_targets_and_writes_no_orphan_entries() {
+    // 1. Real filesystem Startup folder target check using an isolated temporary directory.
+    let temp_dir =
+        std::env::temp_dir().join(format!("loom-issue95-startup-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(temp_dir.join("nested_dir")).expect("create temp test dir");
+    std::fs::write(temp_dir.join("real_shortcut.lnk"), b"stub").expect("create test file");
+
+    assert!(verify_startup_folder_file_exists(&temp_dir, "real_shortcut.lnk").is_ok());
+    assert!(matches!(
+        verify_startup_folder_file_exists(&temp_dir, "missing.lnk"),
+        Err(PalError::OsError { code, .. }) if code == ERROR_FILE_NOT_FOUND as i32
+    ));
+    assert!(matches!(
+        verify_startup_folder_file_exists(&temp_dir, "nested_dir"),
+        Err(PalError::OsError { code, .. }) if code == ERROR_FILE_NOT_FOUND as i32
+    ));
+    assert!(matches!(
+        verify_startup_folder_file_exists(&temp_dir, "../escape.lnk"),
+        Err(PalError::InvalidArgument(_))
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    // 2. End-to-end set_startup_enabled checks against real WindowsStartupManager.
+    let mgr = WindowsStartupManager::new();
+
+    // Missing HKCU Run target must return ERROR_FILE_NOT_FOUND and leave StartupApproved untouched.
+    let missing_run = "__loom_issue95_nonexistent_run_target__";
+    let run_err = mgr
+        .set_startup_enabled(&format!("hkcu-run:{missing_run}"), false)
+        .expect_err("missing HKCU Run target must be rejected");
+    assert!(matches!(
+        run_err,
+        PalError::OsError { code, .. } if code == ERROR_FILE_NOT_FOUND as i32
+    ));
+    let approved_run = read_approved_map(HKEY_CURRENT_USER, APPROVED_RUN_SUBKEY, 0)
+        .expect("read HKCU StartupApproved\\Run");
+    assert!(
+        !approved_run.contains_key(&missing_run.to_ascii_lowercase()),
+        "missing HKCU Run target must not create an orphan StartupApproved entry"
+    );
+
+    // Missing user Startup folder target must return ERROR_FILE_NOT_FOUND and leave StartupApproved untouched.
+    let missing_file = "__loom_issue95_nonexistent_folder_target__.lnk";
+    let folder_err = mgr
+        .set_startup_enabled(&format!("user-folder:{missing_file}"), false)
+        .expect_err("missing Startup folder target must be rejected");
+    assert!(matches!(
+        folder_err,
+        PalError::OsError { code, .. } if code == ERROR_FILE_NOT_FOUND as i32
+    ));
+    let approved_folder = read_approved_map(HKEY_CURRENT_USER, APPROVED_FOLDER_SUBKEY, 0)
+        .expect("read HKCU StartupApproved\\StartupFolder");
+    assert!(
+        !approved_folder.contains_key(&missing_file.to_ascii_lowercase()),
+        "missing Startup folder target must not create an orphan StartupApproved entry"
+    );
+
+    // Missing UWP StartupTask target must return ERROR_FILE_NOT_FOUND.
+    let uwp_err = mgr
+        .set_startup_enabled(
+            "uwp:__Loom.Issue95.NonExistent_0000000000000|__NonExistentTask__",
+            false,
+        )
+        .expect_err("missing UWP startup task must be rejected");
+    assert!(matches!(
+        uwp_err,
+        PalError::OsError { code, .. } if code == ERROR_FILE_NOT_FOUND as i32
+    ));
+
+    // Traversal / NUL inputs must fail fast with PalError::InvalidArgument.
+    for invalid_id in [
+        "hkcu-run:bad\0val",
+        "user-folder:../evil.lnk",
+        r"common-folder:sub\item.lnk",
+        "user-folder:C:evil.lnk",
+        "uwp:../escape|Task",
+        r"uwp:Pkg|bad\task",
+    ] {
+        assert!(
+            matches!(
+                mgr.set_startup_enabled(invalid_id, false),
+                Err(PalError::InvalidArgument(_))
+            ),
+            "expected invalid startup id {invalid_id:?} to return InvalidArgument"
+        );
+    }
 }

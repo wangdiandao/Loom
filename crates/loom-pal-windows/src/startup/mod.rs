@@ -26,6 +26,7 @@ use std::sync::Arc;
 use loom_pal_api::{PalError, StartupManager};
 use loom_types::{ExeIconRgba, StartupEntry};
 use parking_lot::RwLock;
+use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY,
@@ -37,11 +38,53 @@ use crate::slow_prober::{
     read_pe_version_info_full,
 };
 
+use folder::{
+    COMMON_STARTUP_SUBPATH, USER_STARTUP_SUBPATH, resolve_startup_folder_dir,
+    validate_startup_folder_filename, verify_startup_folder_file_exists,
+};
 use registry::{
     APPROVED_FOLDER_SUBKEY, APPROVED_RUN_SUBKEY, APPROVED_RUN32_SUBKEY, RUN_SUBKEY, RUN32_SUBKEY,
-    UWP_STARTUP_ROOT, read_last_bios_time_ms, write_reg_dword, write_startup_approved,
+    UWP_STARTUP_ROOT, read_last_bios_time_ms, validate_registry_value_name, validate_uwp_segment,
+    verify_run_value_exists, write_startup_approved, write_verified_uwp_state,
 };
 use uwp::UwpPackageMeta;
+
+/// Distinct Windows startup enumeration source tracked for per-source failure isolation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum StartupSource {
+    HkcuRun,
+    HklmRun,
+    HklmRun32,
+    UserFolder,
+    CommonFolder,
+    Uwp,
+}
+
+impl StartupSource {
+    pub(super) const COUNT: usize = 6;
+
+    pub(super) const fn index(self) -> usize {
+        match self {
+            Self::HkcuRun => 0,
+            Self::HklmRun => 1,
+            Self::HklmRun32 => 2,
+            Self::UserFolder => 3,
+            Self::CommonFolder => 4,
+            Self::Uwp => 5,
+        }
+    }
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::HkcuRun => "hkcu-run",
+            Self::HklmRun => "hklm-run",
+            Self::HklmRun32 => "hklm-run32",
+            Self::UserFolder => "user-folder",
+            Self::CommonFolder => "common-folder",
+            Self::Uwp => "uwp",
+        }
+    }
+}
 
 /// Parsed target location encoded in [`StartupEntry::id`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +112,7 @@ pub struct WindowsStartupManager {
     file_meta_cache: RwLock<HashMap<String, FileStartupMeta>>,
     uwp_pkg_cache: RwLock<HashMap<String, Option<UwpPackageMeta>>>,
     drive_type_cache: RwLock<HashMap<u8, u32>>,
+    source_snapshots: RwLock<[Vec<StartupEntry>; StartupSource::COUNT]>,
 }
 
 impl WindowsStartupManager {
@@ -185,75 +229,66 @@ impl WindowsStartupManager {
 impl StartupManager for WindowsStartupManager {
     fn list_startup_entries(&self) -> Result<(Option<u64>, Vec<StartupEntry>), PalError> {
         let last_bios_time_ms = read_last_bios_time_ms();
-        let mut entries = Vec::with_capacity(32);
 
         // 1. Registry Run keys (HKCU, HKLM 64-bit, HKLM WOW6432Node).
-        registry::collect_run_key(
+        let hkcu_run = registry::collect_run_key(
             self,
             HKEY_CURRENT_USER,
             RUN_SUBKEY,
             APPROVED_RUN_SUBKEY,
             0,
             "hkcu-run",
-            &mut entries,
         );
-        registry::collect_run_key(
+        let hklm_run = registry::collect_run_key(
             self,
             HKEY_LOCAL_MACHINE,
             RUN_SUBKEY,
             APPROVED_RUN_SUBKEY,
             KEY_WOW64_64KEY,
             "hklm-run",
-            &mut entries,
         );
-        registry::collect_run_key(
+        let hklm_run32 = registry::collect_run_key(
             self,
             HKEY_LOCAL_MACHINE,
             RUN32_SUBKEY,
             APPROVED_RUN32_SUBKEY,
             KEY_WOW64_64KEY,
             "hklm-run32",
-            &mut entries,
         );
 
         // 2. Startup folders (User + Common).
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            let user_startup =
-                PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Startup");
-            folder::collect_startup_folder(
+        let user_folder = match resolve_startup_folder_dir("APPDATA", USER_STARTUP_SUBPATH) {
+            Some(dir) => {
+                folder::collect_startup_folder(self, &dir, HKEY_CURRENT_USER, 0, "user-folder")
+            }
+            None => Ok(Vec::new()),
+        };
+        let common_folder = match resolve_startup_folder_dir("PROGRAMDATA", COMMON_STARTUP_SUBPATH)
+        {
+            Some(dir) => folder::collect_startup_folder(
                 self,
-                &user_startup,
-                HKEY_CURRENT_USER,
-                0,
-                "user-folder",
-                &mut entries,
-            );
-        }
-        if let Some(program_data) = std::env::var_os("PROGRAMDATA") {
-            let common_startup =
-                PathBuf::from(program_data).join(r"Microsoft\Windows\Start Menu\Programs\StartUp");
-            folder::collect_startup_folder(
-                self,
-                &common_startup,
+                &dir,
                 HKEY_LOCAL_MACHINE,
                 KEY_WOW64_64KEY,
                 "common-folder",
-                &mut entries,
-            );
-        }
+            ),
+            None => Ok(Vec::new()),
+        };
 
         // 3. UWP StartupTask entries.
-        uwp::collect_uwp_startup_tasks(self, &mut entries);
+        let uwp = uwp::collect_uwp_startup_tasks(self);
 
-        entries.sort_by(|a, b| {
-            a.name
-                .as_bytes()
-                .iter()
-                .map(u8::to_ascii_lowercase)
-                .cmp(b.name.as_bytes().iter().map(u8::to_ascii_lowercase))
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        let results = [
+            (StartupSource::HkcuRun, hkcu_run),
+            (StartupSource::HklmRun, hklm_run),
+            (StartupSource::HklmRun32, hklm_run32),
+            (StartupSource::UserFolder, user_folder),
+            (StartupSource::CommonFolder, common_folder),
+            (StartupSource::Uwp, uwp),
+        ];
 
+        let mut cache = self.source_snapshots.write();
+        let entries = merge_source_results(&mut cache, results)?;
         Ok((last_bios_time_ms, entries))
     }
 
@@ -263,39 +298,131 @@ impl StartupManager for WindowsStartupManager {
 
         match target {
             StartupIdTarget::HkcuRun(val) => {
-                write_startup_approved(HKEY_CURRENT_USER, APPROVED_RUN_SUBKEY, 0, val, enabled)
+                validate_registry_value_name(val)?;
+                verify_run_value_exists(HKEY_CURRENT_USER, RUN_SUBKEY, 0, val)?;
+                write_startup_approved(HKEY_CURRENT_USER, APPROVED_RUN_SUBKEY, 0, val, enabled)?;
+                verify_run_value_exists(HKEY_CURRENT_USER, RUN_SUBKEY, 0, val)
             }
-            StartupIdTarget::HklmRun(val) => write_startup_approved(
-                HKEY_LOCAL_MACHINE,
-                APPROVED_RUN_SUBKEY,
-                KEY_WOW64_64KEY,
-                val,
-                enabled,
-            ),
-            StartupIdTarget::HklmRun32(val) => write_startup_approved(
-                HKEY_LOCAL_MACHINE,
-                APPROVED_RUN32_SUBKEY,
-                KEY_WOW64_64KEY,
-                val,
-                enabled,
-            ),
+            StartupIdTarget::HklmRun(val) => {
+                validate_registry_value_name(val)?;
+                verify_run_value_exists(HKEY_LOCAL_MACHINE, RUN_SUBKEY, KEY_WOW64_64KEY, val)?;
+                write_startup_approved(
+                    HKEY_LOCAL_MACHINE,
+                    APPROVED_RUN_SUBKEY,
+                    KEY_WOW64_64KEY,
+                    val,
+                    enabled,
+                )?;
+                verify_run_value_exists(HKEY_LOCAL_MACHINE, RUN_SUBKEY, KEY_WOW64_64KEY, val)
+            }
+            StartupIdTarget::HklmRun32(val) => {
+                validate_registry_value_name(val)?;
+                verify_run_value_exists(HKEY_LOCAL_MACHINE, RUN32_SUBKEY, KEY_WOW64_64KEY, val)?;
+                write_startup_approved(
+                    HKEY_LOCAL_MACHINE,
+                    APPROVED_RUN32_SUBKEY,
+                    KEY_WOW64_64KEY,
+                    val,
+                    enabled,
+                )?;
+                verify_run_value_exists(HKEY_LOCAL_MACHINE, RUN32_SUBKEY, KEY_WOW64_64KEY, val)
+            }
             StartupIdTarget::UserFolder(file) => {
-                write_startup_approved(HKEY_CURRENT_USER, APPROVED_FOLDER_SUBKEY, 0, file, enabled)
+                validate_startup_folder_filename(file)?;
+                let folder = resolve_startup_folder_dir("APPDATA", USER_STARTUP_SUBPATH)
+                    .ok_or_else(|| PalError::OsError {
+                        code: ERROR_FILE_NOT_FOUND as i32,
+                        message: "user startup folder unavailable: APPDATA is not set".to_owned(),
+                    })?;
+                verify_startup_folder_file_exists(&folder, file)?;
+                write_startup_approved(
+                    HKEY_CURRENT_USER,
+                    APPROVED_FOLDER_SUBKEY,
+                    0,
+                    file,
+                    enabled,
+                )?;
+                verify_startup_folder_file_exists(&folder, file)
             }
-            StartupIdTarget::CommonFolder(file) => write_startup_approved(
-                HKEY_LOCAL_MACHINE,
-                APPROVED_FOLDER_SUBKEY,
-                KEY_WOW64_64KEY,
-                file,
-                enabled,
-            ),
+            StartupIdTarget::CommonFolder(file) => {
+                validate_startup_folder_filename(file)?;
+                let folder = resolve_startup_folder_dir("PROGRAMDATA", COMMON_STARTUP_SUBPATH)
+                    .ok_or_else(|| PalError::OsError {
+                        code: ERROR_FILE_NOT_FOUND as i32,
+                        message: "common startup folder unavailable: PROGRAMDATA is not set"
+                            .to_owned(),
+                    })?;
+                verify_startup_folder_file_exists(&folder, file)?;
+                write_startup_approved(
+                    HKEY_LOCAL_MACHINE,
+                    APPROVED_FOLDER_SUBKEY,
+                    KEY_WOW64_64KEY,
+                    file,
+                    enabled,
+                )?;
+                verify_startup_folder_file_exists(&folder, file)
+            }
             StartupIdTarget::Uwp { package, task } => {
+                validate_uwp_segment(package, "package")?;
+                validate_uwp_segment(task, "task")?;
                 let subkey = format!(r"{UWP_STARTUP_ROOT}\{package}\{task}");
                 let state: u32 = if enabled { 2 } else { 1 };
-                write_reg_dword(HKEY_CURRENT_USER, &subkey, 0, "State", state)
+                write_verified_uwp_state(HKEY_CURRENT_USER, &subkey, 0, state)
             }
         }
     }
+}
+
+/// Merges per-source startup enumeration results against last-known-good per-source snapshots.
+///
+/// - Healthy sources replace their cached slot (including clearing prior rows on `Ok(Vec::new())`).
+/// - Failing sources emit a warning, retain their prior cached rows, and do not fail the refresh
+///   unless every source failed.
+pub(super) fn merge_source_results(
+    cache: &mut [Vec<StartupEntry>; StartupSource::COUNT],
+    results: [(StartupSource, Result<Vec<StartupEntry>, PalError>); StartupSource::COUNT],
+) -> Result<Vec<StartupEntry>, PalError> {
+    let mut any_succeeded = false;
+    let mut first_err: Option<PalError> = None;
+    let mut merged = Vec::with_capacity(32);
+
+    for (source, result) in results {
+        let slot = &mut cache[source.index()];
+        match result {
+            Ok(rows) => {
+                any_succeeded = true;
+                *slot = rows;
+                merged.extend(slot.iter().cloned());
+            }
+            Err(err) => {
+                tracing::warn!(
+                    source = source.label(),
+                    error = %err,
+                    retained_rows = slot.len(),
+                    "failed to enumerate Windows startup source; retaining last-known-good snapshot"
+                );
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                merged.extend(slot.iter().cloned());
+            }
+        }
+    }
+
+    if !any_succeeded {
+        return Err(first_err.expect("all startup sources failed without an error"));
+    }
+
+    merged.sort_by(|a, b| {
+        a.name
+            .as_bytes()
+            .iter()
+            .map(u8::to_ascii_lowercase)
+            .cmp(b.name.as_bytes().iter().map(u8::to_ascii_lowercase))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    Ok(merged)
 }
 
 /// Parses a structured [`StartupEntry::id`] back into its registry/folder/UWP target.
