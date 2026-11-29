@@ -279,6 +279,7 @@ pub(super) struct DetailsLocaleCache {
     arch_x64: SharedString,
     arch_x86: SharedString,
     arch_arm64: SharedString,
+    arch_arm64ec: SharedString,
     arch_unknown: SharedString,
     uac_enabled: SharedString,
     uac_disabled: SharedString,
@@ -333,6 +334,7 @@ impl DetailsLocaleCache {
             arch_x64: i18n::process_arch_label(ProcessArch::X64).into(),
             arch_x86: i18n::process_arch_label(ProcessArch::X86).into(),
             arch_arm64: i18n::process_arch_label(ProcessArch::Arm64).into(),
+            arch_arm64ec: i18n::process_arch_label(ProcessArch::Arm64Ec).into(),
             arch_unknown: i18n::process_arch_label(ProcessArch::Unknown).into(),
             uac_enabled: i18n::uac_virtualization_label(UacVirtualization::Enabled).into(),
             uac_disabled: i18n::uac_virtualization_label(UacVirtualization::Disabled).into(),
@@ -370,6 +372,7 @@ impl DetailsLocaleCache {
             ProcessArch::X64 => self.arch_x64.clone(),
             ProcessArch::X86 => self.arch_x86.clone(),
             ProcessArch::Arm64 => self.arch_arm64.clone(),
+            ProcessArch::Arm64Ec => self.arch_arm64ec.clone(),
             ProcessArch::Unknown => self.arch_unknown.clone(),
         }
     }

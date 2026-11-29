@@ -30,11 +30,13 @@ use windows_sys::Win32::System::SystemInformation::{
     IMAGE_FILE_MACHINE_I386, IMAGE_FILE_MACHINE_UNKNOWN,
 };
 use windows_sys::Win32::System::Threading::{
-    GetProcessInformation, IsWow64Process2, OpenProcessToken,
+    GetProcessInformation, IsWow64Process2, OpenProcessToken, PROCESS_MACHINE_INFORMATION,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-    PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, QueryFullProcessImageNameW,
+    PROCESS_POWER_THROTTLING_STATE, ProcessMachineTypeInfo, ProcessPowerThrottling,
+    QueryFullProcessImageNameW,
 };
 
+use super::pe_arch::PeImageArchInfo;
 use crate::handle::{OwnedHandle, null_wide_ptr};
 
 /// Reads the full Win32 executable path via `QueryFullProcessImageNameW`.
@@ -165,29 +167,136 @@ pub(super) fn query_process_command_line(handle: HANDLE) -> Option<String> {
     None
 }
 
-/// Determines target process CPU architecture via `IsWow64Process2`.
-pub(super) fn query_process_arch(handle: HANDLE) -> ProcessArch {
+/// Result of querying `IsWow64Process2` on a target process handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Wow64Process2Info {
+    /// Target process WOW64 machine, or `IMAGE_FILE_MACHINE_UNKNOWN` if non-WOW64.
+    pub(super) process_machine: IMAGE_FILE_MACHINE,
+    /// Native host OS machine architecture.
+    pub(super) native_machine: IMAGE_FILE_MACHINE,
+}
+
+/// Queries `GetProcessInformation(ProcessMachineTypeInfo)` (Windows 11 / Server 2022+).
+///
+/// Returns `None` on Windows 10 or when access is denied.
+fn query_process_machine_type_info(handle: HANDLE) -> Option<IMAGE_FILE_MACHINE> {
+    let mut info = PROCESS_MACHINE_INFORMATION::default();
+    // SAFETY: `handle` has `PROCESS_QUERY_LIMITED_INFORMATION` and `info` matches
+    // `ProcessMachineTypeInfo` (`PROCESS_MACHINE_INFORMATION`).
+    let ok = unsafe {
+        GetProcessInformation(
+            handle,
+            ProcessMachineTypeInfo,
+            (&mut info as *mut PROCESS_MACHINE_INFORMATION).cast::<c_void>(),
+            size_of::<PROCESS_MACHINE_INFORMATION>() as u32,
+        )
+    };
+    (ok != 0).then_some(info.ProcessMachine)
+}
+
+/// Queries `IsWow64Process2` for `(process_machine, native_machine)`.
+fn query_wow64_process2(handle: HANDLE) -> Option<Wow64Process2Info> {
     let mut process_machine: IMAGE_FILE_MACHINE = IMAGE_FILE_MACHINE_UNKNOWN;
     let mut native_machine: IMAGE_FILE_MACHINE = IMAGE_FILE_MACHINE_UNKNOWN;
-
     // SAFETY: `handle` has `PROCESS_QUERY_LIMITED_INFORMATION` and out pointers are stack locals.
     let ok = unsafe { IsWow64Process2(handle, &mut process_machine, &mut native_machine) };
-    if ok == 0 {
-        return ProcessArch::Unknown;
+    (ok != 0).then_some(Wow64Process2Info {
+        process_machine,
+        native_machine,
+    })
+}
+
+/// Pure decision function combining `GetProcessInformation(ProcessMachineTypeInfo)`,
+/// `IsWow64Process2`, and lazy local PE Load Configuration `CHPEMetadataPointer` inspection.
+///
+/// Semantics:
+/// - Never treats failed / access-denied API queries as native (`ProcessArch::Unknown`).
+/// - Treats `IsWow64Process2`'s `IMAGE_FILE_MACHINE_UNKNOWN` strictly as "non-WOW64",
+///   NOT unconditionally native on ARM64 hosts.
+/// - Prefers authoritative `ProcessMachineTypeInfo` when it reports a known machine
+///   (`I386`, `AMD64`, `ARM64`), consulting `probe_pe` only for `AMD64` processes on
+///   ARM64 hosts to distinguish `Arm64Ec` from emulated `X64`.
+/// - Falls back to `IsWow64Process2` (+ local PE inspection on ARM64 hosts when non-WOW64)
+///   when `ProcessMachineTypeInfo` is unavailable.
+pub(super) fn classify_process_arch<F>(
+    machine_type_info: Option<IMAGE_FILE_MACHINE>,
+    wow64_info: Option<Wow64Process2Info>,
+    mut probe_pe: F,
+) -> ProcessArch
+where
+    F: FnMut() -> Option<PeImageArchInfo>,
+{
+    let host_is_arm64 = matches!(
+        wow64_info,
+        Some(Wow64Process2Info {
+            native_machine: IMAGE_FILE_MACHINE_ARM64,
+            ..
+        })
+    );
+
+    let resolve_known_machine =
+        |machine: IMAGE_FILE_MACHINE, probe_pe: &mut F| -> Option<ProcessArch> {
+            match machine {
+                IMAGE_FILE_MACHINE_I386 => Some(ProcessArch::X86),
+                IMAGE_FILE_MACHINE_ARM64 => Some(ProcessArch::Arm64),
+                IMAGE_FILE_MACHINE_AMD64 => {
+                    if host_is_arm64 && probe_pe().is_some_and(|pe| pe.has_chpe_metadata) {
+                        Some(ProcessArch::Arm64Ec)
+                    } else {
+                        Some(ProcessArch::X64)
+                    }
+                }
+                _ => None,
+            }
+        };
+
+    if let Some(machine) = machine_type_info
+        && let Some(arch) = resolve_known_machine(machine, &mut probe_pe)
+    {
+        return arch;
     }
 
-    let effective = if process_machine == IMAGE_FILE_MACHINE_UNKNOWN {
-        native_machine
-    } else {
-        process_machine
+    let Some(wow64) = wow64_info else {
+        return ProcessArch::Unknown;
     };
 
-    match effective {
-        IMAGE_FILE_MACHINE_I386 => ProcessArch::X86,
+    if wow64.process_machine != IMAGE_FILE_MACHINE_UNKNOWN {
+        return resolve_known_machine(wow64.process_machine, &mut probe_pe)
+            .unwrap_or(ProcessArch::Unknown);
+    }
+
+    // `process_machine == IMAGE_FILE_MACHINE_UNKNOWN` means "non-WOW64".
+    match wow64.native_machine {
         IMAGE_FILE_MACHINE_AMD64 => ProcessArch::X64,
-        IMAGE_FILE_MACHINE_ARM64 => ProcessArch::Arm64,
+        IMAGE_FILE_MACHINE_I386 => ProcessArch::X86,
+        IMAGE_FILE_MACHINE_ARM64 => match probe_pe() {
+            Some(pe) => match pe.machine {
+                IMAGE_FILE_MACHINE_ARM64 => ProcessArch::Arm64,
+                IMAGE_FILE_MACHINE_AMD64 => {
+                    if pe.has_chpe_metadata {
+                        ProcessArch::Arm64Ec
+                    } else {
+                        ProcessArch::X64
+                    }
+                }
+                IMAGE_FILE_MACHINE_I386 => ProcessArch::X86,
+                _ => ProcessArch::Unknown,
+            },
+            None => ProcessArch::Unknown,
+        },
         _ => ProcessArch::Unknown,
     }
+}
+
+/// Determines target process CPU architecture using `GetProcessInformation(ProcessMachineTypeInfo)`,
+/// `IsWow64Process2`, and lazy local PE CHPE inspection when disambiguation is required.
+pub(super) fn query_process_arch<F>(handle: HANDLE, probe_pe: F) -> ProcessArch
+where
+    F: FnMut() -> Option<PeImageArchInfo>,
+{
+    let machine_type_info = query_process_machine_type_info(handle);
+    let wow64_info = query_wow64_process2(handle);
+    classify_process_arch(machine_type_info, wow64_info, probe_pe)
 }
 
 /// Queries whether EcoQoS / Efficiency Mode is active on `handle` via

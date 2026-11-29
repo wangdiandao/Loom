@@ -644,7 +644,8 @@ pub(super) const fn arch_rank(arch: ProcessArch) -> u8 {
         ProcessArch::Unknown => 0,
         ProcessArch::X86 => 1,
         ProcessArch::X64 => 2,
-        ProcessArch::Arm64 => 3,
+        ProcessArch::Arm64Ec => 3,
+        ProcessArch::Arm64 => 4,
     }
 }
 

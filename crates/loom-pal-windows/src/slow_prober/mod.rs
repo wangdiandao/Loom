@@ -13,6 +13,7 @@
 //!   guards to prevent handle leaks.
 
 mod icon;
+mod pe_arch;
 mod pe_version;
 mod process_meta;
 #[cfg(test)]
@@ -44,11 +45,15 @@ use crate::perf::cpu::probe_hardware_static_info as probe_win_hardware_static_in
 use crate::perf::disk::DiskPerformanceProber;
 
 pub(crate) use self::icon::{extract_icon_rgba, resample_rgba_premultiplied};
+use self::pe_arch::{PeImageArchInfo, inspect_pe_arch_from_path};
 pub(crate) use self::pe_version::{read_pe_version_info, read_pe_version_info_full};
 use self::process_meta::{
     query_efficiency_mode, query_process_arch, query_process_command_line,
     query_process_image_path, query_process_package_family_name, query_token_metadata,
 };
+
+/// Upper bound on cached local PE architecture inspections to prevent unbounded growth.
+const MAX_PE_ARCH_CACHE_ENTRIES: usize = 4_096;
 
 /// Minimum and maximum clamped physical pixel dimensions for extracted small app icons.
 const MIN_ICON_DIM: u16 = 16;
@@ -107,12 +112,14 @@ pub(crate) fn ensure_com_initialized() {
 /// Windows slow-lane bulkhead metadata prober.
 ///
 /// Wraps a `300 ms` [`CircuitBreaker`] (`60 s` cooldown), a per-drive `GetDriveTypeW`
-/// cache for network-drive bypass, and a binary-SID -> account-name cache.
+/// cache for network-drive bypass, a local PE architecture/CHPE inspection cache,
+/// and a binary-SID -> account-name cache.
 #[derive(Debug, Default)]
 pub struct WindowsSlowProber {
     circuit_breaker: CircuitBreaker,
     drive_type_cache: RwLock<HashMap<u8, u32>>,
     pub(super) sid_cache: RwLock<HashMap<Vec<u8>, Arc<str>>>,
+    pe_arch_cache: RwLock<HashMap<String, Option<PeImageArchInfo>>>,
     disk_prober: DiskPerformanceProber,
 }
 
@@ -128,6 +135,7 @@ impl WindowsSlowProber {
             circuit_breaker,
             drive_type_cache: RwLock::new(HashMap::new()),
             sid_cache: RwLock::new(HashMap::new()),
+            pe_arch_cache: RwLock::new(HashMap::new()),
             disk_prober: DiskPerformanceProber::new(),
         }
     }
@@ -136,6 +144,51 @@ impl WindowsSlowProber {
     #[inline]
     pub fn circuit_breaker(&self) -> &CircuitBreaker {
         &self.circuit_breaker
+    }
+
+    /// Inspects and caches COFF machine + Load Configuration `CHPEMetadataPointer` metadata
+    /// for a local executable path.
+    ///
+    /// Strictly bypasses UNC / `DRIVE_REMOTE` network paths and respects [`Self::circuit_breaker`].
+    fn probe_pe_arch(&self, exe_path: Option<&str>) -> Option<PeImageArchInfo> {
+        let trimmed = exe_path?.trim();
+        if trimmed.is_empty() || self.is_network_path(trimmed) {
+            return None;
+        }
+
+        let cache_key = trimmed.to_lowercase();
+        if let Some(&cached) = self.pe_arch_cache.read().get(&cache_key) {
+            return cached;
+        }
+
+        let target = circuit_target_key(trimmed);
+        if self.circuit_breaker.check(&target).is_err() {
+            return None;
+        }
+
+        let start = Instant::now();
+        let parsed = inspect_pe_arch_from_path(trimmed);
+        let elapsed = start.elapsed();
+        if self
+            .circuit_breaker
+            .record_failure_or_timeout(&target, elapsed)
+        {
+            tracing::warn!(
+                target = %target,
+                path = %trimmed,
+                elapsed_ms = elapsed.as_millis() as u64,
+                "slow-lane PE arch probe exceeded 300ms budget; circuit breaker tripped"
+            );
+        } else {
+            self.circuit_breaker.record_success(&target);
+        }
+
+        let mut cache = self.pe_arch_cache.write();
+        if cache.len() >= MAX_PE_ARCH_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(cache_key, parsed);
+        parsed
     }
 
     /// Returns `true` if `path` resides on a UNC share (`\\server\share`, `\\?\UNC\...`)
@@ -169,7 +222,7 @@ impl SlowMetadataProber for WindowsSlowProber {
 
         let exe_path = query_process_image_path(handle.as_raw()).map(Arc::<str>::from);
         let command_line = query_process_command_line(handle.as_raw()).map(Arc::<str>::from);
-        let arch = query_process_arch(handle.as_raw());
+        let arch = query_process_arch(handle.as_raw(), || self.probe_pe_arch(exe_path.as_deref()));
         let efficiency_mode = query_efficiency_mode(handle.as_raw());
         let app_group_id = query_process_package_family_name(handle.as_raw()).map(Arc::<str>::from);
         let (user_name, uac_virtualization, is_elevated) =

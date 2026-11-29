@@ -117,6 +117,7 @@ pub(crate) fn process_arch_label(arch: ProcessArch) -> String {
         ProcessArch::X64 => tr("details.arch_x64"),
         ProcessArch::X86 => tr("details.arch_x86"),
         ProcessArch::Arm64 => tr("details.arch_arm64"),
+        ProcessArch::Arm64Ec => tr("details.arch_arm64ec"),
         ProcessArch::Unknown => tr("details.arch_unknown"),
     }
 }
@@ -323,6 +324,11 @@ mod tests {
         "details.elevated_no",
         "details.status_running",
         "details.status_suspended",
+        "details.arch_x64",
+        "details.arch_x86",
+        "details.arch_arm64",
+        "details.arch_arm64ec",
+        "details.arch_unknown",
         "details.uac_enabled",
         "details.uac_disabled",
         "details.uac_not_allowed",
@@ -601,6 +607,7 @@ mod tests {
         assert_eq!(tr("nav.settings"), "Settings");
         assert_eq!(tr("uac.action"), "Restart as Administrator");
         assert_eq!(tr("tray.show"), "Show Loom");
+        assert_eq!(process_arch_label(ProcessArch::Arm64Ec), "ARM64EC");
         assert_eq!(startup_last_bios_time("4.2"), "Last BIOS time: 4.2 s");
         assert_eq!(perf_gpu_engine_count_label(1), "1 engine");
         assert_eq!(perf_gpu_engine_count_label(4), "4 engines");
@@ -614,6 +621,7 @@ mod tests {
         assert_eq!(tr("nav.settings"), "设置");
         assert_eq!(tr("uac.action"), "以管理员身份重启");
         assert_eq!(tr("tray.show"), "显示 Loom");
+        assert_eq!(process_arch_label(ProcessArch::Arm64Ec), "ARM64EC");
         assert_eq!(startup_last_bios_time("4.2"), "上次 BIOS 时间: 4.2 秒");
         assert_eq!(perf_gpu_engine_count_label(1), "1 个引擎");
         assert_eq!(perf_gpu_engine_count_label(4), "4 个引擎");

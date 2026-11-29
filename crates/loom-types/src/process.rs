@@ -96,6 +96,8 @@ pub enum ProcessArch {
     X64,
     /// 64-bit ARM64 / AArch64.
     Arm64,
+    /// 64-bit ARM64EC hybrid ABI on Windows on ARM64.
+    Arm64Ec,
 }
 
 /// UAC file/registry virtualization state of a process token.

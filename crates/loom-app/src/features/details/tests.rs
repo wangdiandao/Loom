@@ -892,3 +892,19 @@ fn details_locale_cache_and_working_set_delta_column_alignment() {
     );
     assert_ne!(fp_pos, fp_neg);
 }
+
+#[test]
+fn details_locale_cache_exposes_arm64ec_architecture_label() {
+    let _guard = i18n::locale_test_lock();
+    i18n::apply_locale(loom_types::LanguagePreference::EnUs);
+    let cache_en = DetailsLocaleCache::build(PlatformProfile::WINDOWS);
+    assert_eq!(cache_en.arch_label(ProcessArch::Arm64Ec), "ARM64EC");
+    assert_eq!(cache_en.arch_label(ProcessArch::Arm64), "ARM64");
+    assert_eq!(cache_en.arch_label(ProcessArch::X64), "64-bit");
+    assert_eq!(cache_en.arch_label(ProcessArch::X86), "32-bit");
+
+    i18n::apply_locale(loom_types::LanguagePreference::ZhCn);
+    let cache_zh = DetailsLocaleCache::build(PlatformProfile::WINDOWS);
+    assert_eq!(cache_zh.arch_label(ProcessArch::Arm64Ec), "ARM64EC");
+    assert_eq!(cache_zh.arch_label(ProcessArch::Arm64), "ARM64");
+}

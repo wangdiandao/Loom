@@ -1,4 +1,23 @@
+use std::io::Cursor;
+use std::mem::{align_of, offset_of, size_of};
+
+use loom_types::ProcessArch;
+use windows_sys::Win32::System::Diagnostics::Debug::IMAGE_LOAD_CONFIG_DIRECTORY64;
+use windows_sys::Win32::System::SystemInformation::{
+    IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
+    IMAGE_FILE_MACHINE_I386, IMAGE_FILE_MACHINE_UNKNOWN,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_MACHINE_INFORMATION, ProcessMachineTypeInfo,
+};
+
+use super::pe_arch::{
+    CHPE_METADATA_POINTER_OFFSET, MAX_PE_SECTIONS, MIN_LOAD_CONFIG_SIZE_FOR_CHPE, PeImageArchInfo,
+    parse_pe_arch_info,
+};
+use super::process_meta::{Wow64Process2Info, classify_process_arch};
 use super::*;
+use crate::handle::OwnedHandle;
 
 #[test]
 fn network_path_detection_handles_unc_extended_and_local_paths() {
@@ -57,4 +76,413 @@ fn premultiplied_lanczos_preserves_transparent_edge_color_without_dark_halo() {
             );
         }
     }
+}
+
+/// Builds a synthetic PE32+ image in memory with one `.rdata` section (`RVA 0x2000`, raw offset `0x400`).
+fn build_synthetic_pe32_plus(
+    machine: IMAGE_FILE_MACHINE,
+    load_config: Option<(u32, u32, u64)>,
+) -> Vec<u8> {
+    // Layout:
+    // 0x000..0x040: DOS header (`e_lfanew = 0x80`)
+    // 0x080..0x098: `PE\0\0` + 20-byte COFF FileHeader (`NumberOfSections = 1`, `SizeOfOptionalHeader = 0xF0`)
+    // 0x098..0x188: PE32+ Optional Header (`0xF0` bytes, 16 data directories)
+    // 0x188..0x1B0: Section header #0 (`.rdata`, RVA `0x2000`, VirtualSize `0x400`, RawSize `0x400`, RawPtr `0x400`)
+    // 0x400..0x800: `.rdata` payload (Load Config at RVA `0x2000` -> file offset `0x400`)
+    let mut img = vec![0u8; 0x800];
+
+    // DOS header
+    img[0..2].copy_from_slice(b"MZ");
+    let e_lfanew: u32 = 0x80;
+    img[0x3C..0x40].copy_from_slice(&e_lfanew.to_le_bytes());
+
+    // NT signature + COFF header
+    let nt = e_lfanew as usize;
+    img[nt..nt + 4].copy_from_slice(b"PE\0\0");
+    img[nt + 4..nt + 6].copy_from_slice(&machine.to_le_bytes());
+    img[nt + 6..nt + 8].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+    img[nt + 20..nt + 22].copy_from_slice(&0x00F0u16.to_le_bytes()); // SizeOfOptionalHeader
+
+    // PE32+ Optional Header
+    let opt = nt + 24;
+    img[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+ magic
+    img[opt + 0x6C..opt + 0x70].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+
+    if let Some((dir_size, struct_size, chpe_ptr)) = load_config {
+        // DataDirectory[10] = IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG at opt + 0xC0
+        img[opt + 0xC0..opt + 0xC4].copy_from_slice(&0x2000u32.to_le_bytes());
+        img[opt + 0xC4..opt + 0xC8].copy_from_slice(&dir_size.to_le_bytes());
+
+        // IMAGE_LOAD_CONFIG_DIRECTORY64 at raw offset 0x400
+        let lc = 0x400usize;
+        img[lc..lc + 4].copy_from_slice(&struct_size.to_le_bytes());
+        if struct_size >= MIN_LOAD_CONFIG_SIZE_FOR_CHPE {
+            let chpe_off = lc + CHPE_METADATA_POINTER_OFFSET as usize;
+            img[chpe_off..chpe_off + 8].copy_from_slice(&chpe_ptr.to_le_bytes());
+        }
+    }
+
+    // Section #0: .rdata
+    let sec = opt + 0xF0;
+    img[sec..sec + 6].copy_from_slice(b".rdata");
+    img[sec + 8..sec + 12].copy_from_slice(&0x400u32.to_le_bytes()); // VirtualSize
+    img[sec + 12..sec + 16].copy_from_slice(&0x2000u32.to_le_bytes()); // VirtualAddress
+    img[sec + 16..sec + 20].copy_from_slice(&0x400u32.to_le_bytes()); // SizeOfRawData
+    img[sec + 20..sec + 24].copy_from_slice(&0x400u32.to_le_bytes()); // PointerToRawData
+
+    img
+}
+
+#[test]
+fn process_machine_information_and_load_config_abi_layout() {
+    assert_eq!(ProcessMachineTypeInfo, 9);
+    assert_eq!(size_of::<PROCESS_MACHINE_INFORMATION>(), 8);
+    assert_eq!(align_of::<PROCESS_MACHINE_INFORMATION>(), 4);
+    assert_eq!(offset_of!(PROCESS_MACHINE_INFORMATION, ProcessMachine), 0);
+    assert_eq!(offset_of!(PROCESS_MACHINE_INFORMATION, Res0), 2);
+    assert_eq!(
+        offset_of!(PROCESS_MACHINE_INFORMATION, MachineAttributes),
+        4
+    );
+
+    assert_eq!(offset_of!(IMAGE_LOAD_CONFIG_DIRECTORY64, Size), 0);
+    assert_eq!(
+        offset_of!(IMAGE_LOAD_CONFIG_DIRECTORY64, CHPEMetadataPointer),
+        CHPE_METADATA_POINTER_OFFSET as usize
+    );
+    assert_eq!(CHPE_METADATA_POINTER_OFFSET, 0xC8);
+    assert_eq!(MIN_LOAD_CONFIG_SIZE_FOR_CHPE, 0xD0);
+}
+
+#[test]
+fn classify_process_arch_decision_table() {
+    let mut never_call_pe = || -> Option<PeImageArchInfo> {
+        panic!("PE inspection must not be called when kernel metadata is already conclusive");
+    };
+
+    // Failed / access-denied API calls must NEVER be treated as native.
+    assert_eq!(
+        classify_process_arch(None, None, &mut never_call_pe),
+        ProcessArch::Unknown
+    );
+    assert_eq!(
+        classify_process_arch(Some(IMAGE_FILE_MACHINE_UNKNOWN), None, &mut never_call_pe),
+        ProcessArch::Unknown
+    );
+
+    // x64 host: native x64 and WOW64 x86 (with and without ProcessMachineTypeInfo).
+    let x64_native = Some(Wow64Process2Info {
+        process_machine: IMAGE_FILE_MACHINE_UNKNOWN,
+        native_machine: IMAGE_FILE_MACHINE_AMD64,
+    });
+    let x64_wow64_x86 = Some(Wow64Process2Info {
+        process_machine: IMAGE_FILE_MACHINE_I386,
+        native_machine: IMAGE_FILE_MACHINE_AMD64,
+    });
+    assert_eq!(
+        classify_process_arch(
+            Some(IMAGE_FILE_MACHINE_AMD64),
+            x64_native,
+            &mut never_call_pe
+        ),
+        ProcessArch::X64
+    );
+    assert_eq!(
+        classify_process_arch(None, x64_native, &mut never_call_pe),
+        ProcessArch::X64
+    );
+    assert_eq!(
+        classify_process_arch(
+            Some(IMAGE_FILE_MACHINE_I386),
+            x64_wow64_x86,
+            &mut never_call_pe
+        ),
+        ProcessArch::X86
+    );
+    assert_eq!(
+        classify_process_arch(None, x64_wow64_x86, &mut never_call_pe),
+        ProcessArch::X86
+    );
+
+    // Native 32-bit x86 host.
+    let x86_native = Some(Wow64Process2Info {
+        process_machine: IMAGE_FILE_MACHINE_UNKNOWN,
+        native_machine: IMAGE_FILE_MACHINE_I386,
+    });
+    assert_eq!(
+        classify_process_arch(None, x86_native, &mut never_call_pe),
+        ProcessArch::X86
+    );
+
+    // ARM64 host WITH ProcessMachineTypeInfo (Windows 11+).
+    let arm64_non_wow64 = Some(Wow64Process2Info {
+        process_machine: IMAGE_FILE_MACHINE_UNKNOWN,
+        native_machine: IMAGE_FILE_MACHINE_ARM64,
+    });
+    let arm64_wow64_x86 = Some(Wow64Process2Info {
+        process_machine: IMAGE_FILE_MACHINE_I386,
+        native_machine: IMAGE_FILE_MACHINE_ARM64,
+    });
+    assert_eq!(
+        classify_process_arch(
+            Some(IMAGE_FILE_MACHINE_ARM64),
+            arm64_non_wow64,
+            &mut never_call_pe
+        ),
+        ProcessArch::Arm64
+    );
+    assert_eq!(
+        classify_process_arch(
+            Some(IMAGE_FILE_MACHINE_I386),
+            arm64_wow64_x86,
+            &mut never_call_pe
+        ),
+        ProcessArch::X86
+    );
+
+    // ARM64 host + ProcessMachineTypeInfo = AMD64: CHPE distinguishes Arm64Ec vs emulated X64.
+    let mut probed = 0usize;
+    assert_eq!(
+        classify_process_arch(Some(IMAGE_FILE_MACHINE_AMD64), arm64_non_wow64, || {
+            probed += 1;
+            Some(PeImageArchInfo {
+                machine: IMAGE_FILE_MACHINE_AMD64,
+                has_chpe_metadata: true,
+            })
+        }),
+        ProcessArch::Arm64Ec
+    );
+    assert_eq!(probed, 1);
+
+    assert_eq!(
+        classify_process_arch(Some(IMAGE_FILE_MACHINE_AMD64), arm64_non_wow64, || {
+            Some(PeImageArchInfo {
+                machine: IMAGE_FILE_MACHINE_AMD64,
+                has_chpe_metadata: false,
+            })
+        }),
+        ProcessArch::X64
+    );
+    // ARM64X image running in ARM64EC mode (ProcessMachineTypeInfo reports AMD64, CHPE present).
+    assert_eq!(
+        classify_process_arch(Some(IMAGE_FILE_MACHINE_AMD64), arm64_non_wow64, || {
+            Some(PeImageArchInfo {
+                machine: IMAGE_FILE_MACHINE_ARM64,
+                has_chpe_metadata: true,
+            })
+        }),
+        ProcessArch::Arm64Ec
+    );
+    // Network bypass or inaccessible local file falls back cleanly to X64 when kernel says AMD64.
+    assert_eq!(
+        classify_process_arch(Some(IMAGE_FILE_MACHINE_AMD64), arm64_non_wow64, || None),
+        ProcessArch::X64
+    );
+
+    // ARM64 host WITHOUT ProcessMachineTypeInfo (Windows 10 fallback).
+    assert_eq!(
+        classify_process_arch(None, arm64_wow64_x86, &mut never_call_pe),
+        ProcessArch::X86
+    );
+    let arm64_wow64_amd64 = Some(Wow64Process2Info {
+        process_machine: IMAGE_FILE_MACHINE_AMD64,
+        native_machine: IMAGE_FILE_MACHINE_ARM64,
+    });
+    assert_eq!(
+        classify_process_arch(None, arm64_wow64_amd64, || {
+            Some(PeImageArchInfo {
+                machine: IMAGE_FILE_MACHINE_AMD64,
+                has_chpe_metadata: true,
+            })
+        }),
+        ProcessArch::Arm64Ec
+    );
+    assert_eq!(
+        classify_process_arch(None, arm64_wow64_amd64, || {
+            Some(PeImageArchInfo {
+                machine: IMAGE_FILE_MACHINE_AMD64,
+                has_chpe_metadata: false,
+            })
+        }),
+        ProcessArch::X64
+    );
+
+    // Non-WOW64 on ARM64 without ProcessMachineTypeInfo MUST consult local PE metadata and
+    // return Unknown (never blindly Arm64) when local PE inspection is unavailable/bypassed.
+    assert_eq!(
+        classify_process_arch(None, arm64_non_wow64, || {
+            Some(PeImageArchInfo {
+                machine: IMAGE_FILE_MACHINE_ARM64,
+                has_chpe_metadata: false,
+            })
+        }),
+        ProcessArch::Arm64
+    );
+    assert_eq!(
+        classify_process_arch(None, arm64_non_wow64, || {
+            Some(PeImageArchInfo {
+                machine: IMAGE_FILE_MACHINE_AMD64,
+                has_chpe_metadata: true,
+            })
+        }),
+        ProcessArch::Arm64Ec
+    );
+    assert_eq!(
+        classify_process_arch(None, arm64_non_wow64, || {
+            Some(PeImageArchInfo {
+                machine: IMAGE_FILE_MACHINE_AMD64,
+                has_chpe_metadata: false,
+            })
+        }),
+        ProcessArch::X64
+    );
+    assert_eq!(
+        classify_process_arch(None, arm64_non_wow64, || None),
+        ProcessArch::Unknown
+    );
+}
+
+#[test]
+fn pe_arch_parser_handles_load_config_chpe_and_malformed_inputs() {
+    // 1. Valid AMD64 PE32+ without Load Config directory.
+    let amd64_no_lc = build_synthetic_pe32_plus(IMAGE_FILE_MACHINE_AMD64, None);
+    assert_eq!(
+        parse_pe_arch_info(&mut Cursor::new(&amd64_no_lc)),
+        Some(PeImageArchInfo {
+            machine: IMAGE_FILE_MACHINE_AMD64,
+            has_chpe_metadata: false,
+        })
+    );
+
+    // 2. Valid AMD64 PE32+ with Load Config and CHPEMetadataPointer == 0.
+    let amd64_chpe_zero =
+        build_synthetic_pe32_plus(IMAGE_FILE_MACHINE_AMD64, Some((0x140, 0x140, 0)));
+    assert_eq!(
+        parse_pe_arch_info(&mut Cursor::new(&amd64_chpe_zero)),
+        Some(PeImageArchInfo {
+            machine: IMAGE_FILE_MACHINE_AMD64,
+            has_chpe_metadata: false,
+        })
+    );
+
+    // 3. Valid AMD64 PE32+ with non-zero CHPEMetadataPointer (ARM64EC), including legacy 0x40 dir size.
+    let arm64ec =
+        build_synthetic_pe32_plus(IMAGE_FILE_MACHINE_AMD64, Some((0x40, 0x140, 0x1_4000_9800)));
+    assert_eq!(
+        parse_pe_arch_info(&mut Cursor::new(&arm64ec)),
+        Some(PeImageArchInfo {
+            machine: IMAGE_FILE_MACHINE_AMD64,
+            has_chpe_metadata: true,
+        })
+    );
+
+    // 4. Valid AMD64 PE32+ with Load Config Size < 0xD0 (pre-CHPE structure).
+    let amd64_small_lc =
+        build_synthetic_pe32_plus(IMAGE_FILE_MACHINE_AMD64, Some((0x94, 0x94, 0xDEAD_BEEF)));
+    assert_eq!(
+        parse_pe_arch_info(&mut Cursor::new(&amd64_small_lc)),
+        Some(PeImageArchInfo {
+            machine: IMAGE_FILE_MACHINE_AMD64,
+            has_chpe_metadata: false,
+        })
+    );
+
+    // 5. Valid native ARM64 PE32+.
+    let native_arm64 = build_synthetic_pe32_plus(IMAGE_FILE_MACHINE_ARM64, Some((0x140, 0x140, 0)));
+    assert_eq!(
+        parse_pe_arch_info(&mut Cursor::new(&native_arm64)),
+        Some(PeImageArchInfo {
+            machine: IMAGE_FILE_MACHINE_ARM64,
+            has_chpe_metadata: false,
+        })
+    );
+
+    // 6. Valid 32-bit PE32 image.
+    let mut pe32 = build_synthetic_pe32_plus(IMAGE_FILE_MACHINE_I386, None);
+    let opt = 0x80 + 24;
+    pe32[opt..opt + 2].copy_from_slice(&0x010Bu16.to_le_bytes());
+    assert_eq!(
+        parse_pe_arch_info(&mut Cursor::new(&pe32)),
+        Some(PeImageArchInfo {
+            machine: IMAGE_FILE_MACHINE_I386,
+            has_chpe_metadata: false,
+        })
+    );
+
+    // 7. Malformed / truncated / bad-RVA inputs MUST cleanly return None.
+    assert_eq!(parse_pe_arch_info(&mut Cursor::new(&[])), None);
+    assert_eq!(parse_pe_arch_info(&mut Cursor::new(&[0u8; 32])), None);
+
+    let mut bad_dos = amd64_no_lc.clone();
+    bad_dos[0] = b'X';
+    assert_eq!(parse_pe_arch_info(&mut Cursor::new(&bad_dos)), None);
+
+    let mut bad_pe_sig = amd64_no_lc.clone();
+    bad_pe_sig[0x80] = b'N';
+    assert_eq!(parse_pe_arch_info(&mut Cursor::new(&bad_pe_sig)), None);
+
+    let mut too_many_sections = amd64_no_lc.clone();
+    too_many_sections[0x86..0x88].copy_from_slice(&((MAX_PE_SECTIONS as u16) + 1).to_le_bytes());
+    assert_eq!(
+        parse_pe_arch_info(&mut Cursor::new(&too_many_sections)),
+        None
+    );
+
+    let mut bad_rva = arm64ec.clone();
+    // Point Load Config RVA outside `.rdata` (0x2000..0x2400).
+    bad_rva[opt + 0xC0..opt + 0xC4].copy_from_slice(&0x9000u32.to_le_bytes());
+    assert_eq!(parse_pe_arch_info(&mut Cursor::new(&bad_rva)), None);
+
+    // Truncated right before CHPEMetadataPointer (raw offset 0x400 + 0xC8 = 0x4C8).
+    let truncated_lc = arm64ec[..0x4C8].to_vec();
+    assert_eq!(parse_pe_arch_info(&mut Cursor::new(&truncated_lc)), None);
+}
+
+#[test]
+fn query_process_arch_live_current_process_and_pe_cache_and_network_bypass() {
+    let prober = WindowsSlowProber::new();
+
+    // SAFETY: Opening the current process with minimal read-only query rights is safe.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, std::process::id()) };
+    let handle = OwnedHandle::from_raw(raw).expect("OpenProcess on current PID must succeed");
+
+    let exe_path = query_process_image_path(handle.as_raw());
+    let arch = query_process_arch(handle.as_raw(), || {
+        prober.probe_pe_arch(exe_path.as_deref())
+    });
+
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(arch, ProcessArch::X64);
+    #[cfg(target_arch = "x86")]
+    assert_eq!(arch, ProcessArch::X86);
+    #[cfg(target_arch = "aarch64")]
+    assert_eq!(arch, ProcessArch::Arm64);
+    #[cfg(target_arch = "arm64ec")]
+    assert_eq!(arch, ProcessArch::Arm64Ec);
+
+    // Verify local PE header parsing + case-insensitive caching on the live test executable.
+    let exe_str = exe_path.expect("current process exe_path must exist");
+    let info = prober
+        .probe_pe_arch(Some(&exe_str))
+        .expect("current executable must parse as a valid PE image");
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(info.machine, IMAGE_FILE_MACHINE_AMD64);
+    #[cfg(target_arch = "x86")]
+    assert_eq!(info.machine, IMAGE_FILE_MACHINE_I386);
+    #[cfg(target_arch = "aarch64")]
+    assert_eq!(info.machine, IMAGE_FILE_MACHINE_ARM64);
+
+    assert_eq!(prober.pe_arch_cache.read().len(), 1);
+    assert_eq!(
+        prober.probe_pe_arch(Some(&exe_str.to_uppercase())),
+        Some(info)
+    );
+    assert_eq!(prober.pe_arch_cache.read().len(), 1);
+
+    // UNC paths must bypass disk reads completely and never touch the PE cache.
+    assert_eq!(
+        prober.probe_pe_arch(Some(r"\\fileserver\share\app.exe")),
+        None
+    );
+    assert_eq!(prober.pe_arch_cache.read().len(), 1);
 }

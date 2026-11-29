@@ -1910,3 +1910,18 @@ fn details_static_sort_cache_and_dense_frozen_ranks_stay_accurate() {
     let frozen_pids: Vec<u32> = s4.rows.iter().map(|r| r.key.pid).collect();
     assert_eq!(frozen_pids, vec![100, 200, 300]);
 }
+
+#[test]
+fn details_arch_rank_orders_all_architectures_including_arm64ec() {
+    use super::state::arch_rank;
+
+    let ordered = [
+        ProcessArch::Unknown,
+        ProcessArch::X86,
+        ProcessArch::X64,
+        ProcessArch::Arm64Ec,
+        ProcessArch::Arm64,
+    ];
+    let ranks: Vec<u8> = ordered.into_iter().map(arch_rank).collect();
+    assert_eq!(ranks, vec![0, 1, 2, 3, 4]);
+}
