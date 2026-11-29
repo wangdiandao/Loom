@@ -996,8 +996,8 @@ fn linux_and_macos_preserve_standard_grouped_behavior() {
 }
 
 #[test]
-fn windows_grouped_webview2_host_attribution_and_role_population() {
-    use loom_types::{ProcessColdMeta, WebView2Role};
+fn windows_grouped_webview2_host_attribution() {
+    use loom_types::ProcessColdMeta;
 
     let mut engine = ProjectionEngine::with_platform(PlatformProfile::WINDOWS);
     let mut scratch = ProcessSampleScratch::<()>::new();
@@ -1112,7 +1112,6 @@ fn windows_grouped_webview2_host_attribution_and_role_population() {
         .find(|r| r.key == ProcessKey::new(200, 20))
         .unwrap();
     assert_eq!(wv_renderer.depth, 1);
-    assert_eq!(wv_renderer.webview2_role, Some(WebView2Role::Renderer));
 
     let wv_net = grouped
         .rows
@@ -1120,11 +1119,9 @@ fn windows_grouped_webview2_host_attribution_and_role_population() {
         .find(|r| r.key == ProcessKey::new(201, 30))
         .unwrap();
     assert_eq!(wv_net.depth, 1);
-    assert_eq!(wv_net.webview2_role, Some(WebView2Role::Network));
     assert_eq!(wv_net.parent_key, Some(ProcessKey::new(100, 10)));
 
-    // Disabling `webview2_host_grouping` moves WebView2 processes back to Background
-    // while still populating `webview2_role`.
+    // Disabling `webview2_host_grouping` moves WebView2 processes back to Background.
     cfg.webview2_host_grouping = false;
     let ungrouped = engine.project_processes(&cfg, &cold, 2);
     let teams = ungrouped
@@ -1140,16 +1137,6 @@ fn windows_grouped_webview2_host_attribution_and_role_population() {
             ..
         }
     )));
-    let details = engine.project_details(&cfg, &cold, 1);
-    assert_eq!(
-        details
-            .rows
-            .iter()
-            .find(|r| r.key == ProcessKey::new(200, 20))
-            .unwrap()
-            .webview2_role,
-        Some(WebView2Role::Renderer)
-    );
 }
 
 #[test]

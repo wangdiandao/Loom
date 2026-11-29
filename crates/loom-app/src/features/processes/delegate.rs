@@ -33,7 +33,6 @@ use crate::features::table_columns::{
     render_mono_numeric_cell, render_mono_preview_cell, render_mono_text_cell,
     render_table_empty_state, render_table_header_row, render_table_th_cell_with_tooltip,
     render_text_cell, resolve_budgeted_icon, to_column_sort, track_context_menu_focus,
-    webview2_role_badge,
 };
 use crate::i18n;
 use crate::shell::ShellHandle;
@@ -657,9 +656,7 @@ impl TableDelegate for ProcessesTableDelegate {
             ProcessRowKind::Process => {
                 let theme = cx.theme();
                 let muted_fg = theme.muted_foreground;
-                let muted_bg = theme.muted;
                 let hover_bg = theme.list_hover;
-                let radius = theme.radius;
                 let mono_font = theme.mono_font_family.clone();
                 let semantic = self.semantic_colors.get_copy(theme);
                 let key = row.key;
@@ -700,9 +697,6 @@ impl TableDelegate for ProcessesTableDelegate {
                         };
                         let child_badge: Option<SharedString> = (row.child_count > 0)
                             .then(|| format_child_count_shared(row.child_count));
-                        let wv2_label = row
-                            .webview2_role
-                            .map(|role| self.locale.webview2_label(role));
                         let toggle_store = self.store.clone();
 
                         let icon_el = if let Some(render_img) = rendered_icon {
@@ -717,16 +711,7 @@ impl TableDelegate for ProcessesTableDelegate {
                                 .into_any_element()
                         };
 
-                        let name_el = if child_badge.is_none() && wv2_label.is_none() {
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .when(is_selected || has_children, |d| d.font_medium())
-                                .child(display_name)
-                                .into_any_element()
-                        } else {
+                        let name_el = if let Some(badge) = child_badge {
                             h_flex()
                                 .flex_1()
                                 .min_w_0()
@@ -741,20 +726,22 @@ impl TableDelegate for ProcessesTableDelegate {
                                         .when(is_selected || has_children, |d| d.font_medium())
                                         .child(display_name),
                                 )
-                                .when_some(child_badge, |this, badge| {
-                                    this.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_xs()
-                                            .text_color(muted_fg)
-                                            .child(badge),
-                                    )
-                                })
-                                .when_some(wv2_label, |this, role_label| {
-                                    this.child(webview2_role_badge(
-                                        role_label, muted_bg, muted_fg, radius,
-                                    ))
-                                })
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(muted_fg)
+                                        .child(badge),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .when(is_selected || has_children, |d| d.font_medium())
+                                .child(display_name)
                                 .into_any_element()
                         };
 

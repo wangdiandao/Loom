@@ -21,7 +21,7 @@ use super::{ProjectionEngine, ViewProjectionConfig};
 use crate::query::ParsedQuery;
 use crate::slow_lane::ColdMetaCache;
 use crate::tree::{FastHasher, ProcessTree};
-use crate::webview2::{classify_webview2, is_webview2_image};
+use crate::webview2::{extract_webview2_host_exe, is_webview2_image};
 
 impl ProjectionEngine {
     /// Windows Task Manager-aligned `Grouped` projection (`PlatformKind::Windows` only).
@@ -709,8 +709,7 @@ fn resolve_webview2_host_group_from_parts(
                     if meta.exe_path.is_some() {
                         return None;
                     }
-                    classify_webview2(&cur_proc.name, meta.command_line.as_deref())
-                        .and_then(|parsed| parsed.host_exe_name)
+                    extract_webview2_host_exe(&cur_proc.name, meta.command_line.as_deref())
                 });
             if let Some(host_exe) = host_exe_opt {
                 let h = hash_session_ascii_ci(session, host_exe);

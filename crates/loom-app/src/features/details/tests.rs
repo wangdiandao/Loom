@@ -54,7 +54,6 @@ fn sample_row(pid: u32, create_time_100ns: u64, name: &str) -> DetailsRowProject
         exe_path: None,
         command_line: None,
         leak_warning: None,
-        webview2_role: None,
     }
 }
 
@@ -362,7 +361,7 @@ fn details_view_hover_freeze_ime_search_copy_and_csv_payload(cx: &mut gpui_kit::
     use loom_config::{AppSettings, ConfigStore};
     use loom_engine::EngineCoordinator;
     use loom_pal::{NativeBackend, PlatformBackend as _};
-    use loom_types::{LeakKind, LeakWarning, WebView2Role};
+    use loom_types::{LeakKind, LeakWarning};
 
     use crate::bridge::UiStore;
     use crate::shell::ShellHandle;
@@ -402,7 +401,6 @@ fn details_view_hover_freeze_ime_search_copy_and_csv_payload(cx: &mut gpui_kit::
 
     let mut row = sample_row(8080, 555_000, "msedgewebview2.exe");
     row.publisher = Some(Arc::from("Microsoft Corporation"));
-    row.webview2_role = Some(WebView2Role::Gpu);
     row.leak_warning = Some(LeakWarning {
         kind: LeakKind::Children,
         summary: Arc::from("Sustained child process growth (18 live children, baseline 2)"),

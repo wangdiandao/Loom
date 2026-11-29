@@ -1,19 +1,8 @@
-//! Zero-extra-syscall Microsoft Edge WebView2 (`msedgewebview2.exe`) classifier
-//! and host application attribution parser.
+//! Zero-extra-syscall Microsoft Edge WebView2 (`msedgewebview2.exe`) host
+//! application attribution parser.
 //!
 //! Operates strictly on in-memory `ProcessColdMeta::command_line` strings already
 //! cached by the slow lane — performs zero OS calls.
-
-use loom_types::WebView2Role;
-
-/// Borrowed classification result for a `msedgewebview2.exe` process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WebView2Parsed<'a> {
-    /// Identified Chromium / WebView2 subprocess role.
-    pub role: WebView2Role,
-    /// Host executable filename extracted from `--webview-exe-name=<host.exe>`, if present.
-    pub host_exe_name: Option<&'a str>,
-}
 
 /// Returns `true` if `image_name` refers to the Edge WebView2 runtime (`msedgewebview2.exe`).
 #[inline]
@@ -21,62 +10,20 @@ pub fn is_webview2_image(image_name: &str) -> bool {
     image_name.eq_ignore_ascii_case("msedgewebview2.exe")
 }
 
-/// Classifies a `msedgewebview2.exe` process purely from its cached command line.
+/// Extracts the host executable filename from a `msedgewebview2.exe` process's cached
+/// command line (`--webview-exe-name=<host.exe>`).
 ///
-/// Returns `None` if `image_name` is not `msedgewebview2.exe` or if `command_line`
-/// has not yet been resolved on the slow lane.
-pub fn classify_webview2<'a>(
+/// Returns `None` if `image_name` is not `msedgewebview2.exe`, if `command_line`
+/// has not yet been resolved on the slow lane, or if `--webview-exe-name=` is absent.
+pub fn extract_webview2_host_exe<'a>(
     image_name: &str,
     command_line: Option<&'a str>,
-) -> Option<WebView2Parsed<'a>> {
+) -> Option<&'a str> {
     if !is_webview2_image(image_name) {
         return None;
     }
     let cmd = command_line?;
-
-    let host_exe_name = extract_flag_value(cmd, "--webview-exe-name=").map(extract_basename);
-    let proc_type = extract_flag_value(cmd, "--type=");
-    let role = match proc_type {
-        None | Some("") => WebView2Role::Browser,
-        Some(t) if t.eq_ignore_ascii_case("renderer") => WebView2Role::Renderer,
-        Some(t) if t.eq_ignore_ascii_case("gpu-process") => WebView2Role::Gpu,
-        Some(t) if t.eq_ignore_ascii_case("crashpad-handler") => WebView2Role::Crashpad,
-        Some(t) if t.eq_ignore_ascii_case("utility") => {
-            classify_utility_sub_type(extract_flag_value(cmd, "--utility-sub-type="))
-        }
-        Some(_) => WebView2Role::Utility,
-    };
-
-    Some(WebView2Parsed {
-        role,
-        host_exe_name,
-    })
-}
-
-fn classify_utility_sub_type(sub_type: Option<&str>) -> WebView2Role {
-    let Some(sub) = sub_type else {
-        return WebView2Role::Utility;
-    };
-    if contains_ascii_ignore_case(sub, b"network") {
-        WebView2Role::Network
-    } else if contains_ascii_ignore_case(sub, b"storage") {
-        WebView2Role::Storage
-    } else if contains_ascii_ignore_case(sub, b"audio") {
-        WebView2Role::Audio
-    } else {
-        WebView2Role::Utility
-    }
-}
-
-#[inline]
-fn contains_ascii_ignore_case(haystack: &str, needle_lower_ascii: &[u8]) -> bool {
-    let bytes = haystack.as_bytes();
-    if needle_lower_ascii.len() > bytes.len() {
-        return false;
-    }
-    bytes
-        .windows(needle_lower_ascii.len())
-        .any(|window| window.eq_ignore_ascii_case(needle_lower_ascii))
+    extract_flag_value(cmd, "--webview-exe-name=").map(extract_basename)
 }
 
 /// Extracts the value immediately following a Chromium `--flag=` switch from a Windows
@@ -124,72 +71,54 @@ mod tests {
     #[test]
     fn non_webview2_or_missing_cmdline_returns_none() {
         assert_eq!(
-            classify_webview2("chrome.exe", Some("--type=renderer")),
+            extract_webview2_host_exe("chrome.exe", Some("--webview-exe-name=Teams.exe")),
             None
         );
-        assert_eq!(classify_webview2("msedgewebview2.exe", None), None);
+        assert_eq!(extract_webview2_host_exe("msedgewebview2.exe", None), None);
+        assert_eq!(
+            extract_webview2_host_exe(
+                "msedgewebview2.exe",
+                Some("--type=utility --utility-sub-type=network.mojom.NetworkService"),
+            ),
+            None
+        );
     }
 
     #[test]
-    fn classifies_all_webview2_roles_and_host_names() {
-        let browser = classify_webview2(
-            "MSEdgeWebView2.exe",
-            Some(r#""C:\Program Files\WebView2\msedgewebview2.exe" --embedded-browser-webview=1 --webview-exe-name=Teams.exe"#),
-        )
-        .unwrap();
-        assert_eq!(browser.role, WebView2Role::Browser);
-        assert_eq!(browser.host_exe_name, Some("Teams.exe"));
-
-        let renderer = classify_webview2(
-            "msedgewebview2.exe",
-            Some(r#"msedgewebview2.exe --type=renderer --webview-exe-name="My Cool App.exe" --lang=en-US"#),
-        )
-        .unwrap();
-        assert_eq!(renderer.role, WebView2Role::Renderer);
-        assert_eq!(renderer.host_exe_name, Some("My Cool App.exe"));
-
-        let gpu = classify_webview2(
-            "msedgewebview2.exe",
-            Some(r#"msedgewebview2.exe --type=gpu-process --webview-exe-name=C:\Apps\Outlook.exe"#),
-        )
-        .unwrap();
-        assert_eq!(gpu.role, WebView2Role::Gpu);
-        assert_eq!(gpu.host_exe_name, Some("Outlook.exe"));
-
-        let net = classify_webview2(
-            "msedgewebview2.exe",
-            Some("--type=utility --utility-sub-type=network.mojom.NetworkService"),
-        )
-        .unwrap();
-        assert_eq!(net.role, WebView2Role::Network);
-
-        let storage = classify_webview2(
-            "msedgewebview2.exe",
-            Some("--type=utility --utility-sub-type=storage.mojom.StorageService"),
-        )
-        .unwrap();
-        assert_eq!(storage.role, WebView2Role::Storage);
-
-        let audio = classify_webview2(
-            "msedgewebview2.exe",
-            Some("--type=utility --utility-sub-type=audio.mojom.AudioService"),
-        )
-        .unwrap();
-        assert_eq!(audio.role, WebView2Role::Audio);
-
-        let utility = classify_webview2(
-            "msedgewebview2.exe",
-            Some("--type=utility --utility-sub-type=data_decoder.mojom.DataDecoderService"),
-        )
-        .unwrap();
-        assert_eq!(utility.role, WebView2Role::Utility);
-
-        let crashpad = classify_webview2(
-            "msedgewebview2.exe",
-            Some("--type=crashpad-handler --webview-exe-name=Widgets.exe"),
-        )
-        .unwrap();
-        assert_eq!(crashpad.role, WebView2Role::Crashpad);
-        assert_eq!(crashpad.host_exe_name, Some("Widgets.exe"));
+    fn extracts_host_exe_names_across_command_line_formats() {
+        assert_eq!(
+            extract_webview2_host_exe(
+                "MSEdgeWebView2.exe",
+                Some(
+                    r#""C:\Program Files\WebView2\msedgewebview2.exe" --embedded-browser-webview=1 --webview-exe-name=Teams.exe"#
+                ),
+            ),
+            Some("Teams.exe")
+        );
+        assert_eq!(
+            extract_webview2_host_exe(
+                "msedgewebview2.exe",
+                Some(
+                    r#"msedgewebview2.exe --type=renderer --webview-exe-name="My Cool App.exe" --lang=en-US"#
+                ),
+            ),
+            Some("My Cool App.exe")
+        );
+        assert_eq!(
+            extract_webview2_host_exe(
+                "msedgewebview2.exe",
+                Some(
+                    r#"msedgewebview2.exe --type=gpu-process --webview-exe-name=C:\Apps\Outlook.exe"#
+                ),
+            ),
+            Some("Outlook.exe")
+        );
+        assert_eq!(
+            extract_webview2_host_exe(
+                "msedgewebview2.exe",
+                Some("--type=crashpad-handler --webview-exe-name=Widgets.exe"),
+            ),
+            Some("Widgets.exe")
+        );
     }
 }

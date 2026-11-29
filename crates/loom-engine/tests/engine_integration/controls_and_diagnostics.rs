@@ -26,7 +26,7 @@ use loom_types::{
     ServiceRecord, ServiceState, ServicesSortColumn, SocketProtocol, SortDirection, StartupEntry,
     StartupImpact, StartupSortColumn, SystemPerfSample, Timestamp100Ns, TreeKillItem,
     TreeKillReport, UacVirtualization, UserSessionRecord, UserSessionState, UsersRowProjection,
-    UsersSortColumn, WaitChainNode, WebView2Role,
+    UsersSortColumn, WaitChainNode,
 };
 use parking_lot::Mutex;
 
@@ -760,7 +760,7 @@ fn new_process_controls_file_locks_etw_lease_and_app_history_save_work_end_to_en
     assert_eq!(holders[0].pid, 500);
     assert_eq!(holders[0].app_name.as_ref(), "Mock Editor");
 
-    // 3. Leak warnings, IgnoreLeakPath, SetShowLeakWarnings, parent_key, and WebView2 role.
+    // 3. Leak warnings, IgnoreLeakPath, SetShowLeakWarnings, and parent_key.
     assert!(wait_until(Duration::from_secs(2), || {
         let snap = coord.snapshot();
         let has_leak = snap.processes.rows.iter().any(|r| {
@@ -769,11 +769,11 @@ fn new_process_controls_file_locks_etw_lease_and_app_history_save_work_end_to_en
                     .as_ref()
                     .is_some_and(|w| w.kind == LeakKind::Handles)
         });
-        let has_wv = snap.processes.rows.iter().any(|r| {
-            r.key == wv_key
-                && r.webview2_role == Some(WebView2Role::Gpu)
-                && r.parent_key == Some(app_key)
-        });
+        let has_wv = snap
+            .processes
+            .rows
+            .iter()
+            .any(|r| r.key == wv_key && r.parent_key == Some(app_key));
         has_leak && has_wv
     }));
 

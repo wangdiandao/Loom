@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{KeyDownEvent, Keystroke, Modifiers, px};
 use loom_config::TableColumnSetting;
-use loom_types::{CapabilityFlags, ExeIconRgba, ProcessStatusFlags, WebView2Role};
+use loom_types::{CapabilityFlags, ExeIconRgba, ProcessStatusFlags};
 use loom_ui_kit::DEFAULT_CELL_PREVIEW_CHARS;
 
 use super::*;
@@ -416,33 +416,12 @@ fn processes_and_details_ux_locale_keys_exist_in_en_and_zh() {
         "csv_export_open_location",
         "leak_warning_ignore_menu",
         "leak_warning_badge_prefix",
-        "webview2_role_browser",
-        "webview2_role_renderer",
-        "webview2_role_gpu",
-        "webview2_role_network",
-        "webview2_role_storage",
-        "webview2_role_audio",
-        "webview2_role_utility",
-        "webview2_role_crashpad",
     ];
     for key in keys {
         let en = rust_i18n::t!(key, locale = "en-US");
         let zh = rust_i18n::t!(key, locale = "zh-CN");
         assert!(!en.is_empty() && en != key, "missing en-US for {key}");
         assert!(!zh.is_empty() && zh != key, "missing zh-CN for {key}");
-    }
-    let wv2_labels = WebView2RoleLabels::build();
-    for role in [
-        WebView2Role::Browser,
-        WebView2Role::Renderer,
-        WebView2Role::Gpu,
-        WebView2Role::Network,
-        WebView2Role::Storage,
-        WebView2Role::Audio,
-        WebView2Role::Utility,
-        WebView2Role::Crashpad,
-    ] {
-        assert_eq!(wv2_labels.get(role).as_ref(), webview2_role_label(role));
     }
     assert_eq!(
         rust_i18n::t!(

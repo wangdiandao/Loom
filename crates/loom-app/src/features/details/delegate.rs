@@ -32,7 +32,7 @@ use crate::features::table_columns::{
     leak_warning_badge_with_prefix, list_telemetry, open_select_columns_dialog, render_metric_cell,
     render_mono_numeric_cell, render_mono_preview_cell, render_table_empty_state,
     render_table_header_row, render_table_th_cell, render_text_cell, resolve_budgeted_icon,
-    to_column_sort, track_context_menu_focus, webview2_role_badge,
+    to_column_sort, track_context_menu_focus,
 };
 use crate::shell::ShellHandle;
 
@@ -624,9 +624,7 @@ impl TableDelegate for DetailsTableDelegate {
 
         let theme = cx.theme();
         let muted_fg = theme.muted_foreground;
-        let muted_bg = theme.muted;
         let hover_bg = theme.list_hover;
-        let radius = theme.radius;
         let mono_font = theme.mono_font_family.clone();
         let semantic = self.semantic_colors.get_copy(theme);
         let key = row.key;
@@ -657,29 +655,13 @@ impl TableDelegate for DetailsTableDelegate {
                 );
                 let toggle_store = self.store.clone();
                 let name = SharedString::from(Arc::clone(&row.name));
-                let wv2_label = row
-                    .webview2_role
-                    .map(|role| self.locale.webview2_label(role));
-
-                let name_el = if let Some(role_label) = wv2_label {
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .gap_1p5()
-                        .overflow_hidden()
-                        .child(div().min_w_0().truncate().text_xs().child(name))
-                        .child(webview2_role_badge(role_label, muted_bg, muted_fg, radius))
-                        .into_any_element()
-                } else {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .child(name)
-                        .into_any_element()
-                };
+                let name_el = div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .child(name)
+                    .into_any_element();
 
                 h_flex()
                     .size_full()

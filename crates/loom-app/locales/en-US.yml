@@ -527,12 +527,3 @@ csv_export_open_location: "Open file location"
 
 leak_warning_ignore_menu: "Ignore leak warning for this app"
 leak_warning_badge_prefix: "Resource leak warning"
-
-webview2_role_browser: "WebView2 · Browser"
-webview2_role_renderer: "WebView2 · Renderer"
-webview2_role_gpu: "WebView2 · GPU"
-webview2_role_network: "WebView2 · Network"
-webview2_role_storage: "WebView2 · Storage"
-webview2_role_audio: "WebView2 · Audio"
-webview2_role_utility: "WebView2 · Utility"
-webview2_role_crashpad: "WebView2 · Crashpad"

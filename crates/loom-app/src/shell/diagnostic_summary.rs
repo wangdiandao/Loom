@@ -172,7 +172,6 @@ mod tests {
                     gpu_dedicated_bytes: 0,
                     parent_key: None,
                     leak_warning: None,
-                    webview2_role: None,
                 }],
                 ..ProcessTableSlice::default()
             }),
@@ -206,7 +205,6 @@ mod tests {
                     exe_path: Some(Arc::from(r"C:\Users\alice.smith\secret_app.exe")),
                     command_line: Some(Arc::from("--password=do-not-leak")),
                     leak_warning: None,
-                    webview2_role: None,
                 }],
                 ..DetailsTableSlice::default()
             }),
