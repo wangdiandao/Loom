@@ -24,6 +24,7 @@ See [versioning and releases](docs/release.md) for the version progression polic
 - Added a dedicated **Performance** section in Settings (`loom-app`), moving **Real-time update speed** and **Performance chart mode** into it and adding **Background performance sampling** (`BackgroundPerfSampling`: `Off`, `Low (4 s)`, `Medium (2 s)`, `Standard (1 s)`, persisted in `settings.toml` v1 via `background_perf_sampling`):
   - Strictly samples lightweight system performance telemetry only while dormant in the system tray (never enumerating processes or waking dormant UI).
   - When set to `Off` (default), keeps `0%` background CPU in tray and clears performance history rings cleanly upon window restore instead of splicing stale pre-tray graphs with a fixed gap.
+- Streamlined Settings **Window management** controls: removed the `Hide when minimized` toggle/behavior and replaced the `Close to system tray` switch with a `When closing window` dropdown (`Exit application` / `Hide to system tray`).
 
 ### Engine & PAL
 

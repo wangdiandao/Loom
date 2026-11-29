@@ -205,16 +205,6 @@ impl UiCommands {
         bootstrap::apply_always_on_top(enabled);
     }
 
-    /// Updates and persists whether minimizing hides Loom to the system tray.
-    pub(crate) fn set_minimize_to_tray(store: &Entity<UiStore>, enabled: bool, cx: &mut App) {
-        if store.read(cx).settings().minimize_to_tray == enabled {
-            return;
-        }
-        store.update(cx, |store, cx| {
-            let _ = store.update_settings(|s| s.minimize_to_tray = enabled, cx);
-        });
-    }
-
     /// Updates and persists whether closing the window keeps Loom resident in the system tray.
     pub(crate) fn set_close_to_tray(store: &Entity<UiStore>, enabled: bool, cx: &mut App) {
         if store.read(cx).settings().close_to_tray == enabled {

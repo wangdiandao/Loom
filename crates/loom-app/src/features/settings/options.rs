@@ -48,6 +48,8 @@ pub(super) const PERF_CHART_MODES: [PerformanceChartMode; 2] =
 pub(super) const LANGUAGE_PREFS: [LanguagePreference; 2] =
     [LanguagePreference::ZhCn, LanguagePreference::EnUs];
 
+pub(super) const CLOSE_TO_TRAY_CHOICES: [bool; 2] = [false, true];
+
 pub(super) const GLOBAL_HOTKEY_PRESETS: [Option<&str>; 5] = [
     None,
     Some("Ctrl+Shift+L"),
@@ -121,6 +123,21 @@ pub(super) fn perf_chart_mode_options() -> Vec<SelectOption<PerformanceChartMode
         .map(|value| SelectOption {
             value,
             label: i18n::performance_chart_mode_label(value).into(),
+        })
+        .collect()
+}
+
+pub(super) fn close_to_tray_options() -> Vec<SelectOption<bool>> {
+    CLOSE_TO_TRAY_CHOICES
+        .into_iter()
+        .map(|close_to_tray| SelectOption {
+            value: close_to_tray,
+            label: if close_to_tray {
+                i18n::tr("settings.close_action_tray")
+            } else {
+                i18n::tr("settings.close_action_exit")
+            }
+            .into(),
         })
         .collect()
 }

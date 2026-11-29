@@ -35,10 +35,10 @@ use crate::i18n;
 use crate::shell::Route;
 
 use options::{
-    BG_PERF_SAMPLINGS, LANGUAGE_PREFS, PERF_CHART_MODES, REFRESH_SPEEDS, STARTUP_PAGES,
-    SelectOption, THEME_PREFS, bg_perf_sampling_options, global_hotkey_options, hotkey_index_of,
-    index_of, language_options, perf_chart_mode_options, refresh_speed_options,
-    startup_page_options, theme_options,
+    BG_PERF_SAMPLINGS, CLOSE_TO_TRAY_CHOICES, LANGUAGE_PREFS, PERF_CHART_MODES, REFRESH_SPEEDS,
+    STARTUP_PAGES, SelectOption, THEME_PREFS, bg_perf_sampling_options, close_to_tray_options,
+    global_hotkey_options, hotkey_index_of, index_of, language_options, perf_chart_mode_options,
+    refresh_speed_options, startup_page_options, theme_options,
 };
 use sections::{
     SettingsThemePalette, render_appearance_section, render_diagnostics_section,
@@ -53,6 +53,7 @@ pub(crate) struct SettingsView {
     startup_page_select: Entity<SelectState<Vec<SelectOption<StartupPage>>>>,
     refresh_speed_select: Entity<SelectState<Vec<SelectOption<RefreshSpeed>>>>,
     bg_perf_sampling_select: Entity<SelectState<Vec<SelectOption<BackgroundPerfSampling>>>>,
+    close_to_tray_select: Entity<SelectState<Vec<SelectOption<bool>>>>,
     global_hotkey_select: Entity<SelectState<Vec<SelectOption<Option<String>>>>>,
     theme_select: Entity<SelectState<Vec<SelectOption<ThemePreference>>>>,
     accent_color_picker: Entity<ColorPickerState>,
@@ -93,6 +94,14 @@ impl SettingsView {
             SelectState::new(
                 bg_perf_sampling_options(),
                 index_of(&BG_PERF_SAMPLINGS, &settings.background_perf_sampling),
+                window,
+                cx,
+            )
+        });
+        let close_to_tray_select = cx.new(|cx| {
+            SelectState::new(
+                close_to_tray_options(),
+                index_of(&CLOSE_TO_TRAY_CHOICES, &settings.close_to_tray),
                 window,
                 cx,
             )
@@ -166,6 +175,17 @@ impl SettingsView {
                     return;
                 };
                 UiCommands::set_background_perf_sampling(&this.store, *cadence, cx);
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &close_to_tray_select,
+            window,
+            |this, _state, event: &SelectEvent<Vec<SelectOption<bool>>>, _window, cx| {
+                let SelectEvent::Confirm(Some(close_to_tray)) = event else {
+                    return;
+                };
+                UiCommands::set_close_to_tray(&this.store, *close_to_tray, cx);
             },
         ));
 
@@ -288,6 +308,7 @@ impl SettingsView {
             startup_page_select,
             refresh_speed_select,
             bg_perf_sampling_select,
+            close_to_tray_select,
             global_hotkey_select,
             theme_select,
             accent_color_picker,
@@ -637,6 +658,9 @@ impl SettingsView {
         self.bg_perf_sampling_select.update(cx, |state, cx| {
             state.set_items(bg_perf_sampling_options(), window, cx);
         });
+        self.close_to_tray_select.update(cx, |state, cx| {
+            state.set_items(close_to_tray_options(), window, cx);
+        });
         self.global_hotkey_select.update(cx, |state, cx| {
             state.set_items(global_hotkey_options(current_hotkey.as_deref()), window, cx);
         });
@@ -742,12 +766,7 @@ impl Render for SettingsView {
                     .child(render_general_section(self, &palette))
                     .child(render_performance_section(self, &palette))
                     .child(render_diagnostics_section(&settings, &palette, cx))
-                    .child(render_window_section(
-                        self,
-                        &settings,
-                        capabilities,
-                        &palette,
-                    ))
+                    .child(render_window_section(self, capabilities, &palette))
                     .child(render_appearance_section(self, &settings, &palette, cx))
                     .child(render_privileges_section(
                         self,

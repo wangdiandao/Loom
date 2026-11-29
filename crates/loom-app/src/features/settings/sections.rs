@@ -189,19 +189,15 @@ pub(super) fn render_diagnostics_section(
     ))
 }
 
-/// 3. Window Management section: tray behavior & global wakeup hotkey.
+/// 3. Window Management section: close-window action & global wakeup hotkey.
 pub(super) fn render_window_section(
     view: &SettingsView,
-    settings: &AppSettings,
     capabilities: CapabilityFlags,
     palette: &SettingsThemePalette,
 ) -> Div {
     let supports_global_hotkey = capabilities.contains(CapabilityFlags::GLOBAL_HOTKEY);
-    let min_tray_label = i18n::tr("settings.minimize_to_tray_label");
     let close_tray_label = i18n::tr("settings.close_to_tray_label");
     let global_hotkey_label = i18n::tr("settings.global_hotkey_label");
-    let store_min = view.store.clone();
-    let store_close = view.store.clone();
 
     settings_section(
         i18n::tr("settings.section_window"),
@@ -209,26 +205,14 @@ pub(super) fn render_window_section(
         palette,
     )
     .child(setting_row(
-        min_tray_label.clone(),
-        palette,
-        false,
-        Switch::new("setting-minimize-to-tray")
-            .checked(settings.minimize_to_tray)
-            .accessibility_label(min_tray_label)
-            .on_change(move |checked, _, cx| {
-                UiCommands::set_minimize_to_tray(&store_min, *checked, cx);
-            }),
-    ))
-    .child(setting_row(
         close_tray_label.clone(),
         palette,
-        true,
-        Switch::new("setting-close-to-tray")
-            .checked(settings.close_to_tray)
-            .accessibility_label(close_tray_label)
-            .on_change(move |checked, _, cx| {
-                UiCommands::set_close_to_tray(&store_close, *checked, cx);
-            }),
+        false,
+        div().w(px(240.)).child(
+            Select::new(&view.close_to_tray_select)
+                .small()
+                .accessibility_label(close_tray_label),
+        ),
     ))
     .when(supports_global_hotkey, |section| {
         section.child(setting_row(

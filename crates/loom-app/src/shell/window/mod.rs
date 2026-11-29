@@ -198,17 +198,13 @@ impl AppShell {
             }
         }));
 
-        // Pause fast-lane ticks while hidden/minimized and enter two-stage tray dormancy when
-        // minimizing with `minimize_to_tray` enabled.
+        // Pause fast-lane ticks while hidden/minimized (or trigger background perf-only ticks
+        // when configured) and resume immediately upon restore.
         let store_for_visibility = store.clone();
         subscriptions.push(
-            window.observe_window_visibility(move |visibility, window, cx| match visibility {
+            window.observe_window_visibility(move |visibility, _window, cx| match visibility {
                 WindowVisibility::Hidden => {
-                    let minimize_to_tray =
-                        store_for_visibility.read(cx).settings().minimize_to_tray;
-                    if minimize_to_tray && bootstrap::is_main_window_minimized() {
-                        bootstrap::hide_minimized_window_to_tray(window, cx);
-                    } else if !bootstrap::set_main_window_visible(false, cx) {
+                    if !bootstrap::set_main_window_visible(false, cx) {
                         store_for_visibility.update(cx, |store, cx| {
                             store.set_window_dormant(true, cx);
                         });
