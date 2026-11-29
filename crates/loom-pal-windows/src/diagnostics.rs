@@ -18,14 +18,14 @@ use loom_pal_api::PalError;
 use loom_types::{ProcessKey, WaitChainNode};
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_BUSY, ERROR_CANCELLED, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_INVALID_HANDLE, ERROR_PATH_NOT_FOUND, FALSE, FILETIME, GENERIC_WRITE, GetLastError,
-    HANDLE,
+    ERROR_INVALID_HANDLE, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, FALSE, FILETIME,
+    GENERIC_WRITE, GetLastError, HANDLE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FlushFileBuffers,
-    GetFileAttributesW, INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    MoveFileExW,
+    CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+    FileDispositionInfo, FlushFileBuffers, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -650,12 +650,14 @@ impl PartialDumpFile {
             let wide = os_str_to_wide_null(temp_path.as_os_str());
 
             // SAFETY: `wide` is a valid null-terminated UTF-16 path; `CREATE_NEW` enforces
-            // exclusive creation and `FILE_FLAG_OPEN_REPARSE_POINT` prevents reparse traversal.
+            // exclusive creation, `dwShareMode = 0` prevents external scanners from opening the
+            // temp file while we write, `DELETE` permits handle-anchored `FileDispositionInfo`
+            // deletion on drop, and `FILE_FLAG_OPEN_REPARSE_POINT` prevents reparse traversal.
             let raw = unsafe {
                 CreateFileW(
                     wide.as_ptr(),
-                    GENERIC_WRITE,
-                    FILE_SHARE_READ,
+                    GENERIC_WRITE | DELETE,
+                    0,
                     ptr::null(),
                     CREATE_NEW,
                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -705,10 +707,50 @@ impl PartialDumpFile {
 
 impl Drop for PartialDumpFile {
     fn drop(&mut self) {
-        // Always close the Win32 file handle before attempting file removal.
-        drop(self.handle.take());
         if self.delete_on_close {
-            let _ = std::fs::remove_file(&self.path);
+            // Prefer handle-anchored kernel deletion (`FileDispositionInfo`) while we still hold
+            // the exclusive `DELETE` handle so external AV scanners cannot race between
+            // `CloseHandle` and `remove_file`.
+            let mut disposed_via_handle = false;
+            if let Some(handle) = self.handle.as_ref() {
+                let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+                // SAFETY: `handle` was opened with `DELETE` access and `info` matches
+                // `FileDispositionInfo`'s `FILE_DISPOSITION_INFO` layout.
+                let ok = unsafe {
+                    SetFileInformationByHandle(
+                        handle.as_raw(),
+                        FileDispositionInfo,
+                        (&info as *const FILE_DISPOSITION_INFO).cast::<c_void>(),
+                        size_of::<FILE_DISPOSITION_INFO>() as u32,
+                    )
+                };
+                disposed_via_handle = ok != 0;
+            }
+            // Always close the Win32 file handle to finalize handle-anchored deletion or allow
+            // path-based removal fallback.
+            drop(self.handle.take());
+            if !disposed_via_handle {
+                remove_file_with_retry(&self.path);
+            }
+        } else {
+            drop(self.handle.take());
+        }
+    }
+}
+
+/// Removes a closed temporary file, retrying briefly on transient `ERROR_SHARING_VIOLATION`
+/// caused by filesystem minifilters (e.g., Windows Defender) inspecting newly closed files.
+fn remove_file_with_retry(path: &Path) {
+    for attempt in 0..5u32 {
+        match std::fs::remove_file(path) {
+            Ok(()) => return,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err)
+                if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) && attempt < 4 =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => return,
         }
     }
 }
@@ -718,6 +760,10 @@ impl Drop for PartialDumpFile {
 /// On any failure prior to a successful `MoveFileExW`, `partial` remains armed and its
 /// `Drop` implementation deletes the sibling temporary file cleanly.
 fn commit_partial_dump(mut partial: PartialDumpFile, dest: &Path) -> Result<(), PalError> {
+    // Re-validate `dest` while `partial` still holds its exclusive `DELETE` handle so a raced
+    // directory/reparse destination triggers handle-anchored `FileDispositionInfo` deletion.
+    validate_dest_target_attributes(dest)?;
+
     if let Some(handle) = partial.handle.as_ref() {
         // SAFETY: `handle` is an open writable file handle owned by `partial`.
         let flushed = unsafe { FlushFileBuffers(handle.as_raw()) };
