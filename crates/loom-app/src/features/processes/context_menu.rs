@@ -174,11 +174,12 @@ pub(super) fn build_row_context_menu(
     cx: &mut Context<TableState<ProcessesTableDelegate>>,
 ) -> (PopupMenu, Vec<FocusHandle>) {
     let key = fallback_row.key;
+    let is_group_header = fallback_row.is_group_header;
     // Borrow snapshot briefly without cloning the full AppSnapshot / PerformanceSnapshot rings.
     let (caps, row) = {
         let store_ref = store.read(cx);
         let snap = store_ref.snapshot();
-        let live_row = find_selected_row(&snap.processes.rows, Some(key))
+        let live_row = find_selected_row(&snap.processes.rows, Some(key), is_group_header)
             .cloned()
             .unwrap_or(fallback_row);
         (snap.capabilities, live_row)

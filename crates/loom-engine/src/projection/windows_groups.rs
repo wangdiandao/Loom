@@ -73,7 +73,6 @@ impl ProjectionEngine {
             ref dense_deadband,
             bool_mask_a: ref mut in_remaining_section,
             bool_mask_b: ref mut visited,
-            ref mut stack,
             ref mut section_roots,
             ref mut visible_children,
             ref mut by_category,
@@ -359,10 +358,10 @@ impl ProjectionEngine {
                     )
                 });
                 if root_matches || !app_group_children[g_idx].is_empty() {
-                    visible_apps.push((leader_idx, g_idx, agg));
+                    visible_apps.push((leader_idx, g_idx, root_matches, agg));
                 }
             } else {
-                visible_apps.push((leader_idx, g_idx, agg));
+                visible_apps.push((leader_idx, g_idx, true, agg));
             }
         }
 
@@ -371,7 +370,7 @@ impl ProjectionEngine {
 
             let sort_col = config.process_sort_column;
             let sort_dir = config.process_sort_direction;
-            visible_apps.sort_by(|(ia, _, agg_a), (ib, _, agg_b)| {
+            visible_apps.sort_by(|(ia, _, _, agg_a), (ib, _, _, agg_b)| {
                 compare_process_items(
                     *ia,
                     *ib,
@@ -386,23 +385,45 @@ impl ProjectionEngine {
                 )
             });
 
-            for (leader_idx, g_idx, agg) in visible_apps.iter() {
-                let leader = &computed[*leader_idx];
-                let children = &mut app_group_children[*g_idx];
+            for (leader_idx, g_idx, root_matches, agg) in visible_apps.iter() {
+                let leader_idx = *leader_idx;
+                let g_idx = *g_idx;
+                let root_matches = *root_matches;
+                let leader = &computed[leader_idx];
+                let children = &app_group_children[g_idx];
                 let has_children = !children.is_empty();
-                let is_expanded = has_children
-                    && (has_query
-                        || (has_expanded && config.process_expanded.contains(&leader.key)));
+
+                if !has_children {
+                    rows.push(build_process_row_from_parts(
+                        computed,
+                        leader_idx,
+                        latest_tree,
+                        leak_detector,
+                        total_disk_bps,
+                        total_net_bps,
+                        config,
+                        cold_cache,
+                        0,
+                        false,
+                        false,
+                        0,
+                    ));
+                    continue;
+                }
+
+                let is_expanded =
+                    has_query || (has_expanded && config.process_expanded.contains(&leader.key));
                 // Windows Task Manager displays total process count in the group (leader + children).
-                let child_count = if has_children {
-                    (children.len() + 1) as u32
+                // When filtering by query, count only the matching members emitted under this header.
+                let child_count = if has_query {
+                    (children.len() + usize::from(root_matches)) as u32
                 } else {
-                    0
+                    (children.len() + 1) as u32
                 };
 
                 rows.push(build_aggregated_process_row_from_parts(
                     computed,
-                    *leader_idx,
+                    leader_idx,
                     agg,
                     latest_tree,
                     leak_detector,
@@ -411,25 +432,30 @@ impl ProjectionEngine {
                     config,
                     cold_cache,
                     0,
-                    has_children,
+                    true,
                     is_expanded,
                     child_count,
                 ));
 
                 if is_expanded {
+                    visible_children.clear();
+                    if !has_query || root_matches {
+                        visible_children.push(leader_idx);
+                    }
+                    visible_children.extend_from_slice(children);
                     sort_process_indices_slice(
                         computed,
-                        children,
+                        visible_children,
                         cold_cache,
                         config.process_sort_column,
                         config.process_sort_direction,
                         frozen_ranks,
                         deadband_ctx,
                     );
-                    for &c_idx in children.iter() {
+                    for &member_idx in visible_children.iter() {
                         rows.push(build_process_row_from_parts(
                             computed,
-                            c_idx,
+                            member_idx,
                             latest_tree,
                             leak_detector,
                             total_disk_bps,
@@ -474,8 +500,8 @@ impl ProjectionEngine {
                 }
             }
 
-            // Precompute aggregated metrics and total member counts for collapsible section rows.
-            for &idx in indices {
+            // Precompute aggregated metrics and total member counts for collapsible section roots.
+            for &idx in section_roots.iter() {
                 let proc = &computed[idx];
                 subtree_descendants.clear();
                 desc_stack.clear();
@@ -529,41 +555,21 @@ impl ProjectionEngine {
                 deadband_ctx,
             );
 
-            stack.clear();
-            for &root_idx in section_roots.iter().rev() {
-                stack.push((root_idx, 0));
-            }
-
-            while let Some((idx, depth)) = stack.pop() {
-                if visited[idx] {
+            for &root_idx in section_roots.iter() {
+                if visited[root_idx] {
                     continue;
                 }
-                visited[idx] = true;
+                visited[root_idx] = true;
 
-                let proc = &computed[idx];
-                visible_children.clear();
-                for &c_idx in latest_tree.children_indices(idx) {
-                    if in_remaining_section[c_idx]
-                        && computed[c_idx].category == category
-                        && same_windows_app_identity(proc, &computed[c_idx], cold_cache)
-                    {
-                        visible_children.push(c_idx);
-                    }
-                }
+                let proc = &computed[root_idx];
+                if let Some(ref agg) = group_agg[root_idx] {
+                    let is_expanded =
+                        has_query || (has_expanded && config.process_expanded.contains(&proc.key));
+                    let child_count = subtree_counts[root_idx];
 
-                let has_children = !visible_children.is_empty();
-                let is_expanded = has_children
-                    && (has_query || (has_expanded && config.process_expanded.contains(&proc.key)));
-                let child_count = if has_children {
-                    subtree_counts[idx].max((visible_children.len() + 1) as u32)
-                } else {
-                    0
-                };
-
-                if let Some(ref agg) = group_agg[idx] {
                     rows.push(build_aggregated_process_row_from_parts(
                         computed,
-                        idx,
+                        root_idx,
                         agg,
                         latest_tree,
                         leak_detector,
@@ -571,42 +577,85 @@ impl ProjectionEngine {
                         total_net_bps,
                         config,
                         cold_cache,
-                        depth,
-                        has_children,
+                        0,
+                        true,
                         is_expanded,
                         child_count,
                     ));
+
+                    if is_expanded {
+                        visible_children.clear();
+                        visible_children.push(root_idx);
+                        desc_stack.clear();
+                        for &c_idx in latest_tree.children_indices(root_idx) {
+                            if in_remaining_section[c_idx]
+                                && computed[c_idx].category == category
+                                && same_windows_app_identity(proc, &computed[c_idx], cold_cache)
+                            {
+                                desc_stack.push(c_idx);
+                            }
+                        }
+                        while let Some(d_idx) = desc_stack.pop() {
+                            if d_idx == root_idx || visited[d_idx] || visible_children.len() >= n {
+                                continue;
+                            }
+                            visited[d_idx] = true;
+                            visible_children.push(d_idx);
+                            let d_proc = &computed[d_idx];
+                            for &gc_idx in latest_tree.children_indices(d_idx) {
+                                if in_remaining_section[gc_idx]
+                                    && computed[gc_idx].category == category
+                                    && same_windows_app_identity(
+                                        d_proc,
+                                        &computed[gc_idx],
+                                        cold_cache,
+                                    )
+                                {
+                                    desc_stack.push(gc_idx);
+                                }
+                            }
+                        }
+                        sort_process_indices_slice(
+                            computed,
+                            visible_children,
+                            cold_cache,
+                            config.process_sort_column,
+                            config.process_sort_direction,
+                            frozen_ranks,
+                            deadband_ctx,
+                        );
+                        for &member_idx in visible_children.iter() {
+                            rows.push(build_process_row_from_parts(
+                                computed,
+                                member_idx,
+                                latest_tree,
+                                leak_detector,
+                                total_disk_bps,
+                                total_net_bps,
+                                config,
+                                cold_cache,
+                                1,
+                                false,
+                                false,
+                                0,
+                            ));
+                        }
+                    }
                 } else {
                     rows.push(build_process_row_from_parts(
                         computed,
-                        idx,
+                        root_idx,
                         latest_tree,
                         leak_detector,
                         total_disk_bps,
                         total_net_bps,
                         config,
                         cold_cache,
-                        depth,
-                        has_children,
-                        is_expanded,
-                        child_count,
+                        0,
+                        false,
+                        false,
+                        0,
                     ));
-                }
-
-                if is_expanded {
-                    sort_process_indices_with_aggregates_slice(
-                        computed,
-                        visible_children,
-                        group_agg,
-                        cold_cache,
-                        config.process_sort_column,
-                        config.process_sort_direction,
-                        frozen_ranks,
-                        deadband_ctx,
-                    );
-                    for &c_idx in visible_children.iter().rev() {
-                        stack.push((c_idx, depth.saturating_add(1)));
-                    }
                 }
             }
         }

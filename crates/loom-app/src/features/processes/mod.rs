@@ -285,6 +285,9 @@ impl ProcessesView {
                         if d.reanchored_selection == Some(Some(*row_ix)) {
                             d.reanchored_selection = None;
                             d.selected_row_hint = Some(*row_ix);
+                            if let Some(row) = d.slice.rows.get(*row_ix) {
+                                d.selected_is_group_header = row.is_group_header;
+                            }
                             return d.slice.rows.get(*row_ix).is_some_and(can_terminate_process);
                         }
                         d.reanchored_selection = None;
@@ -292,11 +295,13 @@ impl ProcessesView {
                         match d.slice.rows.get(*row_ix) {
                             Some(row) if row.kind == ProcessRowKind::Process => {
                                 d.selected_key = Some(row.key);
+                                d.selected_is_group_header = row.is_group_header;
                                 d.selected_row_hint = Some(*row_ix);
                                 can_terminate_process(row)
                             }
                             _ => {
                                 d.selected_key = None;
+                                d.selected_is_group_header = false;
                                 d.selected_row_hint = None;
                                 false
                             }
@@ -306,16 +311,19 @@ impl ProcessesView {
                 }
                 TableEvent::RightClickedRow(Some(row_ix)) => {
                     let next_end_enabled = table.update(cx, |table, cx| {
-                        let (key_opt, end_enabled) = match table.delegate().slice.rows.get(*row_ix)
-                        {
-                            Some(row) if row.kind == ProcessRowKind::Process => {
-                                (Some(row.key), can_terminate_process(row))
-                            }
-                            _ => (None, false),
-                        };
+                        let (key_opt, is_group_header, end_enabled) =
+                            match table.delegate().slice.rows.get(*row_ix) {
+                                Some(row) if row.kind == ProcessRowKind::Process => (
+                                    Some(row.key),
+                                    row.is_group_header,
+                                    can_terminate_process(row),
+                                ),
+                                _ => (None, false, false),
+                            };
                         {
                             let d = table.delegate_mut();
                             d.selected_key = key_opt;
+                            d.selected_is_group_header = is_group_header;
                             d.selected_row_hint = key_opt.map(|_| *row_ix);
                             d.reanchored_selection = None;
                             d.invalidate_viewport_fingerprint();
@@ -337,6 +345,7 @@ impl ProcessesView {
                         }
                         d.reanchored_selection = None;
                         d.selected_key = None;
+                        d.selected_is_group_header = false;
                         d.selected_row_hint = None;
                         d.invalidate_viewport_fingerprint();
                         false
@@ -433,9 +442,13 @@ impl ProcessesView {
                     let selected_idx = find_row_index_fast(
                         &d.slice.rows,
                         d.selected_key,
+                        d.selected_is_group_header,
                         d.selected_row_hint.or(prev_selected_row),
                     );
                     d.selected_row_hint = selected_idx;
+                    if let Some(row) = selected_idx.and_then(|idx| d.slice.rows.get(idx)) {
+                        d.selected_is_group_header = row.is_group_header;
+                    }
                     let end_enabled = selected_idx
                         .and_then(|idx| d.slice.rows.get(idx))
                         .is_some_and(can_terminate_process);
@@ -557,11 +570,21 @@ impl ProcessesView {
     }
 
     fn trigger_end_task_for_selected(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let (selected_key, selected_hint, slice) = {
+        let (selected_key, selected_is_group_header, selected_hint, slice) = {
             let d = self.table.read(cx).delegate();
-            (d.selected_key, d.selected_row_hint, Arc::clone(&d.slice))
+            (
+                d.selected_key,
+                d.selected_is_group_header,
+                d.selected_row_hint,
+                Arc::clone(&d.slice),
+            )
         };
-        let Some(row) = find_selected_row_fast(&slice.rows, selected_key, selected_hint) else {
+        let Some(row) = find_selected_row_fast(
+            &slice.rows,
+            selected_key,
+            selected_is_group_header,
+            selected_hint,
+        ) else {
             return;
         };
         trigger_end_task_for_row(&self.store, row, window, cx);
@@ -570,9 +593,14 @@ impl ProcessesView {
     fn toggle_selected_expanded(&self, want_expanded: bool, cx: &mut Context<Self>) -> bool {
         let target_key = {
             let d = self.table.read(cx).delegate();
-            find_selected_row_fast(&d.slice.rows, d.selected_key, d.selected_row_hint)
-                .filter(|row| row.has_children && row.is_expanded != want_expanded)
-                .map(|row| row.key)
+            find_selected_row_fast(
+                &d.slice.rows,
+                d.selected_key,
+                d.selected_is_group_header,
+                d.selected_row_hint,
+            )
+            .filter(|row| row.has_children && row.is_expanded != want_expanded)
+            .map(|row| row.key)
         };
         let Some(key) = target_key else {
             return false;

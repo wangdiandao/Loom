@@ -44,7 +44,7 @@ use super::columns::{
 use super::context_menu::{build_resource_values_submenu, build_row_context_menu};
 use super::state::{
     find_selected_row_fast, format_process_copy_short, format_process_row_summary,
-    format_process_status_text, next_sort_direction, stable_row_id,
+    format_process_status_text, next_sort_direction, row_cache_key, stable_row_id,
 };
 
 /// 2D-virtualized `gpui-kit` [`TableDelegate`] backing the live Processes table.
@@ -59,6 +59,7 @@ pub(super) struct ProcessesTableDelegate {
     pub(super) net_mode: ResourceDisplayMode,
     pub(super) column_layout: TableColumnLayout<ProcessColumn>,
     pub(super) selected_key: Option<ProcessKey>,
+    pub(super) selected_is_group_header: bool,
     pub(super) selected_row_hint: Option<usize>,
     pub(super) reanchored_selection: Option<Option<usize>>,
     pub(super) last_right_clicked_col: Option<usize>,
@@ -117,6 +118,7 @@ impl ProcessesTableDelegate {
             net_mode,
             column_layout,
             selected_key: None,
+            selected_is_group_header: false,
             selected_row_hint: None,
             reanchored_selection: None,
             last_right_clicked_col: None,
@@ -272,14 +274,22 @@ impl ProcessesTableDelegate {
     }
 
     pub(super) fn selected_copy_short(&self) -> Option<String> {
-        let row =
-            find_selected_row_fast(&self.slice.rows, self.selected_key, self.selected_row_hint)?;
+        let row = find_selected_row_fast(
+            &self.slice.rows,
+            self.selected_key,
+            self.selected_is_group_header,
+            self.selected_row_hint,
+        )?;
         Some(format_process_copy_short(row))
     }
 
     pub(super) fn selected_copy_summary(&self) -> Option<String> {
-        let row =
-            find_selected_row_fast(&self.slice.rows, self.selected_key, self.selected_row_hint)?;
+        let row = find_selected_row_fast(
+            &self.slice.rows,
+            self.selected_key,
+            self.selected_is_group_header,
+            self.selected_row_hint,
+        )?;
         Some(self.format_row_summary(row))
     }
 
@@ -594,7 +604,11 @@ impl TableDelegate for ProcessesTableDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
         let section_bg = cx.theme().muted.opacity(0.6);
-        let row = self.slice.rows.get(row_ix).map(|r| (r.kind, r.key));
+        let row = self
+            .slice
+            .rows
+            .get(row_ix)
+            .map(|r| (r.kind, r.key, r.is_group_header));
         build_process_row_div(row, row_ix, section_bg)
     }
 
@@ -639,14 +653,17 @@ impl TableDelegate for ProcessesTableDelegate {
                 let mono_font = theme.mono_font_family.clone();
                 let semantic = self.semantic_colors.get_copy(theme);
                 let key = row.key;
-                let row_id = stable_row_id(key);
+                let is_group_header = row.is_group_header;
+                let row_id = stable_row_id(key, is_group_header);
+                let cache_key = row_cache_key(key, is_group_header);
 
                 match spec.id {
                     ProcessColumn::Name => {
                         let indent = f32::from(row.depth.min(8)) * 16.0;
                         let has_children = row.has_children;
                         let is_expanded = row.is_expanded;
-                        let is_selected = self.selected_key == Some(key);
+                        let is_selected = self.selected_key == Some(key)
+                            && self.selected_is_group_header == is_group_header;
                         let rendered_icon = resolve_budgeted_icon(
                             row.icon.as_ref(),
                             &mut self.icon_cache,
@@ -749,9 +766,11 @@ impl TableDelegate for ProcessesTableDelegate {
                     ProcessColumn::Category => {
                         render_text_cell(self.locale.category_label(row.category), muted_fg)
                     }
-                    ProcessColumn::Pid => {
-                        render_mono_numeric_cell(self.row_cache.pid_text(key), mono_font, muted_fg)
-                    }
+                    ProcessColumn::Pid => render_mono_numeric_cell(
+                        self.row_cache.pid_text(cache_key),
+                        mono_font,
+                        muted_fg,
+                    ),
                     ProcessColumn::ProcessName => render_mono_text_cell(
                         SharedString::from(Arc::clone(&row.name)),
                         mono_font,
@@ -796,7 +815,7 @@ impl TableDelegate for ProcessesTableDelegate {
                     .into_any_element(),
                     ProcessColumn::Memory => heatmap_cell_metric(
                         self.row_cache.memory_metric(
-                            key,
+                            cache_key,
                             row.memory_bytes,
                             row.memory_permille,
                             self.mem_mode,
@@ -808,7 +827,7 @@ impl TableDelegate for ProcessesTableDelegate {
                     .into_any_element(),
                     ProcessColumn::Disk => heatmap_cell_metric(
                         self.row_cache.disk_metric(
-                            key,
+                            cache_key,
                             row.disk_bytes_per_sec,
                             row.disk_permille,
                             self.disk_mode,
@@ -820,7 +839,7 @@ impl TableDelegate for ProcessesTableDelegate {
                     .into_any_element(),
                     ProcessColumn::Network => heatmap_cell_metric(
                         self.row_cache.network_metric(
-                            key,
+                            cache_key,
                             row.net_bytes_per_sec,
                             row.net_permille,
                             self.net_mode,
@@ -848,7 +867,7 @@ impl TableDelegate for ProcessesTableDelegate {
                     ProcessColumn::CommandLine => render_mono_preview_cell(
                         "proc-cmd",
                         row_id,
-                        key,
+                        cache_key,
                         0,
                         row.command_line.as_ref(),
                         spec.width,

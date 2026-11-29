@@ -144,6 +144,7 @@ impl ProcessColumn {
 pub(super) fn find_row_index_fast(
     rows: &[ProcessRowProjection],
     key: Option<ProcessKey>,
+    is_group_header: bool,
     hint_idx: Option<usize>,
 ) -> Option<usize> {
     let target = key?;
@@ -151,7 +152,15 @@ pub(super) fn find_row_index_fast(
         && let Some(row) = rows.get(idx)
         && row.kind == ProcessRowKind::Process
         && row.key == target
+        && row.is_group_header == is_group_header
     {
+        return Some(idx);
+    }
+    if let Some(idx) = rows.iter().position(|row| {
+        row.kind == ProcessRowKind::Process
+            && row.key == target
+            && row.is_group_header == is_group_header
+    }) {
         return Some(idx);
     }
     rows.iter()
@@ -164,18 +173,20 @@ pub(super) fn find_row_index_fast(
 /// registers its own hover style on the returned element.
 #[inline]
 pub(super) fn build_process_row_div(
-    row: Option<(ProcessRowKind, ProcessKey)>,
+    row: Option<(ProcessRowKind, ProcessKey, bool)>,
     row_ix: usize,
     section_bg: Hsla,
 ) -> Stateful<Div> {
-    let Some((kind, key)) = row else {
+    let Some((kind, key, is_group_header)) = row else {
         return div().id(("proc-empty", row_ix));
     };
     match kind {
         ProcessRowKind::SectionHeader { .. } => {
             div().id(("proc-section", row_ix)).bg(section_bg).text_xs()
         }
-        ProcessRowKind::Process => div().id(("proc-row", stable_row_id(key))).text_xs(),
+        ProcessRowKind::Process => div()
+            .id(("proc-row", stable_row_id(key, is_group_header)))
+            .text_xs(),
     }
 }
 
@@ -293,6 +304,7 @@ pub(super) fn compute_processes_viewport_fingerprint(
                 h.write_u8(1);
                 h.write_u32(row.key.pid);
                 h.write_u64(row.key.create_time_100ns);
+                h.write_bool(row.is_group_header);
                 h.write_u16(row.depth);
                 h.write_bool(row.has_children);
                 h.write_bool(row.is_expanded);

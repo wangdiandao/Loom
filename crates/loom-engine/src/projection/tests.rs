@@ -587,6 +587,7 @@ fn windows_grouped_aggregates_by_app_identity_and_excludes_different_exes() {
 
     let qq = &slice.rows[2];
     assert_eq!(qq.key, ProcessKey::new(200, 100));
+    assert!(qq.is_group_header);
     assert!(qq.has_children);
     assert!(!qq.is_expanded);
     assert_eq!(qq.child_count, 5);
@@ -597,7 +598,11 @@ fn windows_grouped_aggregates_by_app_identity_and_excludes_different_exes() {
     assert!(qq.status.contains(ProcessStatusFlags::EFFICIENCY_MODE));
     assert!(!qq.status.contains(ProcessStatusFlags::SUSPENDED));
 
+    // Single-process App row (`explorer.exe`) is NOT a synthetic group header.
+    assert!(!slice.rows[3].is_group_header);
+
     let suspended_app = &slice.rows[4];
+    assert!(suspended_app.is_group_header);
     assert!(suspended_app.status.contains(ProcessStatusFlags::SUSPENDED));
 
     // Background section MUST contain WeChatAppEx.exe (10) and crashpad_handler.exe (not inside Weixin/QQ!).
@@ -608,55 +613,150 @@ fn windows_grouped_aggregates_by_app_identity_and_excludes_different_exes() {
             count: 2
         }
     );
-    let bg_names: Vec<(&str, u32)> = slice.rows[6..]
+    let bg_names: Vec<(&str, u32, bool)> = slice.rows[6..]
         .iter()
-        .map(|r| (r.name.as_ref(), r.child_count))
+        .map(|r| (r.name.as_ref(), r.child_count, r.is_group_header))
         .collect();
     assert_eq!(
         bg_names,
-        vec![("WeChatAppEx.exe", 10), ("crashpad_handler.exe", 0)]
+        vec![
+            ("WeChatAppEx.exe", 10, true),
+            ("crashpad_handler.exe", 0, false),
+        ]
     );
 
-    // Expanding QQ reveals its 4 other QQ.exe members at depth 1 with zero duplicate ProcessKeys.
+    // Expanding QQ (5) and Background WeChatAppEx.exe (10) reveals ALL N members at depth 1
+    // (including each group's leader with its own individual metrics) with strictly unique
+    // `(row.key, row.is_group_header)` pairs across all Process rows.
     cfg.process_expanded.insert(ProcessKey::new(200, 100));
+    cfg.process_expanded.insert(ProcessKey::new(350, 260));
     let expanded = engine.project_processes(&cfg, &cold, 3);
-    let mut seen_keys = HashSet::new();
+    let mut seen_row_ids = HashSet::new();
     for row in expanded
         .rows
         .iter()
         .filter(|r| r.kind == ProcessRowKind::Process)
     {
-        assert!(seen_keys.insert(row.key), "duplicate key {:?}", row.key);
+        assert!(
+            seen_row_ids.insert((row.key, row.is_group_header)),
+            "duplicate (ProcessKey, is_group_header) ({:?}, {})",
+            row.key,
+            row.is_group_header
+        );
     }
+
     let qq_idx = expanded
         .rows
         .iter()
-        .position(|r| r.key == ProcessKey::new(200, 100))
+        .position(|r| r.key == ProcessKey::new(200, 100) && r.is_group_header)
         .unwrap();
-    assert!(expanded.rows[qq_idx].is_expanded);
-    let qq_children: Vec<&str> = expanded.rows[qq_idx + 1..qq_idx + 5]
-        .iter()
-        .map(|r| r.name.as_ref())
-        .collect();
-    assert_eq!(qq_children, vec!["QQ.exe", "QQ.exe", "QQ.exe", "QQ.exe"]);
+    let qq_header = &expanded.rows[qq_idx];
+    assert!(qq_header.is_expanded);
+    assert!(qq_header.is_group_header);
+    assert_eq!(qq_header.child_count, 5);
+
+    let qq_members = &expanded.rows[qq_idx + 1..qq_idx + 6];
     assert!(
-        expanded.rows[qq_idx + 1..qq_idx + 5]
+        qq_members
             .iter()
-            .all(|r| r.depth == 1)
+            .all(|r| r.name.as_ref() == "QQ.exe" && r.depth == 1 && !r.is_group_header)
+    );
+    let qq_leader_row = qq_members
+        .iter()
+        .find(|r| r.key == ProcessKey::new(200, 100))
+        .expect("expanded QQ (5) must include leader PID 200 at depth 1");
+    assert_eq!(qq_leader_row.cpu_permille, 50);
+    assert_eq!(qq_leader_row.memory_bytes, 100 * mib);
+    assert_eq!(qq_leader_row.disk_bytes_per_sec, 1_000_000);
+    assert_eq!(
+        qq_members.iter().map(|r| r.cpu_permille).sum::<u16>(),
+        qq_header.cpu_permille
+    );
+    assert_eq!(
+        qq_members.iter().map(|r| r.memory_bytes).sum::<u64>(),
+        qq_header.memory_bytes
+    );
+    assert_eq!(
+        qq_members.iter().map(|r| r.disk_bytes_per_sec).sum::<u64>(),
+        qq_header.disk_bytes_per_sec
     );
 
-    // Searching by a child PID inside QQ auto-expands QQ so the matching child is visible.
+    let wc_idx = expanded
+        .rows
+        .iter()
+        .position(|r| r.key == ProcessKey::new(350, 260) && r.is_group_header)
+        .unwrap();
+    let wc_header = &expanded.rows[wc_idx];
+    assert!(wc_header.is_expanded);
+    assert_eq!(wc_header.child_count, 10);
+    let wc_members = &expanded.rows[wc_idx + 1..wc_idx + 11];
+    assert!(
+        wc_members
+            .iter()
+            .all(|r| r.name.as_ref() == "WeChatAppEx.exe" && r.depth == 1 && !r.is_group_header)
+    );
+    let wc_leader_row = wc_members
+        .iter()
+        .find(|r| r.key == ProcessKey::new(350, 260))
+        .expect("expanded Background WeChatAppEx.exe (10) must include leader PID 350 at depth 1");
+    assert_eq!(wc_leader_row.memory_bytes, 20 * mib);
+    assert_eq!(
+        wc_members.iter().map(|r| r.memory_bytes).sum::<u64>(),
+        wc_header.memory_bytes
+    );
+
+    // Searching by a child PID inside QQ auto-expands QQ and shows only the matching child.
     cfg.process_expanded.clear();
     cfg.search_query = "204".to_owned();
     let searched = engine.project_processes(&cfg, &cold, 4);
-    let searched_pids: Vec<(u32, u16)> = searched
+    let searched_rows: Vec<(u32, u16, bool)> = searched
         .rows
         .iter()
         .filter(|r| r.kind == ProcessRowKind::Process)
-        .map(|r| (r.key.pid, r.depth))
+        .map(|r| (r.key.pid, r.depth, r.is_group_header))
         .collect();
-    assert_eq!(searched_pids, vec![(200, 0), (204, 1)]);
+    assert_eq!(searched_rows, vec![(200, 0, true), (204, 1, false)]);
     assert!(searched.rows[1].is_expanded);
+    assert_eq!(searched.rows[1].child_count, 1);
+
+    // Searching by the leader PID alone emits a single ungrouped matching row.
+    cfg.search_query = "200".to_owned();
+    let searched_leader = engine.project_processes(&cfg, &cold, 5);
+    let searched_leader_rows: Vec<(u32, u16, bool, u32, u64)> = searched_leader
+        .rows
+        .iter()
+        .filter(|r| r.kind == ProcessRowKind::Process)
+        .map(|r| {
+            (
+                r.key.pid,
+                r.depth,
+                r.is_group_header,
+                r.child_count,
+                r.memory_bytes,
+            )
+        })
+        .collect();
+    assert_eq!(searched_leader_rows, vec![(200, 0, false, 0, 100 * mib)]);
+
+    // Searching by app name ("QQ") shows the group header and all 5 matching members at depth 1.
+    cfg.search_query = "QQ".to_owned();
+    let searched_app = engine.project_processes(&cfg, &cold, 6);
+    let searched_app_rows: Vec<(u32, u16, bool)> = searched_app
+        .rows
+        .iter()
+        .filter(|r| r.kind == ProcessRowKind::Process)
+        .map(|r| (r.key.pid, r.depth, r.is_group_header))
+        .collect();
+    assert_eq!(searched_app_rows.len(), 6);
+    assert_eq!(searched_app_rows[0], (200, 0, true));
+    assert_eq!(searched_app.rows[1].child_count, 5);
+    assert!(searched_app.rows[1].is_expanded);
+    assert!(
+        searched_app_rows[1..]
+            .iter()
+            .all(|&(_, depth, is_hdr)| depth == 1 && !is_hdr)
+    );
+    assert!(searched_app_rows[1..].iter().any(|&(pid, _, _)| pid == 200));
 }
 
 #[test]
@@ -993,9 +1093,18 @@ fn windows_grouped_webview2_host_attribution_and_role_population() {
         }
     );
     assert_eq!(grouped.rows[1].key, ProcessKey::new(100, 10));
+    assert!(grouped.rows[1].is_group_header);
     assert_eq!(grouped.rows[1].child_count, 3);
     assert_eq!(grouped.rows[1].memory_bytes, 290 * 1024 * 1024);
-    assert_eq!(grouped.rows.len(), 4);
+    assert_eq!(grouped.rows.len(), 5);
+
+    let teams_leader_member = grouped
+        .rows
+        .iter()
+        .find(|r| r.key == ProcessKey::new(100, 10) && !r.is_group_header)
+        .expect("expanded Teams (3) must include leader Teams.exe at depth 1");
+    assert_eq!(teams_leader_member.depth, 1);
+    assert_eq!(teams_leader_member.memory_bytes, 150 * 1024 * 1024);
 
     let wv_renderer = grouped
         .rows
@@ -1041,6 +1150,107 @@ fn windows_grouped_webview2_host_attribution_and_role_population() {
             .webview2_role,
         Some(WebView2Role::Renderer)
     );
+}
+
+#[test]
+fn windows_grouped_deadband_preserves_header_metric_when_expanded() {
+    let mut engine = ProjectionEngine::with_platform(PlatformProfile::WINDOWS);
+    let mut scratch = ProcessSampleScratch::<()>::new();
+    let cold = ColdMetaCache::new();
+    let k_group_leader = ProcessKey::new(100, 10);
+    let k_other = ProcessKey::new(200, 10);
+
+    // 1s tick (10_000_000 ticks), 1 logical CPU => 10_000 ticks = 1 permille (0.1%).
+    let mut cpu_leader: u64 = 0;
+    let mut cpu_worker: u64 = 0;
+    let mut cpu_other: u64 = 0;
+    let mut ts: u64 = 100_000_000;
+
+    let mut ingest = |eng: &mut ProjectionEngine, d_leader: u64, d_worker: u64, d_other: u64| {
+        cpu_leader += d_leader * 10_000;
+        cpu_worker += d_worker * 10_000;
+        cpu_other += d_other * 10_000;
+        ts += 10_000_000;
+        scratch.clear();
+        scratch.perf.logical_cpu_count = 1;
+        make_detailed_sample(
+            &mut scratch,
+            100,
+            10,
+            0,
+            1,
+            "GroupedApp.exe",
+            ProcessCategory::App,
+            ProcessStatusFlags::empty(),
+            cpu_leader,
+            100 * 1024 * 1024,
+            0,
+        );
+        make_detailed_sample(
+            &mut scratch,
+            101,
+            20,
+            100,
+            1,
+            "GroupedApp.exe",
+            ProcessCategory::Background,
+            ProcessStatusFlags::empty(),
+            cpu_worker,
+            50 * 1024 * 1024,
+            0,
+        );
+        make_detailed_sample(
+            &mut scratch,
+            200,
+            10,
+            0,
+            1,
+            "OtherApp.exe",
+            ProcessCategory::App,
+            ProcessStatusFlags::empty(),
+            cpu_other,
+            100 * 1024 * 1024,
+            0,
+        );
+        eng.ingest_process_sample(Timestamp100Ns::new(ts), &scratch, 1);
+    };
+
+    // Baseline tick.
+    ingest(&mut engine, 0, 0, 0);
+
+    let mut cfg = ViewProjectionConfig {
+        process_view_mode: ProcessViewMode::Grouped,
+        process_sort_column: ProcessSortColumn::Cpu,
+        process_sort_direction: SortDirection::Descending,
+        sort_deadband_enabled: true,
+        ..ViewProjectionConfig::default()
+    };
+    cfg.process_expanded.insert(k_group_leader);
+
+    // Tick 1: GroupedApp total = 100 permille (leader 10 + worker 90), OtherApp = 99 permille.
+    // GroupedApp header MUST lead OtherApp even while expanded!
+    ingest(&mut engine, 10, 90, 99);
+    let s1 = engine.project_processes(&cfg, &cold, 1);
+    let top_level_1: Vec<ProcessKey> = s1
+        .rows
+        .iter()
+        .filter(|r| r.kind == ProcessRowKind::Process && r.depth == 0)
+        .map(|r| r.key)
+        .collect();
+    assert_eq!(top_level_1, vec![k_group_leader, k_other]);
+
+    // Tick 2: GroupedApp dips by 1 permille (< 2 permille CPU deadband) to 99 (leader 9 + worker 90),
+    // while OtherApp stays at 99. Because deadband preserved the header's sticky 100 permille
+    // (and did NOT let the expanded leader member row overwrite it with 10), GroupedApp stays ahead.
+    ingest(&mut engine, 9, 90, 99);
+    let s2 = engine.project_processes(&cfg, &cold, 2);
+    let top_level_2: Vec<ProcessKey> = s2
+        .rows
+        .iter()
+        .filter(|r| r.kind == ProcessRowKind::Process && r.depth == 0)
+        .map(|r| r.key)
+        .collect();
+    assert_eq!(top_level_2, vec![k_group_leader, k_other]);
 }
 
 #[test]

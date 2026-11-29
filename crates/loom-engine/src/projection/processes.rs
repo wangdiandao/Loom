@@ -113,7 +113,9 @@ impl ProjectionEngine {
                 } else {
                     live
                 };
-                self.next_deadband_scratch.insert(row.key, (rank, sticky));
+                self.next_deadband_scratch
+                    .entry(row.key)
+                    .or_insert((rank, sticky));
                 rank += 1;
             }
             std::mem::swap(
@@ -508,6 +510,7 @@ pub(super) fn build_process_row_from_parts(
         depth,
         has_children,
         is_expanded,
+        is_group_header: false,
         child_count,
         name: Arc::clone(&proc.name),
         display_name,
@@ -564,6 +567,7 @@ pub(super) fn build_aggregated_process_row_from_parts(
         is_expanded,
         child_count,
     );
+    row.is_group_header = has_children;
     row.status = agg.status;
     row.cpu_permille = agg.cpu_permille;
     row.memory_bytes = agg.memory_bytes;
@@ -666,6 +670,7 @@ pub(super) fn section_header_row(category: ProcessCategory, count: usize) -> Pro
         depth: 0,
         has_children: false,
         is_expanded: true,
+        is_group_header: false,
         child_count: count as u32,
         name: Arc::clone(&section_name),
         display_name: section_name,

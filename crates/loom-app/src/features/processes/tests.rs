@@ -88,7 +88,7 @@ impl TableDelegate for LiveMetricDelegate {
             pid: row_ix as u32,
             create_time_100ns: 1,
         };
-        build_process_row_div(Some((kind, key)), row_ix, section_bg)
+        build_process_row_div(Some((kind, key, false)), row_ix, section_bg)
     }
 
     fn render_td(
@@ -309,6 +309,7 @@ fn processes_view_hover_freeze_ime_search_copy_export_and_diagnostics(cx: &mut T
                 depth: 0,
                 has_children: false,
                 is_expanded: false,
+                is_group_header: false,
                 child_count: 0,
                 name: Arc::from(""),
                 display_name: Arc::from(""),
@@ -338,6 +339,7 @@ fn processes_view_hover_freeze_ime_search_copy_export_and_diagnostics(cx: &mut T
                 depth: 0,
                 has_children: false,
                 is_expanded: false,
+                is_group_header: false,
                 child_count: 0,
                 name: Arc::from("msedgewebview2.exe"),
                 display_name: Arc::from("Microsoft Edge WebView2"),
@@ -372,6 +374,7 @@ fn processes_view_hover_freeze_ime_search_copy_export_and_diagnostics(cx: &mut T
                 depth: 0,
                 has_children: false,
                 is_expanded: false,
+                is_group_header: false,
                 child_count: 0,
                 name: Arc::from("explorer.exe"),
                 display_name: Arc::from("Windows Explorer"),
@@ -510,6 +513,7 @@ fn processes_viewport_fingerprint_detects_visible_changes_and_ignores_offscreen_
         depth: 0,
         has_children: false,
         is_expanded: false,
+        is_group_header: false,
         child_count: 0,
         name: Arc::from(format!("worker-{i}.exe")),
         display_name: Arc::from(format!("Worker {i}")),
@@ -694,6 +698,7 @@ fn processes_view_right_click_column_coord_long_cmdline_cap_and_viewport_dirty_s
                 depth: 0,
                 has_children: false,
                 is_expanded: false,
+                is_group_header: false,
                 child_count: 0,
                 name: Arc::from(format!("proc-{i}.exe")),
                 display_name: Arc::from(format!("Process {i}")),
@@ -917,4 +922,277 @@ fn processes_view_right_click_column_coord_long_cmdline_cap_and_viewport_dirty_s
     assert!(tel.viewport_fp_skips >= 1);
 
     coordinator_for_shutdown.shutdown();
+}
+
+#[gpui_kit::test]
+fn processes_view_expanded_group_header_and_leader_render_and_anchor_independently(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::Arc;
+
+    use loom_config::{AppSettings, ConfigStore};
+    use loom_engine::EngineCoordinator;
+    use loom_pal::{NativeBackend, PlatformBackend as _};
+    use loom_types::{
+        LeakKind, LeakWarning, ProcessRowProjection, ProcessStatusFlags, ProcessTableSlice,
+    };
+
+    use crate::bridge::UiStore;
+    use crate::shell::ShellHandle;
+
+    cx.update(gpui_kit::init);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_store = ConfigStore::new(dir.path().join("settings.toml"));
+    let backend = NativeBackend::initialize().expect("native backend");
+    let coordinator =
+        Arc::new(EngineCoordinator::new(backend, AppSettings::default()).expect("coordinator"));
+    let coordinator_for_shutdown = Arc::clone(&coordinator);
+
+    let store = cx.new(|cx| UiStore::new(coordinator, config_store, AppSettings::default(), cx));
+    let shell = ShellHandle::new(|_, _, _| {});
+
+    let store_for_window = store.clone();
+    let window = cx.update(|cx| {
+        cx.open_window(Default::default(), move |window, cx| {
+            let view = cx.new(|cx| ProcessesView::new(store_for_window, shell, window, cx));
+            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
+        })
+        .expect("open window")
+    });
+    cx.simulate_window_resize(window.into(), size(px(1200.), px(720.)));
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let view = window
+        .read_with(&vcx, |root, _| {
+            root.view()
+                .clone()
+                .downcast::<ProcessesView>()
+                .expect("root wraps ProcessesView")
+        })
+        .expect("read root");
+    let table = view.read_with(&vcx, |v, _| v.table.clone());
+
+    coordinator_for_shutdown.shutdown();
+    vcx.run_until_parked();
+
+    let platform = store.read_with(&vcx, |s, _| s.snapshot().platform);
+    let mib = 1024 * 1024;
+    let leader_key = ProcessKey::new(200, 100_000);
+    let make_row = |key: ProcessKey,
+                    depth: u16,
+                    has_children: bool,
+                    is_expanded: bool,
+                    is_group_header: bool,
+                    child_count: u32,
+                    cpu_permille: u16,
+                    memory_bytes: u64,
+                    status: ProcessStatusFlags,
+                    leak: bool| ProcessRowProjection {
+        kind: ProcessRowKind::Process,
+        key,
+        depth,
+        has_children,
+        is_expanded,
+        is_group_header,
+        child_count,
+        name: Arc::from("QQ.exe"),
+        display_name: Arc::from("QQ"),
+        window_title: None,
+        publisher: Some(Arc::from("Tencent")),
+        exe_path: Some(Arc::from(r"C:\QQ\QQ.exe")),
+        command_line: Some(Arc::from(r#""C:\QQ\QQ.exe" --flag"#)),
+        icon: None,
+        category: ProcessCategory::App,
+        status,
+        cpu_permille,
+        memory_bytes,
+        memory_permille: (memory_bytes / (20 * mib)) as u16,
+        disk_bytes_per_sec: if is_group_header {
+            2_000_000
+        } else {
+            1_000_000
+        },
+        disk_permille: 10,
+        net_bytes_per_sec: 0,
+        net_permille: 0,
+        gpu_util_permille: 0,
+        gpu_dedicated_bytes: 0,
+        parent_key: None,
+        leak_warning: leak.then(|| LeakWarning {
+            kind: LeakKind::Handles,
+            summary: Arc::from("Handles grew monotonically"),
+            current_value: 2000,
+            baseline_value: 1000,
+        }),
+        webview2_role: None,
+    };
+
+    let section_header = ProcessRowProjection {
+        kind: ProcessRowKind::SectionHeader {
+            category: ProcessCategory::App,
+            count: 1,
+        },
+        key: ProcessKey::default(),
+        depth: 0,
+        has_children: false,
+        is_expanded: true,
+        is_group_header: false,
+        child_count: 1,
+        name: Arc::from("Apps"),
+        display_name: Arc::from("Apps"),
+        window_title: None,
+        publisher: None,
+        exe_path: None,
+        command_line: None,
+        icon: None,
+        category: ProcessCategory::App,
+        status: ProcessStatusFlags::empty(),
+        cpu_permille: 0,
+        memory_bytes: 0,
+        memory_permille: 0,
+        disk_bytes_per_sec: 0,
+        disk_permille: 0,
+        net_bytes_per_sec: 0,
+        net_permille: 0,
+        gpu_util_permille: 0,
+        gpu_dedicated_bytes: 0,
+        parent_key: None,
+        leak_warning: None,
+        webview2_role: None,
+    };
+
+    let expanded_slice = Arc::new(ProcessTableSlice {
+        revision: 10,
+        rows: vec![
+            section_header.clone(),
+            // Row 1: synthetic group header QQ (3), sharing leader_key with row 2!
+            make_row(
+                leader_key,
+                0,
+                true,
+                true,
+                true,
+                3,
+                150,
+                300 * mib,
+                ProcessStatusFlags::EFFICIENCY_MODE,
+                true,
+            ),
+            // Row 2: expanded leader member row (same ProcessKey, is_group_header = false).
+            make_row(
+                leader_key,
+                1,
+                false,
+                false,
+                false,
+                0,
+                50,
+                100 * mib,
+                ProcessStatusFlags::EFFICIENCY_MODE,
+                true,
+            ),
+            // Rows 3-4: remaining 2 members.
+            make_row(
+                ProcessKey::new(201, 100_010),
+                1,
+                false,
+                false,
+                false,
+                0,
+                50,
+                100 * mib,
+                ProcessStatusFlags::empty(),
+                false,
+            ),
+            make_row(
+                ProcessKey::new(202, 100_020),
+                1,
+                false,
+                false,
+                false,
+                0,
+                50,
+                100 * mib,
+                ProcessStatusFlags::empty(),
+                false,
+            ),
+        ],
+        ..Default::default()
+    });
+
+    // 1. Rendering an expanded group header + its leader member row (both carrying status badges
+    //    and leak warnings) must succeed with zero duplicate GPUI element IDs.
+    view.update(&mut vcx, |this, cx| {
+        this.commit_snapshot(10, Arc::clone(&expanded_slice), platform, cx);
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // 2. Selecting the group header (row 1) vs the expanded leader member (row 2) tracks
+    //    `selected_is_group_header` and formats distinct summaries independently.
+    table.update(&mut vcx, |t, cx| t.set_selected_row(1, cx));
+    vcx.run_until_parked();
+    assert!(table.read_with(&vcx, |t, _| t.delegate().selected_is_group_header));
+    let header_summary = table
+        .read_with(&vcx, |t, _| t.delegate().selected_copy_summary())
+        .expect("header summary");
+    assert!(header_summary.contains("300.0 MB"));
+
+    table.update(&mut vcx, |t, cx| t.set_selected_row(2, cx));
+    vcx.run_until_parked();
+    assert!(!table.read_with(&vcx, |t, _| t.delegate().selected_is_group_header));
+    let leader_summary = table
+        .read_with(&vcx, |t, _| t.delegate().selected_copy_summary())
+        .expect("leader summary");
+    assert!(leader_summary.contains("100.0 MB"));
+
+    // 3. Reordering expanded children keeps selection anchored on the leader member row
+    //    (not jumping onto the group header sharing `leader_key`).
+    let reordered_expanded = Arc::new(ProcessTableSlice {
+        revision: 11,
+        rows: vec![
+            section_header.clone(),
+            expanded_slice.rows[1].clone(),
+            expanded_slice.rows[3].clone(),
+            expanded_slice.rows[4].clone(),
+            expanded_slice.rows[2].clone(), // leader member moved to row 4
+        ],
+        ..Default::default()
+    });
+    view.update(&mut vcx, |this, cx| {
+        this.commit_snapshot(11, reordered_expanded, platform, cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(table.read_with(&vcx, |t, _| t.selected_row()), Some(4));
+    assert!(!table.read_with(&vcx, |t, _| t.delegate().selected_is_group_header));
+
+    // 4. Collapsing the group while the leader member row was selected cleanly re-anchors
+    //    onto the collapsed group header (row 1) and updates `selected_is_group_header = true`.
+    let collapsed_slice = Arc::new(ProcessTableSlice {
+        revision: 12,
+        rows: vec![
+            section_header,
+            make_row(
+                leader_key,
+                0,
+                true,
+                false,
+                true,
+                3,
+                150,
+                300 * mib,
+                ProcessStatusFlags::EFFICIENCY_MODE,
+                true,
+            ),
+        ],
+        ..Default::default()
+    });
+    view.update(&mut vcx, |this, cx| {
+        this.commit_snapshot(12, collapsed_slice, platform, cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(table.read_with(&vcx, |t, _| t.selected_row()), Some(1));
+    assert!(table.read_with(&vcx, |t, _| t.delegate().selected_is_group_header));
 }

@@ -150,6 +150,7 @@ mod tests {
                     depth: 0,
                     has_children: false,
                     is_expanded: false,
+                    is_group_header: false,
                     child_count: 0,
                     name: Arc::from("secret_app.exe"),
                     display_name: Arc::from("Secret Internal App"),
