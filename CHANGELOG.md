@@ -115,6 +115,10 @@ See [versioning and releases](docs/release.md) for the version progression polic
 - Refined `en-US` and `zh-CN` localization parity (`507` keys 1:1 synced): disambiguated `perf.mem_free` (`空闲`) from `perf.mem_available` (`可用`) in `zh-CN`, tightened destructive confirmation copy across **Users** and **App History**, and standardized Unicode ellipses (`…`) in loading states.
 - Added backward-compatible `#[serde(default)]` v1 optional preferences to `loom-config` (`AppSettings::{accent_color, webview2_host_grouping, show_leak_warnings, leak_ignored_paths, hide_windows_system_processes}`) and `AccentColorPreference` (`"System"` / `"#RRGGBB"`) in `loom-types` while keeping `CONFIG_CONTRACT_VERSION = "1.0"` and `CURRENT_SCHEMA_VERSION = 1` intact.
 
+### Fixed
+
+- Fixed cold-start missing process icons on Windows (`loom-pal-windows::slow_prober::icon`): serialized `SHGetFileInfoW` calls across slow-lane workers behind a narrow process-global mutex (`SHELL_ICON_LOCK`, released before GDI bitmap extraction and Lanczos3 resampling) to eliminate the `shell32.dll` System Image List initialization race, and added a local-file `ExtractIconExW` fallback with RAII `IconGuard` cleanup while preserving the UNC/network `SHGFI_USEFILEATTRIBUTES` bypass.
+
 ## 0.1.0 - 2026-11-27
 
 ### Engine & PAL

@@ -1,5 +1,7 @@
 use std::io::Cursor;
 use std::mem::{align_of, offset_of, size_of};
+use std::sync::Barrier;
+use std::time::Duration;
 
 use loom_types::ProcessArch;
 use windows_sys::Win32::System::Diagnostics::Debug::IMAGE_LOAD_CONFIG_DIRECTORY64;
@@ -11,13 +13,14 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_MACHINE_INFORMATION, ProcessMachineTypeInfo,
 };
 
+use super::icon::fetch_extract_icon_ex;
 use super::pe_arch::{
     CHPE_METADATA_POINTER_OFFSET, MAX_PE_SECTIONS, MIN_LOAD_CONFIG_SIZE_FOR_CHPE, PeImageArchInfo,
     parse_pe_arch_info,
 };
 use super::process_meta::{Wow64Process2Info, classify_process_arch};
 use super::*;
-use crate::handle::OwnedHandle;
+use crate::handle::{OwnedHandle, to_wide_null};
 
 #[test]
 fn network_path_detection_handles_unc_extended_and_local_paths() {
@@ -485,4 +488,98 @@ fn query_process_arch_live_current_process_and_pe_cache_and_network_bypass() {
         None
     );
     assert_eq!(prober.pe_arch_cache.read().len(), 1);
+}
+
+#[test]
+fn concurrent_probe_exe_asset_serializes_shell_icon_extraction() {
+    let current_exe = std::env::current_exe()
+        .expect("current test executable path must resolve")
+        .to_string_lossy()
+        .into_owned();
+    let targets = [
+        r"C:\Windows\System32\cmd.exe".to_owned(),
+        r"C:\Windows\System32\notepad.exe".to_owned(),
+        r"C:\Windows\explorer.exe".to_owned(),
+        current_exe,
+    ];
+
+    let prober = WindowsSlowProber::with_circuit_breaker(CircuitBreaker::with_config(
+        Duration::from_secs(10),
+        Duration::from_secs(1),
+    ));
+    let barrier = Barrier::new(2);
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(2);
+        for worker_idx in 0..2usize {
+            let prober = &prober;
+            let barrier = &barrier;
+            let targets = &targets;
+            handles.push(scope.spawn(move || {
+                // Pass 1: both threads probe the same executable simultaneously.
+                // Pass 2: staggered order so both threads race on distinct executables.
+                for pass in 0..2usize {
+                    for step in 0..targets.len() {
+                        let idx = if pass == 0 {
+                            step
+                        } else {
+                            (step + worker_idx) % targets.len()
+                        };
+                        let path = &targets[idx];
+                        barrier.wait();
+                        let asset = prober.probe_exe_asset(path).unwrap_or_else(|err| {
+                            panic!(
+                                "worker {worker_idx} pass {pass} probe_exe_asset({path}) failed: {err}"
+                            )
+                        });
+                        let icon = asset.icon.as_ref().unwrap_or_else(|| {
+                            panic!(
+                                "worker {worker_idx} pass {pass} expected icon for {path}, got None"
+                            )
+                        });
+                        assert!(icon.width > 0 && icon.height > 0);
+                        assert_eq!(
+                            icon.rgba.len(),
+                            usize::from(icon.width) * usize::from(icon.height) * 4
+                        );
+                        assert!(
+                            icon.rgba.iter().any(|&b| b != 0),
+                            "worker {worker_idx} pass {pass} expected non-empty icon pixels for {path}"
+                        );
+                    }
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle
+                .join()
+                .expect("concurrent icon probe worker panicked");
+        }
+    });
+}
+
+#[test]
+fn extract_icon_ex_fallback_returns_rgba_for_local_exe_and_none_for_missing() {
+    for path in [
+        r"C:\Windows\explorer.exe",
+        r"C:\Windows\System32\notepad.exe",
+    ] {
+        let wide = to_wide_null(path);
+        for small in [true, false] {
+            let (w, h, rgba) = fetch_extract_icon_ex(&wide, small).unwrap_or_else(|| {
+                panic!("ExtractIconExW fallback should extract icon for {path} (small={small})")
+            });
+            assert!(w > 0 && h > 0);
+            assert_eq!(rgba.len(), w * h * 4);
+            assert!(
+                rgba.iter().any(|&b| b != 0),
+                "expected non-empty RGBA pixels for {path} (small={small})"
+            );
+        }
+    }
+
+    let missing = to_wide_null(r"C:\Windows\System32\__loom_missing_icon_target_103__.exe");
+    assert!(fetch_extract_icon_ex(&missing, true).is_none());
+    assert!(fetch_extract_icon_ex(&missing, false).is_none());
 }
