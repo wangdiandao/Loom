@@ -239,6 +239,36 @@ pub mod admin {
     }
 }
 
+/// Cross-platform static facade for native unhandled crash diagnostics.
+///
+/// On Windows, delegates directly to `loom_pal_windows::crash::install_native_crash_handler`
+/// without exposing `#[cfg(windows)]` branches in upper crates. On other platforms, acts as
+/// a zero-overhead no-op.
+pub mod crash {
+    use std::path::Path;
+
+    use crate::PalError;
+
+    /// Installs the process-wide native unhandled crash diagnostics handler.
+    ///
+    /// Performs zero disk I/O at installation time and is idempotent across repeated calls.
+    #[inline]
+    pub fn install_native_crash_handler(
+        crash_dir: &Path,
+        app_version: &'static str,
+    ) -> Result<(), PalError> {
+        #[cfg(windows)]
+        {
+            loom_pal_windows::crash::install_native_crash_handler(crash_dir, app_version)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (crash_dir, app_version);
+            Ok(())
+        }
+    }
+}
+
 /// Callback invoked when a duplicate instance forwards activation CLI arguments to the primary.
 pub type ActivationCallback = Arc<dyn Fn(Vec<String>) + Send + Sync + 'static>;
 
@@ -466,5 +496,20 @@ mod tests {
         assert_eq!(controller.active_hotkey(), None);
         controller.clear();
         assert_eq!(controller.active_hotkey(), None);
+    }
+
+    #[test]
+    fn crash_handler_facade_installs_with_zero_disk_io_and_is_idempotent() {
+        let dir =
+            std::env::temp_dir().join(format!("loom-pal-crash-facade-test-{}", std::process::id()));
+        let nested = dir.join("crashes");
+        crash::install_native_crash_handler(&nested, "0.1.0")
+            .expect("first crash handler install succeeds");
+        assert!(
+            !nested.exists(),
+            "installing crash handler must not create directories on disk"
+        );
+        crash::install_native_crash_handler(&nested, "0.1.0")
+            .expect("repeated crash handler install is idempotent");
     }
 }

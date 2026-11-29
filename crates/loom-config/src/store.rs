@@ -27,6 +27,21 @@ pub fn default_config_path() -> PathBuf {
     std::env::temp_dir().join("Loom").join(CONFIG_FILE_NAME)
 }
 
+/// Returns the default platform-specific directory for native crash diagnostic records.
+///
+/// Uses [`ProjectDirs::from`] with the same `"io"` / `"loom"` / `"Loom"` identity as
+/// [`default_config_path`], placing crash artifacts under `<data_local_dir>/crashes`
+/// (falling back to `<temp_dir>/Loom/crashes` if the OS local data directory cannot be
+/// resolved). Performs no filesystem I/O.
+#[must_use]
+pub fn default_crash_dir() -> PathBuf {
+    if let Some(project_dirs) = ProjectDirs::from("io", "loom", "Loom") {
+        return project_dirs.data_local_dir().join("crashes");
+    }
+
+    std::env::temp_dir().join("Loom").join("crashes")
+}
+
 /// Fast, atomic file-backed store for [`AppSettings`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigStore {

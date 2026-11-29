@@ -41,6 +41,10 @@ fn main() {
         .try_init();
     startup_trace::mark("tracing_init");
 
-    // 4. Execute the progressive startup pipeline.
+    // 4. Install the zero-allocation native crash diagnostics handler (zero startup disk I/O).
+    let crash_dir = loom_config::default_crash_dir();
+    let _ = loom_pal::crash::install_native_crash_handler(&crash_dir, env!("CARGO_PKG_VERSION"));
+
+    // 5. Execute the progressive startup pipeline.
     bootstrap::run(args, raw_args);
 }
