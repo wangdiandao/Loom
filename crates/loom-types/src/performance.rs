@@ -408,6 +408,10 @@ pub struct PerformanceSlice {
     pub per_core_permille: Vec<u16>,
     /// 60-point per-logical-CPU utilization histories (populated when `PerCoreCpu` lease is held).
     pub per_core_history: Vec<HistoryRing<60>>,
+    /// Latest per-logical-CPU kernel-mode utilization in permille (populated when `PerCoreCpu` lease is held).
+    pub per_core_kernel_permille: Vec<u16>,
+    /// 60-point per-logical-CPU kernel-mode utilization histories (populated when `PerCoreCpu` lease is held).
+    pub per_core_kernel_history: Vec<HistoryRing<60>>,
     /// Static CPU brand, topology, virtualization, and cache metadata.
     pub cpu_info: CpuStaticInfo,
     /// Static SMBIOS physical RAM metadata.

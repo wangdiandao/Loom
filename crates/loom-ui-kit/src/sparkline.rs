@@ -3,11 +3,13 @@
 use gpui_kit::component::chart::AreaChart;
 use gpui_kit::component::{StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    Div, Hsla, InteractiveElement as _, ParentElement as _, Role, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, div, linear_color_stop, linear_gradient, px,
+    AnyElement, Div, Hsla, InteractiveElement as _, IntoElement as _, ParentElement as _, Role,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, div, linear_color_stop,
+    linear_gradient, px,
 };
 
 use crate::format::format_u32_shared;
+use crate::smooth_chart::{SmoothAreaPlot, SmoothPlotSeries};
 use crate::theme::LoomSemanticColors;
 
 /// Sentinel permille value (`u16::MAX`) indicating a missing, paused, or
@@ -274,6 +276,17 @@ pub struct SparklineCardProps {
 ///
 /// Returns a [`Stateful<Div>`] so callers can chain `.on_click(...)` directly.
 pub fn sparkline_card(props: SparklineCardProps, colors: &LoomSemanticColors) -> Stateful<Div> {
+    sparkline_card_with_smooth_window(props, None, colors)
+}
+
+/// Renders a selectable Flexbox card containing either a classic linear [`AreaChart`]
+/// (`smooth_window == None`) or an Argus-inspired [`SmoothAreaPlot`] sliding over
+/// `smooth_window = Some((view_left, view_right))`.
+pub fn sparkline_card_with_smooth_window(
+    props: SparklineCardProps,
+    smooth_window: Option<(f32, f32)>,
+    colors: &LoomSemanticColors,
+) -> Stateful<Div> {
     let chart_id = SharedString::from(format!("{}-chart", props.id));
     let y_max = if props.y_max.is_finite() && props.y_max > 0.0 {
         props.y_max
@@ -281,24 +294,39 @@ pub fn sparkline_card(props: SparklineCardProps, colors: &LoomSemanticColors) ->
         100.0
     };
 
-    let chart = AreaChart::new(props.points)
-        .id(chart_id)
-        .x(|point: &SparklinePoint| format_u32_shared(point.index as u32))
-        .y(|point: &SparklinePoint| point.value)
-        .linear()
-        .stroke(props.accent_color)
-        .fill(linear_gradient(
-            0.0,
-            linear_color_stop(props.accent_color.opacity(0.35), 1.0),
-            linear_color_stop(props.accent_color.opacity(0.05), 0.0),
-        ))
-        .y_domain(0.0, y_max)
-        .y_padding(2.0, 0.0)
-        .x_axis(false)
-        .y_axis(false)
-        .grid(false)
-        .interactive(false)
-        .appear(false);
+    let chart: AnyElement = if let Some((view_left, view_right)) = smooth_window {
+        let values: Vec<Option<f32>> = props.points.iter().map(|p| Some(p.value)).collect();
+        let series =
+            SmoothPlotSeries::new(props.title.clone(), &values, props.accent_color, 0.35, 0.05);
+        SmoothAreaPlot::new(chart_id, vec![series])
+            .view_window(view_left, view_right)
+            .y_max(y_max)
+            .y_padding_top(2.0)
+            .stroke_width(1.25)
+            .grid(false)
+            .interactive(false)
+            .into_any_element()
+    } else {
+        AreaChart::new(props.points)
+            .id(chart_id)
+            .x(|point: &SparklinePoint| format_u32_shared(point.index as u32))
+            .y(|point: &SparklinePoint| point.value)
+            .linear()
+            .stroke(props.accent_color)
+            .fill(linear_gradient(
+                0.0,
+                linear_color_stop(props.accent_color.opacity(0.35), 1.0),
+                linear_color_stop(props.accent_color.opacity(0.05), 0.0),
+            ))
+            .y_domain(0.0, y_max)
+            .y_padding(2.0, 0.0)
+            .x_axis(false)
+            .y_axis(false)
+            .grid(false)
+            .interactive(false)
+            .appear(false)
+            .into_any_element()
+    };
 
     let (bg, border) = if props.selected {
         (colors.card_selected_bg, colors.card_selected_border)

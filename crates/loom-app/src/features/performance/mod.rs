@@ -18,6 +18,7 @@ mod summary;
 mod tests;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
@@ -28,16 +29,17 @@ use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px,
 };
-use loom_types::{LanguagePreference, MonitorDomain, PerformanceSlice};
+use loom_types::{LanguagePreference, MonitorDomain, PerformanceChartMode, PerformanceSlice};
 use loom_ui_kit::LoomSemanticColors;
 
 use crate::bridge::{ScopedMonitorLease, UiStore, UiStoreEvent};
 use crate::i18n;
 
 use cache::PerformanceSeriesCache;
+use charts::ChartRenderStyle;
 use gpu::{GpuEngineOption, GpuPaneCountOption};
 use state::{
-    CpuGraphMode, MAX_GPU_ENGINE_PANES, PerformanceViewState, SelectedDevice,
+    CpuGraphMode, MAX_GPU_ENGINE_PANES, PerformanceViewState, SelectedDevice, SmoothScrollClock,
     effective_gpu_engine_count, max_gpu_engine_panes,
 };
 use summary::format_performance_summary;
@@ -49,6 +51,8 @@ pub(crate) struct PerformanceView {
     per_core_lease: Option<ScopedMonitorLease>,
     state: PerformanceViewState,
     series_cache: PerformanceSeriesCache,
+    smooth_clock: SmoothScrollClock,
+    last_chart_mode: PerformanceChartMode,
     last_perf_revision: u64,
     last_locale: LanguagePreference,
     gpu_pane_count_select: Entity<SelectState<Vec<GpuPaneCountOption>>>,
@@ -65,12 +69,13 @@ pub(crate) struct PerformanceView {
 impl PerformanceView {
     /// Creates a new [`PerformanceView`] and acquires its RAII `MonitorDomain::Performance` lease.
     pub(crate) fn new(store: Entity<UiStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (perf_lease, initial_perf_rev, initial_locale) = {
+        let (perf_lease, initial_perf_rev, initial_locale, initial_chart_mode) = {
             let s = store.read(cx);
             (
                 s.acquire_lease(MonitorDomain::Performance),
                 s.snapshot().revisions.performance,
                 s.settings().language,
+                s.settings().performance_chart_mode,
             )
         };
 
@@ -100,11 +105,20 @@ impl PerformanceView {
                     cx.notify();
                 }
                 UiStoreEvent::SettingsChanged => {
-                    let next_locale = store.read(cx).settings().language;
+                    let (next_locale, next_chart_mode) = {
+                        let s = store.read(cx).settings();
+                        (s.language, s.performance_chart_mode)
+                    };
                     if this.last_locale != next_locale {
                         this.last_locale = next_locale;
                         let perf = store.read(cx).snapshot().performance.clone();
                         this.sync_gpu_selects(&perf, window, cx);
+                    }
+                    if this.last_chart_mode != next_chart_mode {
+                        this.last_chart_mode = next_chart_mode;
+                        if next_chart_mode == PerformanceChartMode::Smooth {
+                            this.smooth_clock.sync_frame_anchor(Instant::now());
+                        }
                     }
                     cx.notify();
                 }
@@ -155,6 +169,8 @@ impl PerformanceView {
             per_core_lease: None,
             state: PerformanceViewState::default(),
             series_cache: PerformanceSeriesCache::default(),
+            smooth_clock: SmoothScrollClock::default(),
+            last_chart_mode: initial_chart_mode,
             last_perf_revision: initial_perf_rev,
             last_locale: initial_locale,
             gpu_pane_count_select,
@@ -351,13 +367,17 @@ impl PerformanceView {
 
 impl Render for PerformanceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (perf_rev, perf, sidebar_collapsed) = {
+        let (perf_rev, perf, sidebar_collapsed, chart_mode, refresh_speed, temp_frozen) = {
             let store = self.store.read(cx);
             let snap = store.snapshot();
+            let settings = store.settings();
             (
                 snap.revisions.performance,
                 snap.performance.clone(),
-                store.settings().sidebar_collapsed,
+                settings.sidebar_collapsed,
+                settings.performance_chart_mode,
+                settings.refresh_speed,
+                store.is_temp_frozen(),
             )
         };
         let colors = LoomSemanticColors::from_theme(cx.theme());
@@ -366,12 +386,35 @@ impl Render for PerformanceView {
         // `revisions.performance` has actually advanced.
         self.series_cache.sync(perf_rev, &perf);
 
+        let now = Instant::now();
+        self.smooth_clock.on_snapshot(
+            perf.latest.timestamp,
+            refresh_speed.interval_ms(),
+            temp_frozen,
+            now,
+        );
+        let chart_style = match chart_mode {
+            PerformanceChartMode::Classic => ChartRenderStyle::Classic,
+            PerformanceChartMode::Smooth => {
+                let (view_left, view_right) =
+                    self.smooth_clock.advance_frame(now, perf.cpu_history.len());
+                if self.smooth_clock.is_moving() {
+                    window.request_animation_frame();
+                }
+                ChartRenderStyle::Smooth {
+                    view_left,
+                    view_right,
+                }
+            }
+        };
+
         // Gracefully resolve selected device in case hardware disappeared between ticks.
         let selected = self.state.selected_device.resolve(&perf);
 
         let left_sidebar = sidebar::render_device_sidebar(
             &perf,
             selected,
+            chart_style,
             &mut self.state,
             &self.series_cache,
             &colors,
@@ -389,19 +432,35 @@ impl Render for PerformanceView {
                 .compute_core_grid(perf.per_core_history.len(), avail_width, avail_height);
 
         let detail_content = match selected {
-            SelectedDevice::Memory => {
-                memory::render_memory_detail(&perf, &mut self.series_cache, &colors, cx)
-                    .into_any_element()
-            }
+            SelectedDevice::Memory => memory::render_memory_detail(
+                &perf,
+                chart_style,
+                &mut self.series_cache,
+                &colors,
+                cx,
+            )
+            .into_any_element(),
             SelectedDevice::Disk(index) if perf.disks.iter().any(|d| d.index == index) => {
                 let disk_slice = perf.disks.iter().find(|d| d.index == index).unwrap();
-                disk::render_disk_detail(disk_slice, &mut self.series_cache, &colors, cx)
-                    .into_any_element()
+                disk::render_disk_detail(
+                    disk_slice,
+                    chart_style,
+                    &mut self.series_cache,
+                    &colors,
+                    cx,
+                )
+                .into_any_element()
             }
             SelectedDevice::Network(luid) if perf.networks.iter().any(|n| n.luid == luid) => {
                 let net_slice = perf.networks.iter().find(|n| n.luid == luid).unwrap();
-                network::render_network_detail(net_slice, &mut self.series_cache, &colors, cx)
-                    .into_any_element()
+                network::render_network_detail(
+                    net_slice,
+                    chart_style,
+                    &mut self.series_cache,
+                    &colors,
+                    cx,
+                )
+                .into_any_element()
             }
             SelectedDevice::Gpu(luid) if perf.gpus.iter().any(|g| g.luid == luid) => {
                 let gpu_slice = perf.gpus.iter().find(|g| g.luid == luid).unwrap();
@@ -420,6 +479,7 @@ impl Render for PerformanceView {
                     engine_indices,
                     &self.gpu_pane_count_select,
                     &self.gpu_engine_selects,
+                    chart_style,
                     &mut self.series_cache,
                     &colors,
                     cx,
@@ -431,6 +491,7 @@ impl Render for PerformanceView {
                 self.state.cpu_graph_mode,
                 self.state.show_kernel_times,
                 core_grid_layout,
+                chart_style,
                 &mut self.series_cache,
                 &colors,
                 cx,

@@ -16,8 +16,9 @@ use loom_ui_kit::{
 use crate::features::performance::PerformanceView;
 use crate::features::performance::cache::PerformanceSeriesCache;
 use crate::features::performance::charts::{
-    MetricStat, SpecRow, build_percent_area_chart, chart_frame, copy_summary_menu_item,
-    device_header, metrics_two_column_panel, non_empty_arc_shared, opt_arc_str_or_fallback,
+    ChartRenderStyle, MetricStat, SpecRow, build_percent_area_chart, chart_frame,
+    copy_summary_menu_item, device_header, metrics_two_column_panel, non_empty_arc_shared,
+    opt_arc_str_or_fallback,
 };
 use crate::features::performance::state::MAX_GPU_ENGINE_PANES;
 use crate::i18n;
@@ -69,6 +70,7 @@ pub(crate) fn render_gpu_detail(
     engine_indices: [usize; MAX_GPU_ENGINE_PANES],
     pane_count_select: &Entity<SelectState<Vec<GpuPaneCountOption>>>,
     engine_selects: &[Entity<SelectState<Vec<GpuEngineOption>>>; MAX_GPU_ENGINE_PANES],
+    chart_style: ChartRenderStyle,
     cache: &mut PerformanceSeriesCache,
     colors: &LoomSemanticColors,
     cx: &mut Context<PerformanceView>,
@@ -111,6 +113,7 @@ pub(crate) fn render_gpu_detail(
                 i18n::tr("perf.gpu_utilization"),
                 colors.chart_gpu,
                 true,
+                chart_style,
             );
             chart_frame(
                 i18n::tr("perf.gpu_utilization"),
@@ -123,14 +126,22 @@ pub(crate) fn render_gpu_detail(
             )
             .into_any_element()
         } else if effective_count == 1 {
-            render_gpu_single_engine(gpu, engine_indices[0], &engine_selects[0], cache, colors)
-                .into_any_element()
+            render_gpu_single_engine(
+                gpu,
+                engine_indices[0],
+                &engine_selects[0],
+                chart_style,
+                cache,
+                colors,
+            )
+            .into_any_element()
         } else {
             render_gpu_engine_grid(
                 gpu,
                 effective_count,
                 engine_indices,
                 engine_selects,
+                chart_style,
                 cache,
                 colors,
             )
@@ -157,6 +168,7 @@ pub(crate) fn render_gpu_detail(
         ded_title.clone(),
         colors.chart_gpu,
         true,
+        chart_style,
     );
     let shared_chart = build_percent_area_chart(
         SharedString::from(format!("perf-gpu-shared-mem-{}", gpu.luid)),
@@ -164,6 +176,7 @@ pub(crate) fn render_gpu_detail(
         shared_title.clone(),
         colors.chart_gpu_shared,
         true,
+        chart_style,
     );
 
     let vram_row = h_flex()
@@ -298,6 +311,7 @@ fn render_gpu_engine_grid(
     pane_count: usize,
     engine_indices: [usize; MAX_GPU_ENGINE_PANES],
     engine_selects: &[Entity<SelectState<Vec<GpuEngineOption>>>; MAX_GPU_ENGINE_PANES],
+    chart_style: ChartRenderStyle,
     cache: &mut PerformanceSeriesCache,
     colors: &LoomSemanticColors,
 ) -> impl IntoElement {
@@ -316,6 +330,7 @@ fn render_gpu_engine_grid(
             SharedString::from(engine.name.as_ref().to_owned()),
             colors.chart_gpu,
             true,
+            chart_style,
         );
         let util_label =
             format_opt_percent_permille((!gpu.d3_asleep).then_some(engine.util_permille));
@@ -377,6 +392,7 @@ fn render_gpu_single_engine(
     gpu: &GpuAdapterSlice,
     single_index: usize,
     single_select: &Entity<SelectState<Vec<GpuEngineOption>>>,
+    chart_style: ChartRenderStyle,
     cache: &mut PerformanceSeriesCache,
     colors: &LoomSemanticColors,
 ) -> impl IntoElement {
@@ -390,6 +406,7 @@ fn render_gpu_single_engine(
         SharedString::from(engine.name.as_ref().to_owned()),
         colors.chart_gpu,
         true,
+        chart_style,
     );
     let util_label = format_opt_percent_permille((!gpu.d3_asleep).then_some(engine.util_permille));
 

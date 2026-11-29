@@ -14,15 +14,16 @@ use loom_ui_kit::{
 use crate::features::performance::PerformanceView;
 use crate::features::performance::cache::PerformanceSeriesCache;
 use crate::features::performance::charts::{
-    MetricStat, SpecRow, build_dual_throughput_area_chart, build_percent_area_chart, chart_frame,
-    copy_summary_menu_item, device_header, format_stepped_ceiling_label, legend_swatch,
-    metrics_two_column_panel, non_empty_arc_shared,
+    ChartRenderStyle, MetricStat, SpecRow, build_dual_throughput_area_chart,
+    build_percent_area_chart, chart_frame, copy_summary_menu_item, device_header,
+    format_stepped_ceiling_label, legend_swatch, metrics_two_column_panel, non_empty_arc_shared,
 };
 use crate::i18n;
 
 /// Renders the physical Disk (`Disk 0..N`) detail pane.
 pub(crate) fn render_disk_detail(
     disk: &DiskDeviceSlice,
+    chart_style: ChartRenderStyle,
     cache: &mut PerformanceSeriesCache,
     colors: &LoomSemanticColors,
     cx: &mut Context<PerformanceView>,
@@ -64,6 +65,7 @@ pub(crate) fn render_disk_detail(
         i18n::tr("perf.disk_active_time"),
         colors.chart_disk,
         true,
+        chart_style,
     );
 
     let transfer = cache.disk_transfer(disk);
@@ -83,6 +85,7 @@ pub(crate) fn render_disk_detail(
         write_label.clone(),
         colors.chart_disk_write,
         move |val| format_rate_bytes_per_sec((val.max(0.0) * divisor) as u64),
+        chart_style,
     );
     let transfer_legend = vec![
         legend_swatch(read_label, colors.chart_disk, colors).into_any_element(),

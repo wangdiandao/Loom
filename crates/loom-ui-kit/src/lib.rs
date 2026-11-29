@@ -14,6 +14,7 @@ pub mod icon;
 pub mod logic;
 pub mod memory_bar;
 pub mod row_cache;
+pub mod smooth_chart;
 pub mod sparkline;
 pub mod status_badge;
 pub mod theme;
@@ -44,9 +45,13 @@ pub use logic::{
 };
 pub use memory_bar::{MemoryBarLabels, MemoryBarSegments, memory_composition_bar};
 pub use row_cache::{DEFAULT_ROW_TEXT_CACHE_CAPACITY, RowTextCache};
+pub use smooth_chart::{
+    MonotoneRun, SmoothAreaPlot, SmoothPlotSeries, eval_monotone_runs, monotone_cubic_tangents,
+    split_monotone_runs,
+};
 pub use sparkline::{
     GapAwareSparklinePoint, PERMILLE_GAP_SENTINEL, SparklineCardProps, SparklinePoint,
-    sparkline_card,
+    sparkline_card, sparkline_card_with_smooth_window,
 };
 pub use status_badge::{
     ECO_LEAF_ICON_PATH, ECO_LEAF_SVG, StatusLabels, has_visible_status_badges, status_badges,

@@ -22,6 +22,9 @@ impl ProjectionEngine {
         for ring in &mut self.per_core_history {
             push_history_gap_if_needed(ring);
         }
+        for ring in &mut self.per_core_kernel_history {
+            push_history_gap_if_needed(ring);
+        }
         for disk in &mut self.disks {
             push_history_gap_if_needed(&mut disk.active_history);
             push_throughput_gap_if_needed(&mut disk.read_history);
@@ -47,6 +50,7 @@ impl ProjectionEngine {
         &mut self,
         full_sample: Option<SystemPerfSample>,
         per_core: Option<&[u16]>,
+        per_core_kernel: Option<&[u16]>,
     ) {
         if let Some(mut sample) = full_sample {
             if sample.timestamp == Timestamp100Ns::default() {
@@ -87,6 +91,25 @@ impl ProjectionEngine {
             }
             for (ring, &val) in self.per_core_history.iter_mut().zip(cores.iter()) {
                 ring.push(val);
+            }
+
+            self.per_core_kernel_permille.clear();
+            if self.per_core_kernel_history.len() != cores.len() {
+                self.per_core_kernel_history
+                    .resize_with(cores.len(), HistoryRing::new);
+            }
+            if let Some(kernels) = per_core_kernel
+                && kernels.len() == cores.len()
+            {
+                self.per_core_kernel_permille.extend_from_slice(kernels);
+                for (ring, &val) in self.per_core_kernel_history.iter_mut().zip(kernels.iter()) {
+                    ring.push(val);
+                }
+            } else {
+                self.per_core_kernel_permille.resize(cores.len(), 0);
+                for ring in &mut self.per_core_kernel_history {
+                    ring.push(0);
+                }
             }
         }
     }
@@ -292,6 +315,16 @@ impl ProjectionEngine {
             },
             per_core_history: if include_per_core {
                 self.per_core_history.clone()
+            } else {
+                Vec::new()
+            },
+            per_core_kernel_permille: if include_per_core {
+                self.per_core_kernel_permille.clone()
+            } else {
+                Vec::new()
+            },
+            per_core_kernel_history: if include_per_core {
+                self.per_core_kernel_history.clone()
             } else {
                 Vec::new()
             },

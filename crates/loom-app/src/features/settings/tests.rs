@@ -2,18 +2,18 @@
 
 use std::sync::Arc;
 
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext};
 use loom_config::{AppSettings, ConfigStore};
 use loom_engine::EngineCoordinator;
 use loom_pal::{NativeBackend, PlatformBackend};
 use loom_types::{
-    AccentColorPreference, AdminStartupStatus, TaskManagerReplacementState,
+    AccentColorPreference, AdminStartupStatus, PerformanceChartMode, TaskManagerReplacementState,
     TaskManagerReplacementStatus, ThemePreference,
 };
 use loom_ui_kit::hsla_to_rgb_u8;
 
-use crate::bridge::UiStore;
+use crate::bridge::{UiCommands, UiStore};
 
 use super::SettingsView;
 use super::options::{
@@ -108,6 +108,40 @@ fn admin_startup_and_taskmgr_presentations_handle_all_status_variants() {
     assert!(tm_revoked.show_restore);
     assert_eq!(tm_revoked.tone, StatusTone::Warning);
     assert!(tm_revoked.badge_label.is_some());
+
+    // Unprotected install path keeps switches interactive without inline warning copy;
+    // clicking to enable shows the protected-directory dialog instead.
+    let admin_unprotected = AdminStartupPresentation::from_status(
+        Some(&AdminStartupStatus {
+            supported: true,
+            eligible: true,
+            elevated: false,
+            enabled: false,
+            ready: false,
+            unprotected_path: true,
+            can_drop_elevation: false,
+            error: None,
+        }),
+        false,
+    );
+    assert!(!admin_unprotected.checked);
+    assert!(!admin_unprotected.switch_disabled);
+    assert!(admin_unprotected.description.is_none());
+
+    let tm_unprotected = TaskMgrReplacementPresentation::from_status(
+        Some(&TaskManagerReplacementStatus {
+            state: TaskManagerReplacementState::Disabled,
+            can_enable: false,
+            can_restore: false,
+            unprotected_path: true,
+            conflict_detail: None,
+            recovery_path: None,
+        }),
+        false,
+    );
+    assert!(!tm_unprotected.checked);
+    assert!(!tm_unprotected.switch_disabled);
+    assert!(tm_unprotected.description.is_none());
 }
 
 #[gpui_kit::test]
@@ -315,6 +349,104 @@ fn settings_view_accent_color_defaults_to_system_switches_live_and_persists(
         });
         assert_eq!(store.read(cx).settings().accent_color, violet);
     });
+
+    drop(settings_view);
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    coordinator.shutdown();
+}
+
+#[gpui_kit::test]
+fn settings_protected_dir_click_opens_dialog_and_chart_mode_persists(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+
+    let dir = tempfile::tempdir().expect("create temp settings dir");
+    let config_path = dir.path().join("settings.toml");
+    let config_store = ConfigStore::new(config_path.clone());
+    let settings = AppSettings::default();
+    assert_eq!(
+        settings.performance_chart_mode,
+        PerformanceChartMode::Classic
+    );
+
+    let backend = NativeBackend::initialize().expect("initialize native backend");
+    let coordinator =
+        Arc::new(EngineCoordinator::new(backend, settings.clone()).expect("start coordinator"));
+    let store = cx.new(|cx| UiStore::new(coordinator.clone(), config_store, settings, cx));
+
+    let mut settings_view_handle = None;
+    let window = cx.update(|cx| {
+        cx.open_window(Default::default(), |window, cx| {
+            let view = cx.new(|cx| SettingsView::new(store.clone(), window, cx));
+            settings_view_handle = Some(view.clone());
+            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
+        })
+        .expect("open protected-dir settings test window")
+    });
+    let settings_view = settings_view_handle.expect("SettingsView constructed");
+
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // Clicking either privileged switch ON when running from an unprotected path opens a dialog,
+    // does not enter busy state, and keeps the switch OFF.
+    vcx.update(|window, cx| {
+        settings_view.update(cx, |view, cx| {
+            view.admin_status = Some(AdminStartupStatus {
+                supported: true,
+                eligible: true,
+                elevated: false,
+                enabled: false,
+                ready: false,
+                unprotected_path: true,
+                can_drop_elevation: false,
+                error: None,
+            });
+            view.taskmgr_status = Some(TaskManagerReplacementStatus {
+                state: TaskManagerReplacementState::Disabled,
+                can_enable: false,
+                can_restore: false,
+                unprotected_path: true,
+                conflict_detail: None,
+                recovery_path: None,
+            });
+
+            view.set_admin_startup(true, window, cx);
+            assert!(!view.admin_busy);
+            assert!(!view.admin_status.as_ref().unwrap().enabled);
+        });
+        assert!(window.has_active_dialog(cx));
+        window.close_dialog(cx);
+        assert!(!window.has_active_dialog(cx));
+
+        settings_view.update(cx, |view, cx| {
+            view.set_task_manager_replacement(true, window, cx);
+            assert!(!view.taskmgr_busy);
+            assert_eq!(
+                view.taskmgr_status.as_ref().unwrap().state,
+                TaskManagerReplacementState::Disabled
+            );
+        });
+        assert!(window.has_active_dialog(cx));
+        window.close_dialog(cx);
+    });
+
+    // Switching Performance chart mode to Smooth persists and reloads cleanly.
+    vcx.update(|window, cx| {
+        UiCommands::set_performance_chart_mode(&store, PerformanceChartMode::Smooth, cx);
+        window.draw(cx).clear(cx);
+        assert_eq!(
+            store.read(cx).settings().performance_chart_mode,
+            PerformanceChartMode::Smooth
+        );
+    });
+    let reloaded = ConfigStore::new(config_path)
+        .load()
+        .expect("reload chart mode settings.toml");
+    assert_eq!(
+        reloaded.performance_chart_mode,
+        PerformanceChartMode::Smooth
+    );
 
     drop(settings_view);
     vcx.update(|window, _| window.remove_window());

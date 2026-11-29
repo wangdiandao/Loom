@@ -14,14 +14,16 @@ use loom_ui_kit::{
 use crate::features::performance::PerformanceView;
 use crate::features::performance::cache::PerformanceSeriesCache;
 use crate::features::performance::charts::{
-    MetricStat, SpecRow, build_percent_area_chart, chart_frame, copy_summary_menu_item,
-    device_header, legend_swatch, metrics_two_column_panel, opt_arc_str_or_fallback,
+    ChartRenderStyle, MetricStat, SpecRow, build_percent_area_chart, chart_frame,
+    copy_summary_menu_item, device_header, legend_swatch, metrics_two_column_panel,
+    opt_arc_str_or_fallback,
 };
 use crate::i18n;
 
 /// Renders the Memory hardware detail pane.
 pub(crate) fn render_memory_detail(
     perf: &PerformanceSlice,
+    chart_style: ChartRenderStyle,
     cache: &mut PerformanceSeriesCache,
     colors: &LoomSemanticColors,
     cx: &mut Context<PerformanceView>,
@@ -51,6 +53,7 @@ pub(crate) fn render_memory_detail(
         i18n::tr("perf.mem_usage_chart"),
         colors.chart_memory,
         true,
+        chart_style,
     );
 
     let (modified, standby, free) = if latest.mem_modified_bytes == 0

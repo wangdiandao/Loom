@@ -95,6 +95,8 @@ pub struct PerfSampleScratch {
     pub sample: SystemPerfSample,
     /// Latest per-logical-CPU utilization values in permille (`0..=1000`).
     pub per_core_permille: Vec<u16>,
+    /// Latest per-logical-CPU kernel-mode utilization values in permille (`0..=1000`).
+    pub per_core_kernel_permille: Vec<u16>,
     /// Latest per-network-adapter telemetry samples (Ethernet / Wi-Fi).
     pub networks: Vec<NetAdapterSample>,
     /// Latest per-GPU-adapter telemetry samples (`GPU 0..N`).
@@ -113,6 +115,7 @@ impl PerfSampleScratch {
     pub fn clear(&mut self) {
         self.sample = SystemPerfSample::default();
         self.per_core_permille.clear();
+        self.per_core_kernel_permille.clear();
         self.networks.clear();
         self.gpus.clear();
     }

@@ -15,10 +15,35 @@ use gpui_kit::{
     div, linear_color_stop, linear_gradient, px,
 };
 use loom_types::{HistoryRing, NetAdapterSlice, ThroughputRing};
-use loom_ui_kit::{LoomSemanticColors, SparklinePoint, UNAVAILABLE_LABEL};
+use loom_ui_kit::{
+    LoomSemanticColors, SmoothAreaPlot, SmoothPlotSeries, SparklinePoint, UNAVAILABLE_LABEL,
+};
 
 use crate::features::performance::PerformanceView;
 use crate::i18n;
+
+/// Visual rendering style for Performance page charts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ChartRenderStyle {
+    /// Classic discrete linear polyline stepping once per sample tick.
+    Classic,
+    /// Argus-inspired smooth monotone cubic Hermite curve gliding over `[view_left, view_right]`.
+    Smooth { view_left: f32, view_right: f32 },
+}
+
+impl ChartRenderStyle {
+    /// Returns the continuous `(view_left, view_right)` window when in Smooth mode, or `None` in Classic mode.
+    #[inline]
+    pub(crate) const fn smooth_window(self) -> Option<(f32, f32)> {
+        match self {
+            Self::Classic => None,
+            Self::Smooth {
+                view_left,
+                view_right,
+            } => Some((view_left, view_right)),
+        }
+    }
+}
 
 /// Fixed 60-sample horizontal window matching Windows Task Manager's 60-second history.
 pub(crate) const HISTORY_WINDOW: usize = 60;
@@ -357,17 +382,41 @@ pub(crate) fn dual_throughput_rings_to_points(
     points
 }
 
-/// Builds a 60-second single-series percentage (`0..100%`) [`AreaChart`].
+/// Builds a 60-second single-series percentage (`0..100%`) plot in either Classic (`AreaChart`)
+/// or Argus-inspired Smooth (`SmoothAreaPlot`) rendering mode.
 ///
-/// When all points are gaps (`None`), passes an empty dataset so the chart renders
-/// an honest empty grid instead of fabricating a flat `0%` baseline.
+/// When all points are gaps (`None`), renders an honest empty grid instead of fabricating a flat `0%` baseline.
 pub(crate) fn build_percent_area_chart(
     id: impl Into<SharedString>,
     points: Vec<SinglePoint>,
     series_name: impl Into<SharedString>,
     color: Hsla,
     interactive: bool,
-) -> AreaChart<SinglePoint, SharedString, f32> {
+    style: ChartRenderStyle,
+) -> AnyElement {
+    let id = id.into();
+    let series_name = series_name.into();
+    if let ChartRenderStyle::Smooth {
+        view_left,
+        view_right,
+    } = style
+    {
+        let values: Vec<Option<f32>> = points.iter().map(|p| p.value).collect();
+        let series = SmoothPlotSeries::new(series_name, &values, color, 0.32, 0.05);
+        return SmoothAreaPlot::new(id, vec![series])
+            .view_window(view_left, view_right)
+            .y_max(100.0)
+            .y_padding_top(2.0)
+            .grid(true)
+            .grid_divisions(5, 6)
+            .interactive(interactive)
+            .tooltip_title(|secs_ago| {
+                i18n::perf_time_offset_label(secs_ago.round() as usize).into()
+            })
+            .tooltip_value(|_series_ix, val| SharedString::from(format!("{val:.1}%")))
+            .into_any_element();
+    }
+
     let data = if points.iter().all(|p| p.value.is_none()) {
         Vec::new()
     } else {
@@ -375,7 +424,7 @@ pub(crate) fn build_percent_area_chart(
     };
 
     AreaChart::new(data)
-        .id(id.into())
+        .id(id)
         .x(|p: &SinglePoint| index_label(p.index))
         .y(|p: &SinglePoint| p.value.unwrap_or(0.0))
         .name(series_name)
@@ -407,9 +456,11 @@ pub(crate) fn build_percent_area_chart(
                 SharedString::from(format!("{val:.1}%"))
             }
         })
+        .into_any_element()
 }
 
-/// Builds a 60-second dual-series percentage (`0..100%`) [`AreaChart`] (e.g. CPU Total + Kernel).
+/// Builds a 60-second dual-series percentage (`0..100%`) plot (e.g. CPU Total + Kernel).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_dual_percent_area_chart(
     id: impl Into<SharedString>,
     points: Vec<DualPoint>,
@@ -417,7 +468,36 @@ pub(crate) fn build_dual_percent_area_chart(
     primary_color: Hsla,
     secondary_name: impl Into<SharedString>,
     secondary_color: Hsla,
-) -> AreaChart<DualPoint, SharedString, f32> {
+    style: ChartRenderStyle,
+) -> AnyElement {
+    let id = id.into();
+    let primary_name = primary_name.into();
+    let secondary_name = secondary_name.into();
+    if let ChartRenderStyle::Smooth {
+        view_left,
+        view_right,
+    } = style
+    {
+        let primary_vals: Vec<Option<f32>> = points.iter().map(|p| p.primary).collect();
+        let secondary_vals: Vec<Option<f32>> = points.iter().map(|p| p.secondary).collect();
+        let series = vec![
+            SmoothPlotSeries::new(primary_name, &primary_vals, primary_color, 0.28, 0.04),
+            SmoothPlotSeries::new(secondary_name, &secondary_vals, secondary_color, 0.36, 0.08),
+        ];
+        return SmoothAreaPlot::new(id, series)
+            .view_window(view_left, view_right)
+            .y_max(100.0)
+            .y_padding_top(2.0)
+            .grid(true)
+            .grid_divisions(5, 6)
+            .interactive(true)
+            .tooltip_title(|secs_ago| {
+                i18n::perf_time_offset_label(secs_ago.round() as usize).into()
+            })
+            .tooltip_value(|_series_ix, val| SharedString::from(format!("{val:.1}%")))
+            .into_any_element();
+    }
+
     let data = if points
         .iter()
         .all(|p| p.primary.is_none() && p.secondary.is_none())
@@ -428,7 +508,7 @@ pub(crate) fn build_dual_percent_area_chart(
     };
 
     AreaChart::new(data)
-        .id(id.into())
+        .id(id)
         .x(|p: &DualPoint| index_label(p.index))
         .y(|p: &DualPoint| p.primary.unwrap_or(0.0))
         .name(primary_name)
@@ -474,10 +554,11 @@ pub(crate) fn build_dual_percent_area_chart(
                 SharedString::from(format!("{val:.1}%"))
             }
         })
+        .into_any_element()
 }
 
-/// Builds a 60-second stepped-ceiling dual-series throughput [`AreaChart`] (Disk Read/Write or
-/// Network Receive/Send).
+/// Builds a 60-second stepped-ceiling dual-series throughput plot (Disk Read/Write or
+/// Network Receive/Send) in Classic or Argus-inspired Smooth rendering mode.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_dual_throughput_area_chart(
     id: impl Into<SharedString>,
@@ -488,12 +569,41 @@ pub(crate) fn build_dual_throughput_area_chart(
     secondary_name: impl Into<SharedString>,
     secondary_color: Hsla,
     format_value: impl Fn(f64) -> String + 'static,
-) -> AreaChart<DualPoint, SharedString, f32> {
+    style: ChartRenderStyle,
+) -> AnyElement {
+    let id = id.into();
+    let primary_name = primary_name.into();
+    let secondary_name = secondary_name.into();
     let ceiling = if y_max.is_finite() && y_max > 0.0 {
         y_max
     } else {
         1.0
     };
+    if let ChartRenderStyle::Smooth {
+        view_left,
+        view_right,
+    } = style
+    {
+        let primary_vals: Vec<Option<f32>> = points.iter().map(|p| p.primary).collect();
+        let secondary_vals: Vec<Option<f32>> = points.iter().map(|p| p.secondary).collect();
+        let series = vec![
+            SmoothPlotSeries::new(primary_name, &primary_vals, primary_color, 0.28, 0.04),
+            SmoothPlotSeries::new(secondary_name, &secondary_vals, secondary_color, 0.22, 0.03),
+        ];
+        return SmoothAreaPlot::new(id, series)
+            .view_window(view_left, view_right)
+            .y_max(ceiling)
+            .y_padding_top(2.0)
+            .grid(true)
+            .grid_divisions(5, 6)
+            .interactive(true)
+            .tooltip_title(|secs_ago| {
+                i18n::perf_time_offset_label(secs_ago.round() as usize).into()
+            })
+            .tooltip_value(move |_series_ix, val| SharedString::from(format_value(val)))
+            .into_any_element();
+    }
+
     let data = if points
         .iter()
         .all(|p| p.primary.is_none() && p.secondary.is_none())
@@ -504,7 +614,7 @@ pub(crate) fn build_dual_throughput_area_chart(
     };
 
     AreaChart::new(data)
-        .id(id.into())
+        .id(id)
         .x(|p: &DualPoint| index_label(p.index))
         .y(|p: &DualPoint| p.primary.unwrap_or(0.0))
         .name(primary_name)
@@ -550,6 +660,7 @@ pub(crate) fn build_dual_throughput_area_chart(
                 SharedString::from(format_value(val))
             }
         })
+        .into_any_element()
 }
 
 /// Renders a compact color swatch + series label for chart headers.

@@ -48,8 +48,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use loom_types::{
-        AccentColorPreference, LanguagePreference, ProcessViewMode, RefreshSpeed,
-        ResourceDisplayMode, StartupPage, ThemePreference,
+        AccentColorPreference, LanguagePreference, PerformanceChartMode, ProcessViewMode,
+        RefreshSpeed, ResourceDisplayMode, StartupPage, ThemePreference,
     };
 
     use super::*;
@@ -61,6 +61,7 @@ mod tests {
             refresh_speed: RefreshSpeed::High500Ms,
             theme: ThemePreference::Dark,
             accent_color: AccentColorPreference::custom(0x1D, 0xC5, 0xF4),
+            performance_chart_mode: PerformanceChartMode::Smooth,
             language: LanguagePreference::EnUs,
             process_view_mode: ProcessViewMode::Tree,
             resource_display_mode: ResourceDisplayMode::Percent,
@@ -533,6 +534,7 @@ visible = true
             refresh_speed: RefreshSpeed::High500Ms,
             theme: ThemePreference::Dark,
             accent_color: AccentColorPreference::System,
+            performance_chart_mode: PerformanceChartMode::Classic,
             language: LanguagePreference::EnUs,
             process_view_mode: ProcessViewMode::Tree,
             resource_display_mode: ResourceDisplayMode::Percent,

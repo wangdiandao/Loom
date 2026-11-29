@@ -234,6 +234,16 @@ pub enum ThemePreference {
     Dark,
 }
 
+/// Rendering mode for real-time Performance page charts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PerformanceChartMode {
+    /// Classic discrete linear polyline stepping once per sample tick (Task Manager style).
+    #[default]
+    Classic,
+    /// Smooth monotone cubic Hermite curves with continuous frame-paced horizontal flow (Argus style).
+    Smooth,
+}
+
 /// Application theme accent color preference.
 ///
 /// Defaults to [`AccentColorPreference::System`], following the operating system's
