@@ -5,8 +5,9 @@ use gpui_kit::SharedString;
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::select::SelectItem;
 use loom_types::{
-    AdminStartupStatus, LanguagePreference, PerformanceChartMode, RefreshSpeed, StartupPage,
-    TaskManagerReplacementState, TaskManagerReplacementStatus, ThemePreference,
+    AdminStartupStatus, BackgroundPerfSampling, LanguagePreference, PerformanceChartMode,
+    RefreshSpeed, StartupPage, TaskManagerReplacementState, TaskManagerReplacementStatus,
+    ThemePreference,
 };
 
 use crate::i18n;
@@ -26,6 +27,13 @@ pub(super) const REFRESH_SPEEDS: [RefreshSpeed; 4] = [
     RefreshSpeed::Normal1S,
     RefreshSpeed::Low2S,
     RefreshSpeed::Paused,
+];
+
+pub(super) const BG_PERF_SAMPLINGS: [BackgroundPerfSampling; 4] = [
+    BackgroundPerfSampling::Off,
+    BackgroundPerfSampling::Low4S,
+    BackgroundPerfSampling::Normal2S,
+    BackgroundPerfSampling::Fast1S,
 ];
 
 pub(super) const THEME_PREFS: [ThemePreference; 3] = [
@@ -83,6 +91,16 @@ pub(super) fn refresh_speed_options() -> Vec<SelectOption<RefreshSpeed>> {
         .map(|value| SelectOption {
             value,
             label: i18n::refresh_speed_label(value).into(),
+        })
+        .collect()
+}
+
+pub(super) fn bg_perf_sampling_options() -> Vec<SelectOption<BackgroundPerfSampling>> {
+    BG_PERF_SAMPLINGS
+        .into_iter()
+        .map(|value| SelectOption {
+            value,
+            label: i18n::background_perf_sampling_label(value).into(),
         })
         .collect()
 }

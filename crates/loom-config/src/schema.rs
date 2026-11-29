@@ -1,8 +1,8 @@
 //! Configuration schema definitions and forward migration helpers.
 
 use loom_types::{
-    AccentColorPreference, LanguagePreference, PerformanceChartMode, ProcessViewMode, RefreshSpeed,
-    ResourceDisplayMode, StartupPage, ThemePreference,
+    AccentColorPreference, BackgroundPerfSampling, LanguagePreference, PerformanceChartMode,
+    ProcessViewMode, RefreshSpeed, ResourceDisplayMode, StartupPage, ThemePreference,
 };
 use serde::{Deserialize, Serialize};
 
@@ -57,6 +57,9 @@ pub struct AppSettings {
     pub startup_page: StartupPage,
     /// Real-time sampling cadence.
     pub refresh_speed: RefreshSpeed,
+    /// Background performance-only sampling cadence while minimized/closed to tray.
+    #[serde(default)]
+    pub background_perf_sampling: BackgroundPerfSampling,
     /// Visual theme preference.
     pub theme: ThemePreference,
     /// Theme accent color preference (defaults to following the OS accent color).
@@ -118,6 +121,7 @@ impl Default for AppSettings {
             schema_version: CURRENT_SCHEMA_VERSION,
             startup_page: StartupPage::default(),
             refresh_speed: RefreshSpeed::default(),
+            background_perf_sampling: BackgroundPerfSampling::default(),
             theme: ThemePreference::default(),
             accent_color: AccentColorPreference::default(),
             performance_chart_mode: PerformanceChartMode::default(),

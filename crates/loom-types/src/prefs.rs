@@ -222,6 +222,37 @@ impl RefreshSpeed {
     }
 }
 
+/// Background performance-only sampling cadence while Loom is minimized or closed to the tray.
+///
+/// Process enumeration is never performed while dormant in the tray. When set to [`Self::Off`],
+/// background CPU overhead stays at `0%` and performance history rings are cleared on window
+/// restore so stale pre-tray curves are never spliced onto live metrics.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BackgroundPerfSampling {
+    /// Disabled (default): zero background sampling in tray; clears performance charts on reopen.
+    #[default]
+    Off,
+    /// Low frequency: `4000 ms` per lightweight performance-only tick.
+    Low4S,
+    /// Medium frequency: `2000 ms` per lightweight performance-only tick.
+    Normal2S,
+    /// Standard frequency: `1000 ms` per lightweight performance-only tick.
+    Fast1S,
+}
+
+impl BackgroundPerfSampling {
+    /// Returns the background performance tick interval in milliseconds, or `None` when [`Self::Off`].
+    #[inline]
+    pub const fn interval_ms(self) -> Option<u64> {
+        match self {
+            Self::Off => None,
+            Self::Low4S => Some(4_000),
+            Self::Normal2S => Some(2_000),
+            Self::Fast1S => Some(1_000),
+        }
+    }
+}
+
 /// Application visual theme preference.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ThemePreference {

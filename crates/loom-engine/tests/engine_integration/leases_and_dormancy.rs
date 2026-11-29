@@ -897,3 +897,156 @@ fn start_dormant_skips_boot_tick_until_awakened_and_trim_dormant_memory_clears_t
 
     coord.shutdown();
 }
+
+#[test]
+fn dormant_wakeup_clears_performance_history_when_background_sampling_off() {
+    let mut app = MockProcSpec::new(501, 2_000, 0, "perf-reset.exe");
+    app.category = ProcessCategory::App;
+    app.cpu_delta_per_tick = 500_000;
+
+    let state = MockState::new(vec![app]);
+    let backend = MockBackend::from_state(Arc::clone(&state));
+    let settings = AppSettings {
+        refresh_speed: RefreshSpeed::High500Ms,
+        background_perf_sampling: loom_types::BackgroundPerfSampling::Off,
+        ..AppSettings::default()
+    };
+    let config = EngineConfig {
+        startup_calibration_delay: Duration::from_millis(30),
+        ..EngineConfig::default()
+    };
+    let coord = EngineCoordinator::with_config(backend, settings, config).unwrap();
+    let _perf_lease = coord.acquire_lease(MonitorDomain::Performance);
+
+    // Accumulate at least 3 performance samples before minimizing/closing to tray.
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            coord.snapshot().performance.cpu_history.len() >= 3
+        }),
+        "expected >= 3 active performance samples before dormancy"
+    );
+
+    // Enter tray dormancy with background_perf_sampling = Off -> zero ticks while dormant.
+    coord
+        .send_command_with_reply(EngineCommand::SetWindowDormant(true))
+        .unwrap()
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap();
+    let proc_calls_dormant = state.sample_proc_calls.load(Ordering::Acquire);
+    let perf_calls_dormant = state.sample_perf_calls.load(Ordering::Acquire);
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        state.sample_proc_calls.load(Ordering::Acquire),
+        proc_calls_dormant
+    );
+    assert_eq!(
+        state.sample_perf_calls.load(Ordering::Acquire),
+        perf_calls_dormant
+    );
+
+    // Wake back up -> stale pre-tray performance rings must reset cleanly with zero GAP_SENTINEL.
+    coord
+        .send_command_with_reply(EngineCommand::SetWindowDormant(false))
+        .unwrap()
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap();
+    let woken = coord.snapshot();
+    assert_eq!(
+        woken.performance.cpu_history.len(),
+        1,
+        "waking with BackgroundPerfSampling::Off must clear pre-tray history and start at 1 fresh point"
+    );
+    assert!(
+        !woken
+            .performance
+            .cpu_history
+            .iter_ordered()
+            .any(loom_types::HistoryRing::<60>::is_gap),
+        "cleared post-dormancy history must not contain any gap sentinel"
+    );
+
+    coord.shutdown();
+}
+
+#[test]
+fn dormant_background_perf_sampling_ticks_perf_only_never_processes() {
+    let mut app = MockProcSpec::new(601, 2_000, 0, "bg-perf.exe");
+    app.category = ProcessCategory::App;
+    app.cpu_delta_per_tick = 500_000;
+
+    let state = MockState::new(vec![app]);
+    let backend = MockBackend::from_state(Arc::clone(&state));
+    let settings = AppSettings {
+        refresh_speed: RefreshSpeed::Normal1S,
+        background_perf_sampling: loom_types::BackgroundPerfSampling::Fast1S,
+        ..AppSettings::default()
+    };
+    let config = EngineConfig {
+        startup_calibration_delay: Duration::from_millis(30),
+        ..EngineConfig::default()
+    };
+    let coord = EngineCoordinator::with_config(backend, settings, config).unwrap();
+    let _perf_lease = coord.acquire_lease(MonitorDomain::Performance);
+
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            coord.snapshot().performance.cpu_history.len() >= 2
+        }),
+        "expected >= 2 initial performance samples"
+    );
+
+    // Enter tray dormancy with BackgroundPerfSampling::Fast1S.
+    coord
+        .send_command_with_reply(EngineCommand::SetWindowDormant(true))
+        .unwrap()
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap();
+    let proc_calls_before = state.sample_proc_calls.load(Ordering::Acquire);
+    let perf_calls_before = state.sample_perf_calls.load(Ordering::Acquire);
+    let rev_before = coord.snapshot().revisions.performance;
+
+    // Wait for at least 1 dormant performance-only tick (~1s cadence).
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            state.sample_perf_calls.load(Ordering::Acquire) > perf_calls_before
+        }),
+        "BackgroundPerfSampling::Fast1S must continue sampling performance while dormant"
+    );
+
+    // Critical invariant: ZERO process sampling and ZERO UI snapshot wakeups while dormant!
+    assert_eq!(
+        state.sample_proc_calls.load(Ordering::Acquire),
+        proc_calls_before,
+        "dormant background performance sampling must NEVER sample processes"
+    );
+    assert_eq!(
+        coord.snapshot().revisions.performance,
+        rev_before,
+        "dormant background performance ticks must not wake dormant UI"
+    );
+
+    // Wake back up -> continuous performance history (more points than before dormancy) with zero gaps!
+    let pre_wake_len = coord.snapshot().performance.cpu_history.len();
+    coord
+        .send_command_with_reply(EngineCommand::SetWindowDormant(false))
+        .unwrap()
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap();
+    let woken = coord.snapshot();
+    assert!(
+        woken.performance.cpu_history.len() >= pre_wake_len + 2,
+        "waking after dormant perf ticks must preserve accumulated continuous history (before={}, after={})",
+        pre_wake_len,
+        woken.performance.cpu_history.len()
+    );
+    assert!(
+        !woken
+            .performance
+            .cpu_history
+            .iter_ordered()
+            .any(loom_types::HistoryRing::<60>::is_gap),
+        "continuous background performance sampling must not inject a gap sentinel on restore"
+    );
+
+    coord.shutdown();
+}

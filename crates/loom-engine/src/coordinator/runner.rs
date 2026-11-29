@@ -10,9 +10,9 @@ use loom_pal_api::{
     AppHistoryReader, FastSystemSampler, PerfSampleScratch, PlatformBackend, ProcessSampleScratch,
 };
 use loom_types::{
-    AppHistoryRecord, AppHistorySlice, AppSnapshot, DetailsTableSlice, MonitorDomain,
-    ProcessCategory, ProcessKey, ProcessTableSlice, RefreshSpeed, ServiceRecord, ServicesSlice,
-    StartupEntry, StartupSlice, Timestamp100Ns, UserSessionRecord, UsersSlice,
+    AppHistoryRecord, AppHistorySlice, AppSnapshot, BackgroundPerfSampling, DetailsTableSlice,
+    MonitorDomain, ProcessCategory, ProcessKey, ProcessTableSlice, RefreshSpeed, ServiceRecord,
+    ServicesSlice, StartupEntry, StartupSlice, Timestamp100Ns, UserSessionRecord, UsersSlice,
 };
 
 use super::{EngineConfig, SliceUpdateMask, current_unix_epoch_secs};
@@ -54,7 +54,9 @@ pub(super) struct FastLaneRunner<B: PlatformBackend> {
     pub(super) probe_candidates_scratch: Vec<(u8, u64, ProcessKey)>,
     pub(super) logical_cpu_count: u32,
     pub(super) refresh_speed: RefreshSpeed,
+    pub(super) background_perf_sampling: BackgroundPerfSampling,
     pub(super) window_dormant: bool,
+    pub(super) dormant_perf_ticks: u64,
     pub(super) temp_frozen: bool,
     pub(super) process_net_enabled: bool,
     pub(super) pending_history_gap: bool,
@@ -104,7 +106,7 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
             self.run_sample_tick();
             self.schedule_after_tick(true);
         } else {
-            self.next_tick = None;
+            self.schedule_after_tick(false);
         }
 
         loop {
@@ -146,6 +148,13 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                 recv(tick_rx) -> _ => {
                     if !self.window_dormant && !self.temp_frozen {
                         self.run_sample_tick();
+                        self.schedule_after_tick(false);
+                    } else if self.window_dormant
+                        && !self.temp_frozen
+                        && self.refresh_speed != RefreshSpeed::Paused
+                        && self.background_perf_sampling != BackgroundPerfSampling::Off
+                    {
+                        self.run_dormant_perf_tick();
                         self.schedule_after_tick(false);
                     } else {
                         self.next_tick = None;
@@ -274,6 +283,11 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
             revision: revs.app_history,
             ..AppHistorySlice::default()
         });
+        if self.background_perf_sampling == BackgroundPerfSampling::Off {
+            self.projection.clear_performance_history();
+            self.current_snapshot.performance =
+                Arc::new(self.projection.project_performance(false, revs.performance));
+        }
 
         // Swap the trimmed snapshot silently without waking the dormant UI.
         self.snapshot_store
@@ -281,8 +295,19 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
     }
 
     pub(super) fn schedule_after_tick(&mut self, use_calibration_delay: bool) {
-        if self.window_dormant || self.temp_frozen {
+        if self.temp_frozen {
             self.next_tick = None;
+            return;
+        }
+        if self.window_dormant {
+            let delay = if self.refresh_speed == RefreshSpeed::Paused {
+                None
+            } else {
+                self.background_perf_sampling
+                    .interval_ms()
+                    .map(Duration::from_millis)
+            };
+            self.next_tick = delay.map(|d| Instant::now() + d);
             return;
         }
         let delay = if use_calibration_delay {
@@ -294,6 +319,18 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
             self.refresh_speed.interval_ms().map(Duration::from_millis)
         };
         self.next_tick = delay.map(|d| Instant::now() + d);
+    }
+
+    /// Runs a strictly performance-only fast-lane tick while Loom is dormant in the system tray.
+    ///
+    /// Never enumerates processes, never triggers slow-lane probes, and never wakes the dormant UI.
+    fn run_dormant_perf_tick(&mut self) {
+        self.sample_full_performance(true);
+        self.dormant_perf_ticks = self.dormant_perf_ticks.saturating_add(1);
+        self.last_sample_instant = Some(Instant::now());
+        if self.perf_scratch.sample.timestamp != Timestamp100Ns::default() {
+            self.last_sample_timestamp = Some(self.perf_scratch.sample.timestamp);
+        }
     }
 
     pub(super) fn run_sample_tick(&mut self) {
@@ -323,10 +360,14 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
         };
 
         let now = Instant::now();
-        let gap_threshold_ms = self
-            .refresh_speed
-            .interval_ms()
-            .map_or(5_000u64, |ms| ms.saturating_mul(3).max(5_000));
+        let active_interval_ms = self.refresh_speed.interval_ms().unwrap_or(0);
+        let bg_interval_ms = self.background_perf_sampling.interval_ms().unwrap_or(0);
+        let effective_interval_ms = active_interval_ms.max(bg_interval_ms);
+        let gap_threshold_ms = if effective_interval_ms == 0 {
+            5_000u64
+        } else {
+            effective_interval_ms.saturating_mul(3).max(5_000)
+        };
         let wall_gap = self.last_sample_instant.is_some_and(|prev| {
             now.saturating_duration_since(prev).as_millis() as u64 > gap_threshold_ms
         });

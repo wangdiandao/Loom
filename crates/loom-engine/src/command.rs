@@ -7,10 +7,11 @@ use std::sync::atomic::AtomicBool;
 use crossbeam_channel::Sender;
 use loom_pal_api::PalError;
 use loom_types::{
-    AdminStartupStatus, AppHistorySortColumn, CpuAffinityMask, DetailsSortColumn, DetailsViewMode,
-    FileLockHolder, ProcessKey, ProcessPriority, ProcessSortColumn, ProcessViewMode, RefreshSpeed,
-    RunTaskRequest, ServicesSortColumn, SortDirection, StartupSortColumn,
-    TaskManagerReplacementStatus, TreeKillReport, UsersSortColumn, WaitChainNode,
+    AdminStartupStatus, AppHistorySortColumn, BackgroundPerfSampling, CpuAffinityMask,
+    DetailsSortColumn, DetailsViewMode, FileLockHolder, ProcessKey, ProcessPriority,
+    ProcessSortColumn, ProcessViewMode, RefreshSpeed, RunTaskRequest, ServicesSortColumn,
+    SortDirection, StartupSortColumn, TaskManagerReplacementStatus, TreeKillReport,
+    UsersSortColumn, WaitChainNode,
 };
 use parking_lot::Mutex;
 use thiserror::Error;
@@ -22,6 +23,8 @@ use crate::wake::SnapshotWakeSignal;
 pub enum EngineCommand {
     /// Updates the fast-lane periodic sampling cadence.
     SetRefreshSpeed(RefreshSpeed),
+    /// Updates the background performance-only sampling cadence while dormant in the system tray.
+    SetBackgroundPerfSampling(BackgroundPerfSampling),
     /// Updates the global case-insensitive search query applied to process/details projections.
     SetSearchQuery(String),
     /// Switches the Processes view between grouped sections and parent-child tree mode.
@@ -207,6 +210,8 @@ pub enum EngineCommand {
 pub enum CommandKind {
     /// [`EngineCommand::SetRefreshSpeed`]
     SetRefreshSpeed,
+    /// [`EngineCommand::SetBackgroundPerfSampling`]
+    SetBackgroundPerfSampling,
     /// [`EngineCommand::SetSearchQuery`]
     SetSearchQuery,
     /// [`EngineCommand::SetProcessViewMode`]
@@ -327,6 +332,7 @@ impl EngineCommand {
     pub const fn kind(&self) -> CommandKind {
         match self {
             Self::SetRefreshSpeed(_) => CommandKind::SetRefreshSpeed,
+            Self::SetBackgroundPerfSampling(_) => CommandKind::SetBackgroundPerfSampling,
             Self::SetSearchQuery(_) => CommandKind::SetSearchQuery,
             Self::SetProcessViewMode(_) => CommandKind::SetProcessViewMode,
             Self::SetProcessSort { .. } => CommandKind::SetProcessSort,

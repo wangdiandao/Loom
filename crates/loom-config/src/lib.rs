@@ -48,8 +48,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use loom_types::{
-        AccentColorPreference, LanguagePreference, PerformanceChartMode, ProcessViewMode,
-        RefreshSpeed, ResourceDisplayMode, StartupPage, ThemePreference,
+        AccentColorPreference, BackgroundPerfSampling, LanguagePreference, PerformanceChartMode,
+        ProcessViewMode, RefreshSpeed, ResourceDisplayMode, StartupPage, ThemePreference,
     };
 
     use super::*;
@@ -59,6 +59,7 @@ mod tests {
             schema_version: CURRENT_SCHEMA_VERSION,
             startup_page: StartupPage::Performance,
             refresh_speed: RefreshSpeed::High500Ms,
+            background_perf_sampling: BackgroundPerfSampling::Normal2S,
             theme: ThemePreference::Dark,
             accent_color: AccentColorPreference::custom(0x1D, 0xC5, 0xF4),
             performance_chart_mode: PerformanceChartMode::Smooth,
@@ -541,6 +542,7 @@ visible = true
             schema_version: 1,
             startup_page: StartupPage::Performance,
             refresh_speed: RefreshSpeed::High500Ms,
+            background_perf_sampling: BackgroundPerfSampling::Off,
             theme: ThemePreference::Dark,
             accent_color: AccentColorPreference::System,
             performance_chart_mode: PerformanceChartMode::Classic,
@@ -849,6 +851,33 @@ theme = "Dark"
             vec!["C:\\Tools\\worker.exe", "custom_agent.exe"]
         );
         assert!(reloaded.hide_windows_system_processes);
+    }
+
+    #[test]
+    fn background_perf_sampling_defaults_off_and_roundtrips() {
+        let legacy = "schema_version = 1\nrefresh_speed = \"Normal1S\"\n";
+        let parsed =
+            migrate_toml_value(legacy).expect("legacy v1 without background_perf_sampling");
+        assert_eq!(parsed.background_perf_sampling, BackgroundPerfSampling::Off);
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let store = ConfigStore::new(dir.path().join(CONFIG_FILE_NAME));
+        for cadence in [
+            BackgroundPerfSampling::Off,
+            BackgroundPerfSampling::Low4S,
+            BackgroundPerfSampling::Normal2S,
+            BackgroundPerfSampling::Fast1S,
+        ] {
+            let settings = AppSettings {
+                background_perf_sampling: cadence,
+                ..AppSettings::default()
+            };
+            store
+                .save(&settings)
+                .expect("save background perf sampling");
+            let reloaded = store.load().expect("reload background perf sampling");
+            assert_eq!(reloaded.background_perf_sampling, cadence);
+        }
     }
 
     #[test]

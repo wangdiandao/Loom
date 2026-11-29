@@ -27,10 +27,10 @@ pub use performance::{
 };
 pub use platform::{PlatformKind, PlatformProfile};
 pub use prefs::{
-    AccentColorPreference, AppHistorySortColumn, DetailsSortColumn, DetailsViewMode,
-    LanguagePreference, PerformanceChartMode, ProcessSortColumn, ProcessViewMode, RefreshSpeed,
-    ResourceDisplayMode, ServicesSortColumn, SortDirection, StartupPage, StartupSortColumn,
-    ThemePreference, UsersSortColumn,
+    AccentColorPreference, AppHistorySortColumn, BackgroundPerfSampling, DetailsSortColumn,
+    DetailsViewMode, LanguagePreference, PerformanceChartMode, ProcessSortColumn, ProcessViewMode,
+    RefreshSpeed, ResourceDisplayMode, ServicesSortColumn, SortDirection, StartupPage,
+    StartupSortColumn, ThemePreference, UsersSortColumn,
 };
 pub use process::{
     CpuAffinityMask, ExeIconRgba, ExeStaticAsset, LeakKind, LeakWarning, ProcessArch,
