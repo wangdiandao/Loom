@@ -787,38 +787,6 @@ pub(crate) fn try_hide_main_window_on_close(cx: &mut App) -> bool {
     true
 }
 
-/// Hides a minimized main window into Stage 1 shallow tray dormancy (`SW_HIDE`) when
-/// `minimize_to_tray` is enabled, falling back to immediate window teardown if the platform
-/// cannot hide the native window.
-pub(crate) fn hide_minimized_window_to_tray(window: &mut Window, cx: &mut App) {
-    if !cx.has_global::<AppRuntime>() {
-        return;
-    }
-    let has_tray = cx.global::<AppRuntime>().tray.is_some();
-    if !has_tray {
-        set_main_window_visible(false, cx);
-        return;
-    }
-
-    if loom_pal::window::hide_main_window() {
-        cx.update_global::<AppRuntime, _>(|runtime, _| {
-            runtime.main_window_visible = false;
-            runtime.shallow_hidden_in_tray = true;
-        });
-        sync_dormancy(cx);
-        schedule_deep_dormancy(cx);
-        tracing::info!(
-            delay_secs = DEEP_DORMANCY_DELAY.as_secs(),
-            "Loom minimized to tray (Stage 1 shallow dormancy; instant wakeup)"
-        );
-    } else {
-        cx.update_global::<AppRuntime, _>(|runtime, _| {
-            runtime.hiding_to_tray = true;
-        });
-        window.remove_window();
-    }
-}
-
 /// Records the active [`Route`] so reopening from the system tray restores the same page.
 pub(crate) fn record_active_route(route: Route, cx: &mut App) {
     if cx.has_global::<AppRuntime>() {
@@ -908,9 +876,4 @@ pub(crate) fn apply_global_hotkey(spec: Option<&str>, cx: &mut App) -> Result<()
         runtime.initial_hotkey = spec.map(str::to_owned);
         Ok(())
     }
-}
-
-/// Returns `true` when Loom's native main window is currently minimized.
-pub(crate) fn is_main_window_minimized() -> bool {
-    loom_pal::window::is_main_window_minimized()
 }

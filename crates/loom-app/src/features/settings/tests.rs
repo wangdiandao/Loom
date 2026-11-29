@@ -431,10 +431,12 @@ fn settings_protected_dir_click_opens_dialog_and_chart_mode_persists(cx: &mut Te
         window.close_dialog(cx);
     });
 
-    // Switching Performance chart mode and background perf sampling persists and reloads cleanly.
+    // Switching Performance chart mode, background perf sampling, and close-window action persists
+    // and reloads cleanly.
     vcx.update(|window, cx| {
         UiCommands::set_performance_chart_mode(&store, PerformanceChartMode::Smooth, cx);
         UiCommands::set_background_perf_sampling(&store, BackgroundPerfSampling::Normal2S, cx);
+        UiCommands::set_close_to_tray(&store, true, cx);
         window.draw(cx).clear(cx);
         assert_eq!(
             store.read(cx).settings().performance_chart_mode,
@@ -444,6 +446,7 @@ fn settings_protected_dir_click_opens_dialog_and_chart_mode_persists(cx: &mut Te
             store.read(cx).settings().background_perf_sampling,
             BackgroundPerfSampling::Normal2S
         );
+        assert!(store.read(cx).settings().close_to_tray);
     });
     let reloaded = ConfigStore::new(config_path)
         .load()
@@ -456,6 +459,7 @@ fn settings_protected_dir_click_opens_dialog_and_chart_mode_persists(cx: &mut Te
         reloaded.background_perf_sampling,
         BackgroundPerfSampling::Normal2S
     );
+    assert!(reloaded.close_to_tray);
 
     drop(settings_view);
     vcx.update(|window, _| window.remove_window());
