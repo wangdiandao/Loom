@@ -25,16 +25,18 @@ use crate::shell::nav::Route;
 
 use super::AppShell;
 
-/// Supported structured query syntax items shown in the `?` search syntax help popover.
-const SEARCH_SYNTAX_EXAMPLES: [(&str, &str); 8] = [
-    ("chrome, edge", "shell_hotkeys.syntax_or_desc"),
-    ("!svchost", "shell_hotkeys.syntax_not_desc"),
-    ("pid:1234", "shell_hotkeys.syntax_pid_desc"),
-    ("user:system", "shell_hotkeys.syntax_user_desc"),
-    ("cpu:>10", "shell_hotkeys.syntax_cpu_desc"),
-    ("mem:>500m", "shell_hotkeys.syntax_mem_desc"),
-    ("status:hung", "shell_hotkeys.syntax_status_desc"),
-    (":3000", "shell_hotkeys.syntax_port_desc"),
+/// Supported structured query syntax rows shown in the `?` search syntax help popover.
+///
+/// Each entry pairs one or more clickable example pills with its localized description key.
+const SEARCH_SYNTAX_EXAMPLES: [(&[&str], &str); 8] = [
+    (&["chrome, edge"], "shell_hotkeys.syntax_or_desc"),
+    (&["!svchost"], "shell_hotkeys.syntax_not_desc"),
+    (&["pid:1234"], "shell_hotkeys.syntax_pid_desc"),
+    (&["user:system"], "shell_hotkeys.syntax_user_desc"),
+    (&["cpu:>10"], "shell_hotkeys.syntax_cpu_desc"),
+    (&["mem:>500m"], "shell_hotkeys.syntax_mem_desc"),
+    (&["status:hung"], "shell_hotkeys.syntax_status_desc"),
+    (&[":3000", "port:443"], "shell_hotkeys.syntax_port_desc"),
 ];
 
 impl AppShell {
@@ -72,7 +74,7 @@ impl AppShell {
                 let mono = mono_font.clone();
 
                 v_flex()
-                    .w(px(360.))
+                    .w(px(380.))
                     .gap_2()
                     .child(
                         div()
@@ -89,16 +91,12 @@ impl AppShell {
                             .border_t_1()
                             .border_color(border.opacity(0.6))
                             .children(SEARCH_SYNTAX_EXAMPLES.into_iter().enumerate().map(
-                                |(ix, (example, desc_key))| {
-                                    let weak = weak_for_help.clone();
-                                    let mono_inner = mono.clone();
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            Button::new(("syntax-example-pill", ix))
+                                |(ix, (examples, desc_key))| {
+                                    let pills =
+                                        examples.iter().enumerate().map(|(pill_ix, &example)| {
+                                            let weak = weak_for_help.clone();
+                                            let mono_inner = mono.clone();
+                                            Button::new(("syntax-example-pill", ix * 8 + pill_ix))
                                                 .xsmall()
                                                 .outline()
                                                 .rounded(radius)
@@ -114,11 +112,25 @@ impl AppShell {
                                                             example, window, cx,
                                                         );
                                                     });
-                                                }),
+                                                })
+                                        });
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .children(pills),
                                         )
                                         .child(
                                             div()
                                                 .flex_1()
+                                                .min_w_0()
+                                                .whitespace_normal()
                                                 .text_right()
                                                 .text_xs()
                                                 .text_color(muted_fg)
@@ -126,26 +138,6 @@ impl AppShell {
                                         )
                                 },
                             )),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_end()
-                            .pt_1()
-                            .child({
-                                let weak = weak_for_help.clone();
-                                Button::new("syntax-example-port-443")
-                                    .xsmall()
-                                    .outline()
-                                    .rounded(radius)
-                                    .child(div().text_xs().font_family(mono).child("port:443"))
-                                    .on_click(move |_, window, cx| {
-                                        let _ = weak.update(cx, |shell, cx| {
-                                            shell.apply_search_example("port:443", window, cx);
-                                        });
-                                    })
-                            }),
                     )
             })
     }
