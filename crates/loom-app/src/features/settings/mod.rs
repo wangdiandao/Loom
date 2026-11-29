@@ -23,9 +23,9 @@ use gpui_kit::{
 };
 use loom_engine::{CommandOutcome, CommandSuccess, EngineCommand};
 use loom_types::{
-    AccentColorPreference, AdminStartupStatus, CapabilityFlags, LanguagePreference,
-    PerformanceChartMode, RefreshSpeed, StartupPage, TaskManagerReplacementState,
-    TaskManagerReplacementStatus, ThemePreference,
+    AccentColorPreference, AdminStartupStatus, BackgroundPerfSampling, CapabilityFlags,
+    LanguagePreference, PerformanceChartMode, RefreshSpeed, StartupPage,
+    TaskManagerReplacementState, TaskManagerReplacementStatus, ThemePreference,
 };
 use loom_ui_kit::{hsla_to_rgb_u8, rgb_to_hsla};
 
@@ -35,13 +35,15 @@ use crate::i18n;
 use crate::shell::Route;
 
 use options::{
-    LANGUAGE_PREFS, PERF_CHART_MODES, REFRESH_SPEEDS, STARTUP_PAGES, SelectOption, THEME_PREFS,
-    global_hotkey_options, hotkey_index_of, index_of, language_options, perf_chart_mode_options,
-    refresh_speed_options, startup_page_options, theme_options,
+    BG_PERF_SAMPLINGS, LANGUAGE_PREFS, PERF_CHART_MODES, REFRESH_SPEEDS, STARTUP_PAGES,
+    SelectOption, THEME_PREFS, bg_perf_sampling_options, global_hotkey_options, hotkey_index_of,
+    index_of, language_options, perf_chart_mode_options, refresh_speed_options,
+    startup_page_options, theme_options,
 };
 use sections::{
     SettingsThemePalette, render_appearance_section, render_diagnostics_section,
-    render_general_section, render_privileges_section, render_window_section,
+    render_general_section, render_performance_section, render_privileges_section,
+    render_window_section,
 };
 
 /// Complete inline Settings page view.
@@ -50,6 +52,7 @@ pub(crate) struct SettingsView {
     last_locale: LanguagePreference,
     startup_page_select: Entity<SelectState<Vec<SelectOption<StartupPage>>>>,
     refresh_speed_select: Entity<SelectState<Vec<SelectOption<RefreshSpeed>>>>,
+    bg_perf_sampling_select: Entity<SelectState<Vec<SelectOption<BackgroundPerfSampling>>>>,
     global_hotkey_select: Entity<SelectState<Vec<SelectOption<Option<String>>>>>,
     theme_select: Entity<SelectState<Vec<SelectOption<ThemePreference>>>>,
     accent_color_picker: Entity<ColorPickerState>,
@@ -82,6 +85,14 @@ impl SettingsView {
             SelectState::new(
                 refresh_speed_options(),
                 index_of(&REFRESH_SPEEDS, &settings.refresh_speed),
+                window,
+                cx,
+            )
+        });
+        let bg_perf_sampling_select = cx.new(|cx| {
+            SelectState::new(
+                bg_perf_sampling_options(),
+                index_of(&BG_PERF_SAMPLINGS, &settings.background_perf_sampling),
                 window,
                 cx,
             )
@@ -140,6 +151,21 @@ impl SettingsView {
                     return;
                 };
                 UiCommands::set_refresh_speed(&this.store, *speed, cx);
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &bg_perf_sampling_select,
+            window,
+            |this,
+             _state,
+             event: &SelectEvent<Vec<SelectOption<BackgroundPerfSampling>>>,
+             _window,
+             cx| {
+                let SelectEvent::Confirm(Some(cadence)) = event else {
+                    return;
+                };
+                UiCommands::set_background_perf_sampling(&this.store, *cadence, cx);
             },
         ));
 
@@ -261,6 +287,7 @@ impl SettingsView {
             last_locale: settings.language,
             startup_page_select,
             refresh_speed_select,
+            bg_perf_sampling_select,
             global_hotkey_select,
             theme_select,
             accent_color_picker,
@@ -607,6 +634,9 @@ impl SettingsView {
         self.refresh_speed_select.update(cx, |state, cx| {
             state.set_items(refresh_speed_options(), window, cx);
         });
+        self.bg_perf_sampling_select.update(cx, |state, cx| {
+            state.set_items(bg_perf_sampling_options(), window, cx);
+        });
         self.global_hotkey_select.update(cx, |state, cx| {
             state.set_items(global_hotkey_options(current_hotkey.as_deref()), window, cx);
         });
@@ -710,6 +740,7 @@ impl Render for SettingsView {
                             .child(i18n::tr("settings.title")),
                     )
                     .child(render_general_section(self, &palette))
+                    .child(render_performance_section(self, &palette))
                     .child(render_diagnostics_section(&settings, &palette, cx))
                     .child(render_window_section(
                         self,

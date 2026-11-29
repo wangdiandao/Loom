@@ -197,6 +197,7 @@ impl<B: PlatformBackend> EngineCoordinator<B> {
         let logical_cpu_count = backend.operator().logical_cpu_count().max(1);
         let view_config = ViewProjectionConfig::from_settings(&settings);
         let refresh_speed = settings.refresh_speed;
+        let background_perf_sampling = settings.background_perf_sampling;
         let event_channel_capacity = config.event_channel_capacity;
 
         let runner_backend = Arc::clone(&backend);
@@ -280,7 +281,9 @@ impl<B: PlatformBackend> EngineCoordinator<B> {
                     probe_candidates_scratch: Vec::with_capacity(512),
                     logical_cpu_count,
                     refresh_speed,
+                    background_perf_sampling,
                     window_dormant: start_dormant,
+                    dormant_perf_ticks: 0,
                     temp_frozen: false,
                     process_net_enabled: false,
                     pending_history_gap: false,

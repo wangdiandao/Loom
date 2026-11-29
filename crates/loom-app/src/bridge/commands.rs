@@ -11,11 +11,11 @@ use loom_config::TableColumnSetting;
 use loom_engine::{CommandEvent, EngineCommand, EngineCommandError};
 use loom_pal::PalError;
 use loom_types::{
-    AccentColorPreference, AppHistorySortColumn, CpuAffinityMask, DetailsSortColumn,
-    DetailsViewMode, LanguagePreference, PerformanceChartMode, ProcessKey, ProcessPriority,
-    ProcessSortColumn, ProcessViewMode, RefreshSpeed, ResourceDisplayMode, RunTaskRequest,
-    ServicesSortColumn, SortDirection, StartupPage, StartupSortColumn, ThemePreference,
-    UsersSortColumn,
+    AccentColorPreference, AppHistorySortColumn, BackgroundPerfSampling, CpuAffinityMask,
+    DetailsSortColumn, DetailsViewMode, LanguagePreference, PerformanceChartMode, ProcessKey,
+    ProcessPriority, ProcessSortColumn, ProcessViewMode, RefreshSpeed, ResourceDisplayMode,
+    RunTaskRequest, ServicesSortColumn, SortDirection, StartupPage, StartupSortColumn,
+    ThemePreference, UsersSortColumn,
 };
 use loom_ui_kit::{DEFAULT_ACCENT_RGB, apply_accent_to_theme};
 
@@ -70,6 +70,22 @@ impl UiCommands {
             store.record_active_refresh_speed(speed);
             let _ = store.dispatch_command(EngineCommand::SetRefreshSpeed(speed));
             let _ = store.update_settings(|s| s.refresh_speed = speed, cx);
+        });
+    }
+
+    /// Updates the dormant tray background performance-only sampling cadence in the engine and
+    /// persists it to `settings.toml`.
+    pub(crate) fn set_background_perf_sampling(
+        store: &Entity<UiStore>,
+        cadence: BackgroundPerfSampling,
+        cx: &mut App,
+    ) {
+        if store.read(cx).settings().background_perf_sampling == cadence {
+            return;
+        }
+        store.update(cx, |store, cx| {
+            let _ = store.dispatch_command(EngineCommand::SetBackgroundPerfSampling(cadence));
+            let _ = store.update_settings(|s| s.background_perf_sampling = cadence, cx);
         });
     }
 

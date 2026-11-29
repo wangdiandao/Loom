@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use crossbeam_channel::Sender;
 use loom_pal_api::{PalError, PlatformBackend, SystemOperator};
-use loom_types::{MonitorDomain, ProcessKey, RefreshSpeed};
+use loom_types::{BackgroundPerfSampling, MonitorDomain, ProcessKey, RefreshSpeed};
 
 use super::runner::FastLaneRunner;
 use super::{SliceUpdateMask, push_ack, send_ack};
@@ -89,8 +89,9 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                 let mask = SliceUpdateMask {
                     processes: processes_needed,
                     details: details_needed,
-                    performance: false,
-                    include_per_core: false,
+                    performance: dirty.performance,
+                    include_per_core: dirty.performance
+                        && self.leases.is_active(MonitorDomain::PerCoreCpu),
                     services: dirty.services
                         && self.leases.is_active(MonitorDomain::Services)
                         && self.services_polled_once,
@@ -151,6 +152,13 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                     self.pending_history_gap = true;
                 }
                 self.schedule_after_tick(false);
+                push_ack(kind, reply, pending_acks);
+            }
+            EngineCommand::SetBackgroundPerfSampling(cadence) => {
+                self.background_perf_sampling = cadence;
+                if self.window_dormant {
+                    self.schedule_after_tick(false);
+                }
                 push_ack(kind, reply, pending_acks);
             }
             EngineCommand::SetSearchQuery(query) => {
@@ -279,10 +287,33 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                 self.window_dormant = dormant;
                 self.sync_process_network_state();
                 if dormant {
-                    self.next_tick = None;
+                    if !was_dormant {
+                        self.dormant_perf_ticks = 0;
+                    }
                     *need_sample_tick = false;
+                    self.schedule_after_tick(false);
                 } else if was_dormant {
-                    *need_sample_tick = true;
+                    if self.background_perf_sampling == BackgroundPerfSampling::Off {
+                        // With background performance sampling disabled, always start with clean
+                        // empty charts on restore rather than splicing stale pre-tray curves with
+                        // a fixed discontinuity gap.
+                        self.projection.clear_performance_history();
+                        self.pending_history_gap = false;
+                        self.last_sample_instant = None;
+                        self.last_sample_timestamp = None;
+                        self.dormant_perf_ticks = 0;
+                    } else if self.dormant_perf_ticks > 0 {
+                        // Fast-lane background perf ticks kept CPU/Memory/Network/GPU fresh while
+                        // slow-lane disk IOCTL stayed idle; clear stale pre-tray disk curves cleanly.
+                        self.projection.clear_disk_history();
+                        self.dormant_perf_ticks = 0;
+                    }
+                    if self.refresh_speed != RefreshSpeed::Paused {
+                        *need_sample_tick = true;
+                    } else {
+                        dirty.performance = true;
+                        self.next_tick = None;
+                    }
                 }
                 push_ack(kind, reply, pending_acks);
             }

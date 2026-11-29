@@ -71,10 +71,9 @@ impl SettingsThemePalette {
     }
 }
 
-/// 1. General section: default start page & real-time update speed.
+/// 1. General section: default start page.
 pub(super) fn render_general_section(view: &SettingsView, palette: &SettingsThemePalette) -> Div {
     let startup_label = i18n::tr("settings.startup_page_label");
-    let speed_label = i18n::tr("settings.refresh_speed_label");
 
     settings_section(
         i18n::tr("settings.section_general"),
@@ -85,20 +84,57 @@ pub(super) fn render_general_section(view: &SettingsView, palette: &SettingsThem
         startup_label.clone(),
         palette,
         false,
-        div().w(px(220.)).child(
+        div().w(px(240.)).child(
             Select::new(&view.startup_page_select)
                 .small()
                 .accessibility_label(startup_label),
         ),
     ))
+}
+
+/// 2. Performance section: real-time update speed, background tray performance sampling cadence,
+///    and Performance chart rendering mode.
+pub(super) fn render_performance_section(
+    view: &SettingsView,
+    palette: &SettingsThemePalette,
+) -> Div {
+    let speed_label = i18n::tr("settings.refresh_speed_label");
+    let bg_sampling_label = i18n::tr("settings.bg_perf_sampling_label");
+    let perf_chart_mode_label = i18n::tr("settings.perf_chart_mode_label");
+
+    settings_section(
+        i18n::tr("settings.section_performance"),
+        IconName::Cpu,
+        palette,
+    )
     .child(setting_row(
         speed_label.clone(),
         palette,
-        true,
-        div().w(px(220.)).child(
+        false,
+        div().w(px(240.)).child(
             Select::new(&view.refresh_speed_select)
                 .small()
                 .accessibility_label(speed_label),
+        ),
+    ))
+    .child(setting_row(
+        bg_sampling_label.clone(),
+        palette,
+        true,
+        div().w(px(240.)).child(
+            Select::new(&view.bg_perf_sampling_select)
+                .small()
+                .accessibility_label(bg_sampling_label),
+        ),
+    ))
+    .child(setting_row(
+        perf_chart_mode_label.clone(),
+        palette,
+        true,
+        div().w(px(240.)).child(
+            Select::new(&view.perf_chart_mode_select)
+                .small()
+                .accessibility_label(perf_chart_mode_label),
         ),
     ))
 }
@@ -199,7 +235,7 @@ pub(super) fn render_window_section(
             global_hotkey_label.clone(),
             palette,
             true,
-            div().w(px(220.)).child(
+            div().w(px(240.)).child(
                 Select::new(&view.global_hotkey_select)
                     .small()
                     .accessibility_label(global_hotkey_label),
@@ -219,7 +255,6 @@ pub(super) fn render_appearance_section(
     let accent_follow_label = i18n::tr("settings.accent_follow_system_label");
     let accent_custom_label = i18n::tr("settings.accent_custom_label");
     let accent_picker_placeholder = i18n::tr("settings.accent_picker_placeholder");
-    let perf_chart_mode_label = i18n::tr("settings.perf_chart_mode_label");
     let language_label = i18n::tr("settings.language_label");
 
     let sys_rgb = system_accent_rgb();
@@ -243,7 +278,7 @@ pub(super) fn render_appearance_section(
         theme_label.clone(),
         palette,
         false,
-        div().w(px(220.)).child(
+        div().w(px(240.)).child(
             Select::new(&view.theme_select)
                 .small()
                 .accessibility_label(theme_label),
@@ -310,20 +345,10 @@ pub(super) fn render_appearance_section(
             ),
     ))
     .child(setting_row(
-        perf_chart_mode_label.clone(),
-        palette,
-        true,
-        div().w(px(220.)).child(
-            Select::new(&view.perf_chart_mode_select)
-                .small()
-                .accessibility_label(perf_chart_mode_label),
-        ),
-    ))
-    .child(setting_row(
         language_label.clone(),
         palette,
         true,
-        div().w(px(220.)).child(
+        div().w(px(240.)).child(
             Select::new(&view.language_select)
                 .small()
                 .accessibility_label(language_label),

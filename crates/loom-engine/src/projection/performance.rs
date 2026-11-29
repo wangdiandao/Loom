@@ -44,6 +44,46 @@ impl ProjectionEngine {
         }
     }
 
+    /// Clears every performance history ring (CPU, Kernel, Memory, Per-Core, Disk, Network, and
+    /// GPU/Engine rings) while preserving hardware metadata and device inventories.
+    ///
+    /// Used when waking from tray dormancy with background performance sampling disabled so stale
+    /// pre-tray charts start clean without a fixed discontinuity gap.
+    pub fn clear_performance_history(&mut self) {
+        self.cpu_history.clear();
+        self.cpu_kernel_history.clear();
+        self.mem_history.clear();
+        for ring in &mut self.per_core_history {
+            ring.clear();
+        }
+        for ring in &mut self.per_core_kernel_history {
+            ring.clear();
+        }
+        self.clear_disk_history();
+        for net in &mut self.networks {
+            net.recv_history.clear();
+            net.sent_history.clear();
+        }
+        for gpu in &mut self.gpus {
+            gpu.util_history.clear();
+            gpu.dedicated_mem_history.clear();
+            gpu.shared_mem_history.clear();
+            for eng in &mut gpu.engines {
+                eng.history.clear();
+            }
+        }
+    }
+
+    /// Clears physical disk performance history rings (used when fast-lane background performance
+    /// ticks ran in tray without invoking slow-lane disk IOCTL polling).
+    pub fn clear_disk_history(&mut self) {
+        for disk in &mut self.disks {
+            disk.active_history.clear();
+            disk.read_history.clear();
+            disk.write_history.clear();
+        }
+    }
+
     /// Updates performance counters and 60-point history rings from either a full
     /// `sample_performance` sweep or the lightweight summary embedded in the process sample.
     pub fn record_performance(

@@ -8,8 +8,8 @@ use loom_config::{AppSettings, ConfigStore};
 use loom_engine::EngineCoordinator;
 use loom_pal::{NativeBackend, PlatformBackend};
 use loom_types::{
-    AccentColorPreference, AdminStartupStatus, PerformanceChartMode, TaskManagerReplacementState,
-    TaskManagerReplacementStatus, ThemePreference,
+    AccentColorPreference, AdminStartupStatus, BackgroundPerfSampling, PerformanceChartMode,
+    TaskManagerReplacementState, TaskManagerReplacementStatus, ThemePreference,
 };
 use loom_ui_kit::hsla_to_rgb_u8;
 
@@ -431,21 +431,30 @@ fn settings_protected_dir_click_opens_dialog_and_chart_mode_persists(cx: &mut Te
         window.close_dialog(cx);
     });
 
-    // Switching Performance chart mode to Smooth persists and reloads cleanly.
+    // Switching Performance chart mode and background perf sampling persists and reloads cleanly.
     vcx.update(|window, cx| {
         UiCommands::set_performance_chart_mode(&store, PerformanceChartMode::Smooth, cx);
+        UiCommands::set_background_perf_sampling(&store, BackgroundPerfSampling::Normal2S, cx);
         window.draw(cx).clear(cx);
         assert_eq!(
             store.read(cx).settings().performance_chart_mode,
             PerformanceChartMode::Smooth
         );
+        assert_eq!(
+            store.read(cx).settings().background_perf_sampling,
+            BackgroundPerfSampling::Normal2S
+        );
     });
     let reloaded = ConfigStore::new(config_path)
         .load()
-        .expect("reload chart mode settings.toml");
+        .expect("reload performance section settings.toml");
     assert_eq!(
         reloaded.performance_chart_mode,
         PerformanceChartMode::Smooth
+    );
+    assert_eq!(
+        reloaded.background_perf_sampling,
+        BackgroundPerfSampling::Normal2S
     );
 
     drop(settings_view);

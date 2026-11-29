@@ -1,9 +1,10 @@
 //! Localization helpers wrapping `rust-i18n` for live `zh-CN` / `en-US` switching.
 
 use loom_types::{
-    DiskMediaType, LanguagePreference, NetConnectionType, PerformanceChartMode, PlatformKind,
-    PlatformProfile, ProcessArch, ProcessCategory, ProcessPriority, RefreshSpeed, ServiceState,
-    StartupImpact, StartupPage, ThemePreference, UacVirtualization, UserSessionState,
+    BackgroundPerfSampling, DiskMediaType, LanguagePreference, NetConnectionType,
+    PerformanceChartMode, PlatformKind, PlatformProfile, ProcessArch, ProcessCategory,
+    ProcessPriority, RefreshSpeed, ServiceState, StartupImpact, StartupPage, ThemePreference,
+    UacVirtualization, UserSessionState,
 };
 
 /// Applies `preference` to `rust-i18n`'s active global locale immediately.
@@ -45,6 +46,16 @@ pub(crate) fn refresh_speed_label(speed: RefreshSpeed) -> String {
         RefreshSpeed::Normal1S => tr("settings.speed_normal"),
         RefreshSpeed::Low2S => tr("settings.speed_low"),
         RefreshSpeed::Paused => tr("settings.speed_paused"),
+    }
+}
+
+/// Returns the localized label for a [`BackgroundPerfSampling`] cadence.
+pub(crate) fn background_perf_sampling_label(cadence: BackgroundPerfSampling) -> String {
+    match cadence {
+        BackgroundPerfSampling::Off => tr("settings.bg_perf_sampling_off"),
+        BackgroundPerfSampling::Low4S => tr("settings.bg_perf_sampling_low"),
+        BackgroundPerfSampling::Normal2S => tr("settings.bg_perf_sampling_normal"),
+        BackgroundPerfSampling::Fast1S => tr("settings.bg_perf_sampling_fast"),
     }
 }
 
