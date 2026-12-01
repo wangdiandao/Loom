@@ -351,6 +351,7 @@ impl AppShell {
             NavigationIntent::Navigate(route) => (route, None, None),
             NavigationIntent::JumpToDetails(key) => (Route::Details, Some(key), None),
             NavigationIntent::JumpToServices(pid) => (Route::Services, None, Some(pid)),
+            NavigationIntent::OpenAbout => (Route::Settings, None, None),
         };
         match route {
             Route::Processes => {
@@ -451,6 +452,14 @@ impl AppShell {
             }
             NavigationIntent::JumpToServices(pid) => {
                 self.navigate_to(Route::Services, None, Some(pid), window, cx);
+            }
+            NavigationIntent::OpenAbout => {
+                self.navigate_to(Route::Settings, None, None, window, cx);
+                if let ActivePage::Settings(settings) = &self.active_page {
+                    settings.update(cx, |view, cx| {
+                        view.scroll_to_bottom(window, cx);
+                    });
+                }
             }
         }
     }

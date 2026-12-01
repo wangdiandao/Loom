@@ -529,6 +529,7 @@ shell_hotkeys:
   menu_resume_updates: "恢复更新 (Space)"
   menu_force_refresh: "立即刷新 (F5)"
   menu_restart_explorer: "重启 Windows 资源管理器"
+  menu_about_and_updates: "关于与检查更新"
   explorer_restarting: "正在重启 Windows 资源管理器..."
   search_help_tooltip: "搜索语法帮助"
   search_help_title: "结构化搜索语法"

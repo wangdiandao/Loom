@@ -529,6 +529,7 @@ shell_hotkeys:
   menu_resume_updates: "Resume updates (Space)"
   menu_force_refresh: "Refresh now (F5)"
   menu_restart_explorer: "Restart Windows Explorer"
+  menu_about_and_updates: "About & Check for updates"
   explorer_restarting: "Restarting Windows Explorer..."
   search_help_tooltip: "Search syntax help"
   search_help_title: "Structured search syntax"

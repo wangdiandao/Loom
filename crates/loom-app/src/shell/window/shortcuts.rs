@@ -115,6 +115,30 @@ impl AppShell {
                 UiCommands::toggle_pause_refresh(&self.store, cx);
                 cx.stop_propagation();
             }
+            "end" => {
+                if let super::ActivePage::Settings(settings) = &self.active_page {
+                    settings.update(cx, |view, cx| view.scroll_to_bottom(window, cx));
+                    cx.stop_propagation();
+                }
+            }
+            "home" => {
+                if let super::ActivePage::Settings(settings) = &self.active_page {
+                    settings.update(cx, |view, cx| view.scroll_to_top(cx));
+                    cx.stop_propagation();
+                }
+            }
+            "pagedown" => {
+                if let super::ActivePage::Settings(settings) = &self.active_page {
+                    settings.update(cx, |view, cx| view.scroll_by_delta(-360.0, cx));
+                    cx.stop_propagation();
+                }
+            }
+            "pageup" => {
+                if let super::ActivePage::Settings(settings) = &self.active_page {
+                    settings.update(cx, |view, cx| view.scroll_by_delta(360.0, cx));
+                    cx.stop_propagation();
+                }
+            }
             _ => {}
         }
     }

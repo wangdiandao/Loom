@@ -241,6 +241,19 @@ impl AppShell {
                             );
                         }
 
+                        let shell_about = shell_for_tools.clone();
+                        menu = menu.separator().item(
+                            PopupMenuItem::new(i18n::tr("shell_hotkeys.menu_about_and_updates"))
+                                .icon(IconName::Info)
+                                .on_click(move |_, window, cx| {
+                                    shell_about.send(
+                                        crate::shell::nav::NavigationIntent::OpenAbout,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                        );
+
                         menu
                     }),
             )
