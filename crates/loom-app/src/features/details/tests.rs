@@ -356,7 +356,7 @@ fn details_smart_copy_formats_short_and_structured_summary() {
 }
 
 #[gpui_kit::test]
-fn details_view_hover_freeze_ime_search_copy_and_csv_payload(cx: &mut gpui_kit::TestAppContext) {
+fn details_view_ime_search_copy_and_csv_payload(cx: &mut gpui_kit::TestAppContext) {
     use gpui_kit::{AppContext as _, EntityInputHandler as _, VisualTestContext, px, size};
     use loom_config::{AppSettings, ConfigStore};
     use loom_engine::EngineCoordinator;
@@ -421,17 +421,6 @@ fn details_view_hover_freeze_ime_search_copy_and_csv_payload(cx: &mut gpui_kit::
         cx.notify();
     });
     vcx.update(|window, cx| window.draw(cx).clear(cx));
-
-    table.update(&mut vcx, |table, cx| {
-        table.delegate_mut().set_table_hovered(true, cx);
-        assert!(table.delegate().order_freeze.is_frozen());
-        table.delegate_mut().set_header_hovered(true, cx);
-        assert!(!table.delegate().order_freeze.is_frozen());
-        table.delegate_mut().set_header_hovered(false, cx);
-        assert!(table.delegate().order_freeze.is_frozen());
-        table.delegate_mut().set_table_hovered(false, cx);
-        assert!(!table.delegate().order_freeze.is_frozen());
-    });
 
     view.update_in(&mut vcx, |this, window, cx| {
         this.replace_text_in_range(None, "gpu", window, cx);

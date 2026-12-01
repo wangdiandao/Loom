@@ -24,11 +24,8 @@ use gpui_kit::component::{ElementExt as _, IconName, Size, v_flex};
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Task, Window, div, px,
+    ParentElement as _, Pixels, Render, Styled as _, Subscription, Task, Window, div, px,
 };
-use loom_engine::{EngineCommand, EngineCoordinator};
-use loom_pal::NativeBackend;
 use loom_types::{
     CapabilityFlags, LanguagePreference, MonitorDomain, PlatformProfile, ProcessRowKind,
     ProcessTableSlice, ProcessViewMode,
@@ -64,7 +61,6 @@ struct PendingProcessesSnapshot {
 /// allowing `gpui-fast` to splice the table entity into the retained shell/toolbar frame.
 pub(crate) struct ProcessesView {
     store: Entity<UiStore>,
-    coordinator: Arc<EngineCoordinator<NativeBackend>>,
     _processes_lease: ScopedMonitorLease,
     table: Entity<TableState<ProcessesTableDelegate>>,
     table_pane: Entity<DataTablePane<ProcessesTableDelegate>>,
@@ -79,14 +75,6 @@ pub(crate) struct ProcessesView {
     pending_snapshot: Option<PendingProcessesSnapshot>,
     scroll_flush_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
-}
-
-impl Drop for ProcessesView {
-    fn drop(&mut self) {
-        let _ = self
-            .coordinator
-            .send_command(EngineCommand::SetProcessOrderFreeze(false));
-    }
 }
 
 impl Focusable for ProcessesView {
@@ -105,17 +93,9 @@ impl ProcessesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (
-            coordinator,
-            processes_lease,
-            view_mode,
-            hide_system_processes,
-            last_locale,
-            initial_query,
-        ) = {
+        let (processes_lease, view_mode, hide_system_processes, last_locale, initial_query) = {
             let s = store.read(cx);
             (
-                Arc::clone(s.coordinator()),
                 s.acquire_lease(MonitorDomain::Processes),
                 s.snapshot().processes.view_mode,
                 s.settings().hide_windows_system_processes,
@@ -239,10 +219,7 @@ impl ProcessesView {
                             let platform = d.platform;
                             d.locale = ProcessesLocaleCache::build(platform);
                             d.section_header_cache = [None, None, None];
-                            let next_tip = d.locale.sort_paused_tooltip.clone();
-                            let badge = d.sort_paused_badge.clone();
                             d.invalidate_viewport_fingerprint();
-                            badge.update(cx, |b, cx| b.set_tooltip(next_tip, cx));
                             table.refresh(cx);
                         } else if mode_changed {
                             d.invalidate_viewport_fingerprint();
@@ -375,7 +352,6 @@ impl ProcessesView {
 
         let mut view = Self {
             store,
-            coordinator,
             _processes_lease: processes_lease,
             table,
             table_pane,
@@ -707,16 +683,11 @@ impl Render for ProcessesView {
             .child(toolbar)
             .child(
                 div()
-                    .id("processes-table-hover-zone")
+                    .id("processes-table-container")
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        this.table.update(cx, |table, cx| {
-                            table.delegate_mut().set_table_hovered(*hovered, cx);
-                        });
-                    }))
                     .capture_any_mouse_down(cx.listener(
                         move |this, event: &MouseDownEvent, _, cx| {
                             if event.button != MouseButton::Right {

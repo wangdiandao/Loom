@@ -244,7 +244,7 @@ fn split_datatable_updates_rows_without_rerendering_outer_toolbar_and_supports_s
 }
 
 #[gpui_kit::test]
-fn processes_view_hover_freeze_ime_search_copy_export_and_diagnostics(cx: &mut TestAppContext) {
+fn processes_view_ime_search_copy_export_and_diagnostics(cx: &mut TestAppContext) {
     use std::sync::Arc;
 
     use gpui_kit::EntityInputHandler as _;
@@ -407,21 +407,7 @@ fn processes_view_hover_freeze_ime_search_copy_export_and_diagnostics(cx: &mut T
     });
     vcx.update(|window, cx| window.draw(cx).clear(cx));
 
-    // 1. Pause-sort-on-hover transitions & amber indicator draw cleanly.
-    table.update(&mut vcx, |table, cx| {
-        table.delegate_mut().set_table_hovered(true, cx);
-        assert!(table.delegate().order_freeze.is_frozen());
-    });
-    vcx.update(|window, cx| window.draw(cx).clear(cx));
-    table.update(&mut vcx, |table, cx| {
-        table.delegate_mut().set_context_menu_open(true, cx);
-        table.delegate_mut().set_table_hovered(false, cx);
-        assert!(table.delegate().order_freeze.is_frozen());
-        table.delegate_mut().set_context_menu_open(false, cx);
-        assert!(!table.delegate().order_freeze.is_frozen());
-    });
-
-    // 2. Direct type-to-search with CJK IME composition (cancel preserves previous query, commit updates UiStore).
+    // 1. Direct type-to-search with CJK IME composition (cancel preserves previous query, commit updates UiStore).
     view.update_in(&mut vcx, |this, window, cx| {
         this.replace_text_in_range(None, "edge", window, cx);
     });
@@ -830,8 +816,7 @@ fn processes_view_right_click_column_coord_long_cmdline_cap_and_viewport_dirty_s
     assert!(notified_v3, "visible row CPU change must notify TableState");
 
     // 5. Programmatic selection re-anchoring preserves last_viewport_fingerprint across
-    //    the emitted TableEvent::SelectRow callback, and hover-freeze transitions update
-    //    the isolated SortPausedBadge without clearing the table's viewport fingerprint.
+    //    the emitted TableEvent::SelectRow callback.
     let mut reordered = make_rows(250, 999);
     reordered.swap(0, 3);
     let slice_v4 = Arc::new(ProcessTableSlice {
@@ -854,16 +839,6 @@ fn processes_view_right_click_column_coord_long_cmdline_cap_and_viewport_dirty_s
             .last_viewport_fingerprint
             .is_some()),
         "programmatic selection re-anchoring must not self-invalidate last_viewport_fingerprint"
-    );
-
-    let fp_before_hover = table.read_with(&vcx, |t, _| t.delegate().last_viewport_fingerprint);
-    table.update(&mut vcx, |t, cx| {
-        t.delegate_mut().set_table_hovered(true, cx);
-    });
-    assert_eq!(
-        table.read_with(&vcx, |t, _| t.delegate().last_viewport_fingerprint),
-        fp_before_hover,
-        "hover-freeze transition must update isolated SortPausedBadge without clearing viewport fingerprint"
     );
 
     // 6. ProcessesView holds MonitorDomain::Processes while mounted.

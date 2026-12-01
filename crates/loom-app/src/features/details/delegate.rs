@@ -10,11 +10,10 @@ use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Size, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Empty, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, SharedString, Stateful, Styled as _, Subscription, WeakEntity,
-    Window, div, img, prelude::FluentBuilder as _, px,
+    App, Context, Div, Empty, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, Stateful, Styled as _, WeakEntity, Window, div, img, prelude::FluentBuilder as _,
+    px,
 };
-use loom_engine::EngineCommand;
 use loom_types::{
     CapabilityFlags, DetailsRowProjection, DetailsTableSlice, DetailsViewMode, PlatformProfile,
     ProcessKey, ProcessStatusFlags,
@@ -27,12 +26,11 @@ use loom_ui_kit::{
 use crate::bridge::{UiCommands, UiStore};
 use crate::features::table_columns::{
     ColumnKey, ColumnToggleItem, CopyRowFields, HeaderMenuAction, IconRenderCache,
-    ListViewTelemetryKind, OrderFreezeState, ScrollBurstCoalescer, SortPausedBadge,
-    TableColumnLayout, build_column_header_menu, expand_chevron_button,
-    leak_warning_badge_with_prefix, list_telemetry, open_select_columns_dialog, render_metric_cell,
-    render_mono_numeric_cell, render_mono_preview_cell, render_table_empty_state,
-    render_table_header_row, render_table_th_cell, render_text_cell, resolve_budgeted_icon,
-    to_column_sort, track_context_menu_focus,
+    ListViewTelemetryKind, ScrollBurstCoalescer, TableColumnLayout, build_column_header_menu,
+    expand_chevron_button, leak_warning_badge_with_prefix, list_telemetry,
+    open_select_columns_dialog, render_metric_cell, render_mono_numeric_cell,
+    render_mono_preview_cell, render_table_empty_state, render_table_header_row,
+    render_table_th_cell, render_text_cell, resolve_budgeted_icon, to_column_sort,
 };
 use crate::shell::ShellHandle;
 
@@ -59,9 +57,6 @@ pub(super) struct DetailsTableDelegate {
     pub(super) highlighted_key: Option<ProcessKey>,
     pub(super) pending_scroll_key: Option<ProcessKey>,
     pub(super) last_right_clicked_col: Option<usize>,
-    pub(super) order_freeze: OrderFreezeState,
-    pub(super) sort_paused_badge: Entity<SortPausedBadge>,
-    menu_focus_subs: Vec<Subscription>,
     pub(super) column_layout: TableColumnLayout<DetailsColumn>,
     pub(super) icon_cache: IconRenderCache,
     pub(super) icon_catchup_scheduled: bool,
@@ -103,9 +98,6 @@ impl DetailsTableDelegate {
         }
         let initial_rows_len = details.rows.len();
         let locale = DetailsLocaleCache::build(platform);
-        let sort_paused_tip = locale.sort_paused_tooltip.clone();
-        let sort_paused_badge =
-            cx.new(|_| SortPausedBadge::new("details-sort-paused", sort_paused_tip));
 
         Self {
             store,
@@ -121,9 +113,6 @@ impl DetailsTableDelegate {
             highlighted_key,
             pending_scroll_key: highlighted_key,
             last_right_clicked_col: None,
-            order_freeze: OrderFreezeState::default(),
-            sort_paused_badge,
-            menu_focus_subs: Vec::new(),
             column_layout,
             icon_cache: IconRenderCache::new(),
             icon_catchup_scheduled: false,
@@ -166,37 +155,6 @@ impl DetailsTableDelegate {
             self.highlighted_key,
             self.total_ram_bytes,
         )
-    }
-
-    fn apply_order_freeze_transition(
-        &mut self,
-        transition: Option<bool>,
-        cx: &mut Context<TableState<Self>>,
-    ) {
-        if let Some(frozen) = transition {
-            let _ = self
-                .store
-                .read(cx)
-                .dispatch_command(EngineCommand::SetDetailsOrderFreeze(frozen));
-            self.sort_paused_badge.update(cx, |badge, cx| {
-                badge.set_frozen(frozen, cx);
-            });
-        }
-    }
-
-    pub(super) fn set_table_hovered(&mut self, hovered: bool, cx: &mut Context<TableState<Self>>) {
-        let transition = self.order_freeze.set_table_hovered(hovered);
-        self.apply_order_freeze_transition(transition, cx);
-    }
-
-    pub(super) fn set_header_hovered(&mut self, hovered: bool, cx: &mut Context<TableState<Self>>) {
-        let transition = self.order_freeze.set_header_hovered(hovered);
-        self.apply_order_freeze_transition(transition, cx);
-    }
-
-    pub(super) fn set_context_menu_open(&mut self, open: bool, cx: &mut Context<TableState<Self>>) {
-        let transition = self.order_freeze.set_context_menu_open(open);
-        self.apply_order_freeze_transition(transition, cx);
     }
 
     fn format_cell_text(&self, row: &DetailsRowProjection, col: DetailsColumn) -> String {
@@ -550,7 +508,6 @@ impl TableDelegate for DetailsTableDelegate {
             "details-column-header",
             "details-header-bg-menu",
             cx,
-            |table, hovered, cx| table.delegate_mut().set_header_hovered(hovered, cx),
             move |menu, window, cx| {
                 Self::build_header_context_menu(menu, None, table_weak.clone(), window, cx)
             },
@@ -578,7 +535,6 @@ impl TableDelegate for DetailsTableDelegate {
             is_active_sort,
             col.is_heatmap(),
             col.right_aligned(),
-            &self.sort_paused_badge,
             cx,
             move |table, cx| table.delegate_mut().trigger_sort_col(col_ix, cx),
             move |menu, window, cx| {
@@ -878,10 +834,7 @@ impl TableDelegate for DetailsTableDelegate {
             clicked_column,
         };
 
-        self.set_context_menu_open(true, cx);
-
-        let root_focus = menu.focus_handle(cx);
-        let (built_menu, submenu_handles) = build_row_context_menu(
+        build_row_context_menu(
             menu,
             &self.store,
             &self.shell_handle,
@@ -890,18 +843,7 @@ impl TableDelegate for DetailsTableDelegate {
             self.capabilities,
             window,
             cx,
-        );
-
-        track_context_menu_focus(
-            &mut self.menu_focus_subs,
-            root_focus,
-            submenu_handles,
-            window,
-            cx,
-            |table, cx| table.delegate_mut().set_context_menu_open(false, cx),
-        );
-
-        built_menu
+        )
     }
 
     fn row_label(&self, row_ix: usize, _cx: &App) -> Option<SharedString> {

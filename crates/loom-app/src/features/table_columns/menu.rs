@@ -1,5 +1,4 @@
-//! Column header context menu, **Select columns** modal dialog, smart row copy submenu,
-//! and shared context-menu focus-out tracking.
+//! Column header context menu, **Select columns** modal dialog, and smart row copy submenu.
 
 use std::rc::Rc;
 
@@ -8,12 +7,10 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::table::{TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme as _, IconName, WindowExt as _, v_flex};
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div,
-    px,
+    App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Window, div, px,
 };
 
 use crate::i18n;
@@ -226,36 +223,6 @@ pub(crate) fn open_select_columns_dialog(
             .on_ok(move |_, _, cx| ok_view.update(cx, |view, cx| view.try_apply(cx)))
             .child(dialog_view.clone())
     });
-}
-
-/// Tracks focus across a root row [`PopupMenu`] and its submenus, invoking `on_dismiss`
-/// once focus leaves all menu surfaces so order-freeze unfreezes reliably.
-pub(crate) fn track_context_menu_focus<D: TableDelegate>(
-    subs_out: &mut Vec<Subscription>,
-    root_focus: FocusHandle,
-    submenu_handles: Vec<FocusHandle>,
-    window: &mut Window,
-    cx: &mut Context<TableState<D>>,
-    on_dismiss: impl Fn(&mut TableState<D>, &mut Context<TableState<D>>) + Copy + 'static,
-) {
-    let mut tracked_handles = Vec::with_capacity(1 + submenu_handles.len());
-    tracked_handles.push(root_focus);
-    tracked_handles.extend(submenu_handles);
-    let tracked = Rc::new(tracked_handles);
-
-    subs_out.clear();
-    for handle in tracked.iter() {
-        let all_handles = Rc::clone(&tracked);
-        let sub = cx.on_focus_out(handle, window, move |table, _, window, cx| {
-            let still_in_menu = all_handles
-                .iter()
-                .any(|h| h.is_focused(window) || h.contains_focused(window, cx));
-            if !still_in_menu {
-                on_dismiss(table, cx);
-            }
-        });
-        subs_out.push(sub);
-    }
 }
 
 // ---------------------------------------------------------------------------

@@ -194,7 +194,6 @@ pub(super) struct ProcessesLocaleCache {
     col_labels: [SharedString; 12],
     pub(super) col_disk_io: SharedString,
     pub(super) col_disk_io_tooltip: SharedString,
-    pub(super) sort_paused_tooltip: SharedString,
     pub(super) status_labels: StatusLabels,
     pub(super) status_elevated: SharedString,
     pub(super) status_running: SharedString,
@@ -224,7 +223,6 @@ impl ProcessesLocaleCache {
             ],
             col_disk_io: i18n::tr("processes.col_disk_io").into(),
             col_disk_io_tooltip: i18n::tr("processes.col_disk_io_tooltip").into(),
-            sort_paused_tooltip: i18n::tr("proc_ux_sort_paused_tooltip").into(),
             status_labels: StatusLabels::new(
                 i18n::tr("processes.status_efficiency"),
                 i18n::tr("processes.status_suspended"),

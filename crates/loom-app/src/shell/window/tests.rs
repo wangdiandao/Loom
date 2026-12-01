@@ -237,3 +237,112 @@ fn shell_hotkeys_route_navigation_pause_search_esc_and_ctrl_freeze(cx: &mut Test
 
     coordinator.shutdown();
 }
+
+#[gpui_kit::test]
+fn titlebar_search_box_position_stays_fixed_during_ctrl_freeze_and_pause(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let config_store = ConfigStore::new(dir.path().join("settings.toml"));
+    let settings = AppSettings {
+        refresh_speed: RefreshSpeed::High500Ms,
+        ..AppSettings::default()
+    };
+    let backend = NativeBackend::initialize().expect("init native backend");
+    let coordinator =
+        Arc::new(EngineCoordinator::new(backend, settings.clone()).expect("start coordinator"));
+    let store = cx.new(|cx| UiStore::new(Arc::clone(&coordinator), config_store, settings, cx));
+
+    for width in [1200.0_f32, 760.0_f32] {
+        let mut shell_entity = None;
+        let window_options = gpui_kit::WindowOptions {
+            window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
+                point(px(0.), px(0.)),
+                gpui_kit::size(px(width), px(700.)),
+            ))),
+            ..Default::default()
+        };
+        let window = cx.update(|cx| {
+            cx.open_window(window_options, |window, cx| {
+                let shell = cx.new(|cx| AppShell::new(store.clone(), Route::Processes, window, cx));
+                shell_entity = Some(shell.clone());
+                cx.new(|cx| gpui_kit::base::Root::new(shell, window, cx))
+            })
+            .unwrap()
+        });
+        let shell = shell_entity.expect("AppShell created");
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let baseline = shell.read_with(&vcx, |s, _| s.search_input_bounds.get());
+        let right_bounds = shell.read_with(&vcx, |s, _| s.titlebar_right_slot_bounds.get());
+        assert!(
+            baseline.size.width > px(100.0),
+            "search input should have non-trivial width at window width {width}"
+        );
+        assert!(
+            baseline.right() < right_bounds.left(),
+            "search input ({baseline:?}) must not overlap right slot ({right_bounds:?}) at window width {width}"
+        );
+        assert!(
+            right_bounds.right() <= px(width) - px(96.0),
+            "right TitleBar slot ({right_bounds:?}) must leave room for Windows caption controls at window width {width}"
+        );
+
+        // Hold Ctrl -> shows `Frozen (Ctrl)` badge in the right TitleBar slot.
+        vcx.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                    modifiers: Modifiers {
+                        control: true,
+                        ..Modifiers::default()
+                    },
+                    capslock: Capslock::default(),
+                }),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+        });
+        assert!(store.read_with(&vcx, |s, _| s.is_temp_frozen()));
+        let frozen_bounds = shell.read_with(&vcx, |s, _| s.search_input_bounds.get());
+        assert_eq!(
+            frozen_bounds, baseline,
+            "Hold-Ctrl freeze badge must not shift or resize search input at window width {width}"
+        );
+
+        // Release Ctrl -> returns to baseline.
+        vcx.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                    modifiers: Modifiers::default(),
+                    capslock: Capslock::default(),
+                }),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+        });
+        assert_eq!(
+            shell.read_with(&vcx, |s, _| s.search_input_bounds.get()),
+            baseline,
+            "releasing Ctrl must preserve baseline search input bounds at window width {width}"
+        );
+
+        // Toggle Pause -> shows `Paused` button in the right TitleBar slot.
+        vcx.simulate_keystrokes("p");
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            store.read_with(&vcx, |s, _| s.settings().refresh_speed),
+            RefreshSpeed::Paused
+        );
+        let paused_bounds = shell.read_with(&vcx, |s, _| s.search_input_bounds.get());
+        assert_eq!(
+            paused_bounds, baseline,
+            "Paused badge must not shift or resize search input at window width {width}"
+        );
+
+        // Restore live refresh before next width iteration.
+        vcx.simulate_keystrokes("p");
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    coordinator.shutdown();
+}

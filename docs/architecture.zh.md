@@ -241,7 +241,7 @@ crates/loom-app/src/
   - 指标与热力图列统一使用等宽字体（`mono_font_family`）+ `MetricDisplay`（数值部分严格限定在 `gpui-fast::NumberShaping` 字符集内，辅以静态整数表、惰性分块十分位与有符号增量查找表及有界 `RowTextCache`，零热力级别跳过冗余圆角与透明背景样式）；
   - `IconRenderCache` 强制单帧 GPU 纹理上传预算（`MAX_ICON_UPLOADS_PER_FRAME = 6`）：命中缓存零配额消耗，超出配额的未缓存图标当帧以轻量矢量图标占位并通过 `window.on_next_frame` 在下一刷新周期自动补齐，消除快速滚动经过大量新进程时的纹理上传毛刺；
   - `CommandLine`/`ExePath` 等长文本列在单元格渲染层按 256 字符做单行安全截断，且仅在内容可能超出列宽截断时按需挂载 `Stateful` ID 与 `Tooltip`（复制与 CSV 导出始终保留完整文本）；纯文本单元格与无徽章名称列压平多余容器嵌套以减少 Taffy 布局节点；
-  - 表级单一右键捕获结合 `TableColumnLayout::column_index_at_x` 动态定位点击列（替代逐单元格事件监听器）、轻量折叠箭头、空状态微章短路、独立表头排序暂停徽章 Entity（悬停冻结切换不触发整表重绘）、独立工具栏选中态操作按钮 Entity（`ToolbarActionButton`，行选中切换仅刷新目标按钮而不重绘外层页面工具栏）与条件化 `a11y` 拼接；
+  - 表级单一右键捕获结合 `TableColumnLayout::column_index_at_x` 动态定位点击列（替代逐单元格事件监听器）、轻量折叠箭头、空状态微章短路、独立工具栏选中态操作按钮 Entity（`ToolbarActionButton`，行选中切换仅刷新目标按钮而不重绘外层页面工具栏）与条件化 `a11y` 拼接；
   - 基于 `visible_rows_changed`/`visible_columns_changed` 与 `ViewportFingerprint` 的视口脏检查（程序选中重锚定不自清指纹）、跨路径 `O(1)` 选中行提示索引缓存（`selected_row_hint`）、`ScrollBurstCoalescer`（`150 ms` 静默防抖 / `500 ms` 强制上限，用户主动操作立即旁路）以及零分配原子列表渲染遥测（`ListTelemetryRegistry`，记录提交耗时、指纹跳过率、滚动合并与图标限流计数并隐私安全地输出至诊断摘要与 `tracing::debug!`），在快速滚动期间保护 `gpui-fast` GPU Scroll Layers 瓦片命中。GPUI 主线程在 `TableDelegate::render_td` 中仅对视口可见行与可见列做 `O(1)` 索引读取（目标 UI 线程单帧 `< 0.5 ms`，交互滚动稳跑 `120 FPS`）。
 
 ### 5.2 `gpui-kit` 组件映射
@@ -250,7 +250,7 @@ crates/loom-app/src/
 | :--- | :--- | :--- |
 | **窗口顶栏与全局搜索** | `Root` + `TitleBar` + `Input` | 居中搜索框支持结构化语法（`,` 或、空格与、`!`/`-` 取反、`pid:`、`user:`、`cpu:`、`mem:`、`status:`、按需 `:PORT`）与键盘快捷键（`Ctrl+F`、`Ctrl+1..8`、`F5`、`Space`、按住 `Ctrl` 临时冻结） |
 | **左侧导航与底部设置** | `Sidebar`、`SidebarMenu`、`SidebarMenuItem`、`SidebarFooter` | 汉堡按钮控制 `.collapsed(bool)` 展开/图标态，底部固定「设置」 |
-| **虚拟化业务表格与树表** | `DataTable` + `TableState<D>` + `TableDelegate` | 首列左固定（`fixed_left`）组合 `h_flex().pl(px(depth * 16.))` + 轻量折叠箭头 + 降采样 `Img`；指标列统一等宽字体（`NumberShaping` 友好）；滚动列双向虚拟化与视口脏检查 + 滚动突发合并；默认排序迟滞 + 悬停暂停排序防跳行；防公式注入 UTF-8 BOM CSV 导出；WebView2 宿主归因与零系统调用泄漏预警标识；表级单一右键菜单与坐标列命中 |
+| **虚拟化业务表格与树表** | `DataTable` + `TableState<D>` + `TableDelegate` | 首列左固定（`fixed_left`）组合 `h_flex().pl(px(depth * 16.))` + 轻量折叠箭头 + 降采样 `Img`；指标列统一等宽字体（`NumberShaping` 友好）；滚动列双向虚拟化与视口脏检查 + 滚动突发合并；默认排序迟滞 + 按住 `Ctrl` 临时冻结；防公式注入 UTF-8 BOM CSV 导出；WebView2 宿主归因与零系统调用泄漏预警标识；表级单一右键菜单与坐标列命中 |
 | **多级右键菜单** | `PopupMenu` / `.context_menu(...)` | 支持勾选标记（`✓ 效能模式`）、挂起/恢复、重启资源管理器、文件占用查找、复制摘要、分隔线与二级子菜单（`设置优先级 >`、`资源值 >`） |
 | **性能页左栏设备微缩波形图** | `v_virtual_list` + `AreaChart` / `Plot` | 缺口感知微缩波形卡片（支持「经典」线性与「平滑」单调三次连续流双模式），磁盘/网卡保持打开期稳定排序（`merge_stable_order`）、阶梯网卡坐标与诚实的「休眠 (D3)」/ `—` GPU 读数 |
 | **CPU 总体+内核双层图 & 多核网格** | 多序列 `AreaChart` / `Plot` + 自适应网格容器 | 总体视图与每逻辑核网格均支持双序列渲染总利用率与每核内核时间（`per_core_kernel_history`）渐变；自适应逻辑核网格（`compute_core_grid_layout`，`8%` 缩放迟滞与 `Full`/`Short`/`Hidden` 渐进标题）按 `P`/`E`/`LP-E` 异构着色 |
