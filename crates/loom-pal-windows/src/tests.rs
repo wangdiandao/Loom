@@ -883,3 +883,72 @@ fn write_minidump_writes_mdmp_magic_and_pre_cancel_leaves_no_file() {
     let _ = std::fs::remove_file(&dump_path);
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn elevated_slow_prober_resolves_service_accounts_or_skips_when_standard() {
+    if !WindowsSystemOperator::new().is_elevated() {
+        return;
+    }
+
+    let backend = WindowsBackend::initialize().expect("WindowsBackend::initialize");
+    let mut fast = backend.create_fast_sampler().expect("create_fast_sampler");
+    let prober = backend.create_slow_prober().expect("create_slow_prober");
+
+    assert!(
+        crate::handle::ensure_debug_privilege_enabled(),
+        "elevated process should be able to activate SeDebugPrivilege"
+    );
+
+    let mut scratch = ProcessSampleScratch::default();
+    fast.sample_processes(&mut scratch)
+        .expect("sample_processes");
+
+    let mut saw_local_service = false;
+    let mut saw_network_service = false;
+    let mut saw_system_pid4 = false;
+
+    for sample in &scratch.samples {
+        if sample.key.pid == 4 {
+            if let Ok(meta) = prober.probe_process(sample.key)
+                && meta
+                    .user_name
+                    .as_deref()
+                    .is_some_and(|u| u.to_ascii_uppercase().ends_with("SYSTEM"))
+            {
+                saw_system_pid4 = true;
+            }
+            continue;
+        }
+
+        let image_name = scratch.str_slice(sample.name_offset, sample.name_len);
+        if !image_name.eq_ignore_ascii_case("svchost.exe") {
+            continue;
+        }
+
+        let Ok(meta) = prober.probe_process(sample.key) else {
+            continue;
+        };
+        let Some(user) = meta.user_name.as_deref() else {
+            continue;
+        };
+        let upper = user.to_ascii_uppercase();
+        if upper.ends_with("LOCAL SERVICE") && meta.exe_path.is_some() {
+            saw_local_service = true;
+        } else if upper.ends_with("NETWORK SERVICE") && meta.exe_path.is_some() {
+            saw_network_service = true;
+        }
+    }
+
+    assert!(
+        saw_local_service,
+        "elevated prober must resolve LOCAL SERVICE account and exe_path on svchost.exe"
+    );
+    assert!(
+        saw_network_service,
+        "elevated prober must resolve NETWORK SERVICE account and exe_path on svchost.exe"
+    );
+    assert!(
+        saw_system_pid4,
+        "elevated prober must resolve SYSTEM owner for System (PID 4) via WTS fallback"
+    );
+}

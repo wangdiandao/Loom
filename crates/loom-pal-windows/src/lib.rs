@@ -135,6 +135,7 @@ impl PlatformBackend for WindowsBackend {
     }
 
     fn initialize() -> Result<Self, PalError> {
+        handle::ensure_debug_privilege_enabled();
         Ok(Self::default())
     }
 
