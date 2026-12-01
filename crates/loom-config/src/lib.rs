@@ -927,7 +927,10 @@ theme = "Dark"
         };
         store.save(&blank_skip).expect("save blank skip");
         assert_eq!(
-            store.load().expect("reload blank skip").skipped_update_version,
+            store
+                .load()
+                .expect("reload blank skip")
+                .skipped_update_version,
             None
         );
     }

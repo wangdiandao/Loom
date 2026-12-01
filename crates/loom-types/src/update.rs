@@ -96,8 +96,16 @@ fn compare_prerelease(a: &str, b: &str) -> Ordering {
                 if ai == bi {
                     continue;
                 }
-                let a_num = ai.bytes().all(|c| c.is_ascii_digit()).then(|| ai.parse::<u128>().ok()).flatten();
-                let b_num = bi.bytes().all(|c| c.is_ascii_digit()).then(|| bi.parse::<u128>().ok()).flatten();
+                let a_num = ai
+                    .bytes()
+                    .all(|c| c.is_ascii_digit())
+                    .then(|| ai.parse::<u128>().ok())
+                    .flatten();
+                let b_num = bi
+                    .bytes()
+                    .all(|c| c.is_ascii_digit())
+                    .then(|| bi.parse::<u128>().ok())
+                    .flatten();
                 let ord = match (a_num, b_num) {
                     (Some(an), Some(bn)) => an.cmp(&bn),
                     (Some(_), None) => Ordering::Less,
@@ -362,7 +370,10 @@ impl UpdateState {
     pub const fn is_busy(&self) -> bool {
         matches!(
             self,
-            Self::Checking | Self::Downloading { .. } | Self::Verifying { .. } | Self::Applying { .. }
+            Self::Checking
+                | Self::Downloading { .. }
+                | Self::Verifying { .. }
+                | Self::Applying { .. }
         )
     }
 }
