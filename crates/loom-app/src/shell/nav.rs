@@ -151,6 +151,8 @@ pub(crate) enum NavigationIntent {
     JumpToDetails(ProcessKey),
     /// Switch to [`Route::Services`] and filter/highlight services hosted by the given PID.
     JumpToServices(u32),
+    /// Switch to [`Route::Settings`] and scroll directly to the bottom About & Updates section.
+    OpenAbout,
 }
 
 type NavDispatcher = Rc<dyn Fn(NavigationIntent, &mut Window, &mut App)>;

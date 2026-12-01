@@ -763,4 +763,36 @@ impl UiCommands {
             .read(cx)
             .dispatch_command_with_reply(EngineCommand::SetAdminStartup(enabled))
     }
+
+    /// Enables or disables automatic startup update checks and persists the preference.
+    pub(crate) fn set_auto_check_updates(store: &Entity<UiStore>, enabled: bool, cx: &mut App) {
+        if store.read(cx).settings().auto_check_updates == enabled {
+            return;
+        }
+        store.update(cx, |store, cx| {
+            let _ = store.update_settings(|s| s.auto_check_updates = enabled, cx);
+        });
+    }
+
+    /// Persists or clears the semantic version skipped during automatic update checks.
+    pub(crate) fn set_skipped_update_version(
+        store: &Entity<UiStore>,
+        version: Option<String>,
+        cx: &mut App,
+    ) {
+        let normalized = version.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        });
+        if store.read(cx).settings().skipped_update_version == normalized {
+            return;
+        }
+        store.update(cx, |store, cx| {
+            let _ = store.update_settings(|s| s.skipped_update_version = normalized, cx);
+        });
+    }
 }

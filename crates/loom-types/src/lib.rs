@@ -13,6 +13,7 @@ pub mod prefs;
 pub mod process;
 pub mod snapshot;
 pub mod time;
+pub mod update;
 
 pub use control::{
     AdminStartupStatus, CapabilityFlags, FileLockHolder, ProcessSocketRecord, RunTaskRequest,
@@ -44,6 +45,10 @@ pub use snapshot::{
     UserSessionProcess, UserSessionRecord, UserSessionState, UsersRowProjection, UsersSlice,
 };
 pub use time::Timestamp100Ns;
+pub use update::{
+    InstallKind, PreparedUpdate, SemVer, UPDATE_MANIFEST_SCHEMA_VERSION, UpdateArtifact,
+    UpdateDownloadProgress, UpdateInfo, UpdateManifest, UpdateState,
+};
 
 #[cfg(test)]
 mod tests {

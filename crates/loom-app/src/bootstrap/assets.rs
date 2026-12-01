@@ -11,10 +11,12 @@ icon_assets!(
         Activity,
         CircleQuestionMark,
         Download,
+        ExternalLink,
         FileLock,
         LayoutList,
         List,
         ListTree,
+        Shield,
     ]
 );
 
@@ -57,12 +59,15 @@ mod tests {
             AssetIconName::CircleQuestionMark,
             AssetIconName::Copy,
             AssetIconName::Download,
+            AssetIconName::ExternalLink,
             AssetIconName::EyeOff,
             AssetIconName::FileLock,
+            AssetIconName::Github,
             AssetIconName::LayoutList,
             AssetIconName::List,
             AssetIconName::ListTree,
             AssetIconName::RotateCw,
+            AssetIconName::Shield,
         ];
 
         for icon in icons {

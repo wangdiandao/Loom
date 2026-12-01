@@ -32,6 +32,7 @@ pub mod services;
 pub mod slow_prober;
 pub mod startup;
 pub mod taskmgr;
+pub mod updater;
 pub mod users;
 pub mod window;
 

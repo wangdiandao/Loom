@@ -113,6 +113,12 @@ pub struct AppSettings {
     /// Hide core Windows system processes in the Processes view when enabled.
     #[serde(default)]
     pub hide_windows_system_processes: bool,
+    /// Automatically check GitHub Releases for newer versions on desktop startup.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    /// Semantic version string the user chose to skip during automatic update checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_update_version: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -144,6 +150,8 @@ impl Default for AppSettings {
             show_leak_warnings: true,
             leak_ignored_paths: Vec::new(),
             hide_windows_system_processes: false,
+            auto_check_updates: true,
+            skipped_update_version: None,
         }
     }
 }
@@ -174,21 +182,26 @@ impl AppSettings {
         sanitize_string_list(&mut self.run_task_history, Some(MAX_RUN_TASK_HISTORY));
         self.sanitize_global_hotkey();
         sanitize_string_list(&mut self.leak_ignored_paths, None);
+        sanitize_optional_string(&mut self.skipped_update_version);
     }
 
     /// Normalizes `global_hotkey` by trimming whitespace and collapsing blank strings to `None`.
     fn sanitize_global_hotkey(&mut self) {
-        self.global_hotkey = self.global_hotkey.take().and_then(|raw| {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                None
-            } else if trimmed.len() == raw.len() {
-                Some(raw)
-            } else {
-                Some(trimmed.to_owned())
-            }
-        });
+        sanitize_optional_string(&mut self.global_hotkey);
     }
+}
+
+fn sanitize_optional_string(slot: &mut Option<String>) {
+    *slot = slot.take().and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else if trimmed.len() == raw.len() {
+            Some(raw)
+        } else {
+            Some(trimmed.to_owned())
+        }
+    });
 }
 
 /// Trims whitespace, removes empty/duplicate entries, and optionally caps list length.

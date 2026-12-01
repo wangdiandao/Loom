@@ -8,6 +8,8 @@ mod sections;
 #[cfg(test)]
 mod tests;
 
+use std::sync::Arc;
+
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::dialog::DialogFooter;
@@ -19,7 +21,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, Task, Window, div, px,
+    ParentElement as _, Render, RenderImage, ScrollHandle, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, Window, div, point, px,
 };
 use loom_engine::{CommandOutcome, CommandSuccess, EngineCommand};
 use loom_types::{
@@ -30,9 +33,12 @@ use loom_types::{
 use loom_ui_kit::{hsla_to_rgb_u8, rgb_to_hsla};
 
 use crate::bootstrap;
-use crate::bridge::{UiCommands, UiStore, UiStoreEvent, resolve_accent_rgb, system_accent_rgb};
+use crate::bridge::{
+    UiCommands, UiStore, UiStoreEvent, UpdateController, UpdateControllerEvent, resolve_accent_rgb,
+    system_accent_rgb,
+};
 use crate::i18n;
-use crate::shell::Route;
+use crate::shell::{Route, brand_icon};
 
 use options::{
     BG_PERF_SAMPLINGS, CLOSE_TO_TRAY_CHOICES, LANGUAGE_PREFS, PERF_CHART_MODES, REFRESH_SPEEDS,
@@ -41,14 +47,17 @@ use options::{
     refresh_speed_options, startup_page_options, theme_options,
 };
 use sections::{
-    SettingsThemePalette, render_appearance_section, render_diagnostics_section,
-    render_general_section, render_performance_section, render_privileges_section,
-    render_window_section,
+    SettingsThemePalette, render_about_section, render_appearance_section,
+    render_diagnostics_section, render_general_section, render_performance_section,
+    render_privileges_section, render_window_section,
 };
 
 /// Complete inline Settings page view.
 pub(crate) struct SettingsView {
     store: Entity<UiStore>,
+    updater: Entity<UpdateController>,
+    scroll_handle: ScrollHandle,
+    brand_icon: Option<Arc<RenderImage>>,
     last_locale: LanguagePreference,
     startup_page_select: Entity<SelectState<Vec<SelectOption<StartupPage>>>>,
     refresh_speed_select: Entity<SelectState<Vec<SelectOption<RefreshSpeed>>>>,
@@ -70,8 +79,13 @@ pub(crate) struct SettingsView {
 }
 
 impl SettingsView {
-    /// Creates a new [`SettingsView`] initialized from current [`UiStore`] settings.
-    pub(crate) fn new(store: Entity<UiStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Creates a new [`SettingsView`] initialized from current [`UiStore`] settings and shared [`UpdateController`].
+    pub(crate) fn new(
+        store: Entity<UiStore>,
+        updater: Entity<UpdateController>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let settings = store.read(cx).settings().clone();
 
         let startup_page_select = cx.new(|cx| {
@@ -302,8 +316,21 @@ impl SettingsView {
             }),
         );
 
+        subscriptions.push(cx.subscribe_in(
+            &updater,
+            window,
+            |_this, _updater, event: &UpdateControllerEvent, _window, cx| {
+                if matches!(event, UpdateControllerEvent::StateChanged) {
+                    cx.notify();
+                }
+            },
+        ));
+
         let mut view = Self {
             store,
+            updater,
+            scroll_handle: ScrollHandle::new(),
+            brand_icon: brand_icon::brand_about_render_image(),
             last_locale: settings.language,
             startup_page_select,
             refresh_speed_select,
@@ -331,6 +358,34 @@ impl SettingsView {
             view.refresh_admin_startup_status(window, cx);
         }
         view
+    }
+
+    /// Scrolls the Settings container smoothly to the bottom About & Updates section.
+    pub(crate) fn scroll_to_bottom(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = self.scroll_handle.clone();
+        handle.set_offset(point(px(0.), px(-100_000.)));
+        window.on_next_frame(move |_window, _cx| {
+            let max_y = handle.max_offset().y;
+            if max_y > px(0.) {
+                handle.set_offset(point(px(0.), -max_y));
+            }
+        });
+        cx.notify();
+    }
+
+    /// Scrolls the Settings container back to the top.
+    pub(crate) fn scroll_to_top(&self, cx: &mut Context<Self>) {
+        self.scroll_handle.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    /// Scrolls the Settings container vertically by `delta_y` logical pixels (negative = down).
+    pub(crate) fn scroll_by_delta(&self, delta_y: f32, cx: &mut Context<Self>) {
+        let current = self.scroll_handle.offset();
+        let max_y = self.scroll_handle.max_offset().y;
+        let next_y = (current.y + px(delta_y)).clamp(-max_y, px(0.));
+        self.scroll_handle.set_offset(point(current.x, next_y));
+        cx.notify();
     }
 
     /// Queries the read-only OS Task Manager replacement status once on the slow lane.
@@ -593,6 +648,11 @@ impl SettingsView {
         });
     }
 
+    /// Toggles automatic startup update checks and persists the preference to `settings.toml`.
+    pub(crate) fn set_auto_check_updates(&self, enabled: bool, cx: &mut Context<Self>) {
+        UiCommands::set_auto_check_updates(&self.store, enabled, cx);
+    }
+
     /// Updates and live-applies the theme accent color (`System` or custom hex),
     /// keeping the inline color picker synchronized and persisting to `settings.toml`.
     pub(crate) fn set_accent_color(
@@ -744,41 +804,49 @@ impl Render for SettingsView {
         };
         let palette = SettingsThemePalette::from_cx(cx);
 
-        v_flex()
-            .id("settings-scroll-container")
+        div()
+            .relative()
             .size_full()
-            .overflow_y_scrollbar()
             .child(
                 v_flex()
-                    .w_full()
-                    .max_w(px(780.))
-                    .gap_5()
-                    .p_6()
+                    .id("settings-scroll-container")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
                     .child(
-                        div()
-                            .text_xl()
-                            .font_semibold()
-                            .text_color(palette.fg)
-                            .child(i18n::tr("settings.title")),
-                    )
-                    .child(render_general_section(self, &palette))
-                    .child(render_performance_section(self, &palette))
-                    .child(render_diagnostics_section(
-                        &settings,
-                        capabilities,
-                        &palette,
-                        cx,
-                    ))
-                    .child(render_window_section(self, capabilities, &palette))
-                    .child(render_appearance_section(self, &settings, &palette, cx))
-                    .child(render_privileges_section(
-                        self,
-                        is_elevated,
-                        capabilities,
-                        config_path,
-                        &palette,
-                        cx,
-                    )),
+                        v_flex()
+                            .w_full()
+                            .max_w(px(780.))
+                            .gap_5()
+                            .p_6()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_semibold()
+                                    .text_color(palette.fg)
+                                    .child(i18n::tr("settings.title")),
+                            )
+                            .child(render_general_section(self, &palette))
+                            .child(render_performance_section(self, &palette))
+                            .child(render_diagnostics_section(
+                                &settings,
+                                capabilities,
+                                &palette,
+                                cx,
+                            ))
+                            .child(render_window_section(self, capabilities, &palette))
+                            .child(render_appearance_section(self, &settings, &palette, cx))
+                            .child(render_privileges_section(
+                                self,
+                                is_elevated,
+                                capabilities,
+                                config_path,
+                                &palette,
+                                cx,
+                            ))
+                            .child(render_about_section(self, &settings, &palette, cx)),
+                    ),
             )
+            .vertical_scrollbar(&self.scroll_handle)
     }
 }

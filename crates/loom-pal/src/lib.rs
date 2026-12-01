@@ -298,6 +298,150 @@ pub mod crash {
     }
 }
 
+/// Cross-platform static facade for software update manifest checks, verified downloads,
+/// installation-kind detection, in-place installer/portable upgrades, and safe external URL launch.
+pub mod updater {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicBool;
+
+    use loom_types::{InstallKind, PreparedUpdate, UpdateArtifact, UpdateDownloadProgress};
+
+    use crate::PalError;
+
+    /// Canonical GitHub repository URL for Loom.
+    pub const REPOSITORY_URL: &str = "https://github.com/wangdiandao/Loom";
+
+    /// Canonical GitHub Releases static manifest URL (bypasses REST API 60 req/h rate limit).
+    pub const DEFAULT_MANIFEST_URL: &str =
+        "https://github.com/wangdiandao/Loom/releases/latest/download/update-manifest.json";
+
+    /// Inspects early CLI flags (`--loom-cleanup-old-exe=<pid>`) used after a portable in-place
+    /// upgrade so the newly launched binary can clean up the renamed previous `.old` executable.
+    ///
+    /// Always runs non-blockingly or returns `None` so normal startup continues without delay.
+    #[inline]
+    pub fn handle_post_update_cleanup_args(args: &[String]) {
+        #[cfg(windows)]
+        {
+            loom_pal_windows::updater::handle_post_update_cleanup_args(args);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = args;
+        }
+    }
+
+    /// Detects whether the running binary is an NSIS system install, a portable archive, or a dev build.
+    #[inline]
+    pub fn detect_install_kind() -> InstallKind {
+        #[cfg(windows)]
+        {
+            loom_pal_windows::updater::detect_install_kind()
+        }
+        #[cfg(not(windows))]
+        {
+            if cfg!(debug_assertions) {
+                InstallKind::DevBuild
+            } else {
+                InstallKind::Portable
+            }
+        }
+    }
+
+    /// Fetches the raw `update-manifest.json` bytes from `url` using the OS native HTTP stack.
+    #[inline]
+    pub fn fetch_manifest(url: &str) -> Result<Vec<u8>, PalError> {
+        #[cfg(windows)]
+        {
+            loom_pal_windows::updater::fetch_manifest(url)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = url;
+            Err(PalError::Unsupported(
+                "software update fetching is not implemented on this platform",
+            ))
+        }
+    }
+
+    /// Streams `artifact` into `dest_dir`, verifies its SHA-256 checksum, and returns the verified path.
+    #[inline]
+    pub fn download_and_verify<F>(
+        artifact: &UpdateArtifact,
+        dest_dir: &Path,
+        cancel: &AtomicBool,
+        on_progress: F,
+    ) -> Result<PathBuf, PalError>
+    where
+        F: FnMut(UpdateDownloadProgress),
+    {
+        #[cfg(windows)]
+        {
+            loom_pal_windows::updater::download_and_verify(artifact, dest_dir, cancel, on_progress)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (artifact, dest_dir, cancel, on_progress);
+            Err(PalError::Unsupported(
+                "software update download is not implemented on this platform",
+            ))
+        }
+    }
+
+    /// Applies a downloaded and verified update (silent NSIS upgrade or atomic portable binary swap).
+    ///
+    /// On success, the caller should release locks/tray and exit cleanly immediately.
+    #[inline]
+    pub fn apply_prepared_update(
+        prepared: &PreparedUpdate,
+        restore_route: Option<&str>,
+    ) -> Result<(), PalError> {
+        #[cfg(windows)]
+        {
+            loom_pal_windows::updater::apply_prepared_update(prepared, restore_route)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (prepared, restore_route);
+            Err(PalError::Unsupported(
+                "in-place update apply is not implemented on this platform",
+            ))
+        }
+    }
+
+    /// Opens a validated `https://` URL in the user's default system web browser.
+    #[inline]
+    pub fn open_external_url(url: &str) -> Result<(), PalError> {
+        #[cfg(windows)]
+        {
+            loom_pal_windows::updater::open_external_url(url)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = url;
+            Err(PalError::Unsupported(
+                "opening external URLs is not implemented on this platform",
+            ))
+        }
+    }
+
+    /// Reveals `path` in the OS file manager (selecting the file when supported).
+    #[inline]
+    pub fn reveal_in_file_manager(path: &Path) -> Result<(), PalError> {
+        #[cfg(windows)]
+        {
+            loom_pal_windows::updater::reveal_in_file_manager(path)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            Err(PalError::Unsupported(
+                "revealing files is not implemented on this platform",
+            ))
+        }
+    }
+}
+
 /// Callback invoked when a duplicate instance forwards activation CLI arguments to the primary.
 pub type ActivationCallback = Arc<dyn Fn(Vec<String>) + Send + Sync + 'static>;
 

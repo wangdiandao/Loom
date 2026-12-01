@@ -20,7 +20,7 @@ use loom_pal::{
 };
 use loom_types::CapabilityFlags;
 
-use crate::bridge::{UiStore, apply_theme};
+use crate::bridge::{UiStore, UpdateController, apply_theme};
 use crate::i18n;
 use crate::shell::{AppShell, Route, TrayAction, TrayController, TrayEventSignal};
 use crate::startup_trace;
@@ -46,6 +46,7 @@ const MIN_WINDOW_HEIGHT: f32 = 500.0;
 /// global hotkey, and exit policy.
 struct AppRuntime {
     store: Entity<UiStore>,
+    updater: Entity<UpdateController>,
     active_window: Option<AnyWindowHandle>,
     main_window_visible: bool,
     shallow_hidden_in_tray: bool,
@@ -53,6 +54,8 @@ struct AppRuntime {
     waking_windowed: bool,
     deep_dormancy_task: Option<Task<()>>,
     active_route: Route,
+    #[cfg(debug_assertions)]
+    pending_open_about: bool,
     hiding_to_tray: bool,
     explicit_exit: bool,
     post_frame_initialized: bool,
@@ -123,6 +126,22 @@ pub(crate) fn run(args: LaunchArgs, raw_args: Vec<String>) {
         .restore_route
         .unwrap_or_else(|| Route::from_startup_page(settings.startup_page));
     let start_in_tray = args.start_in_tray;
+    #[cfg(debug_assertions)]
+    let manifest_url = args
+        .update_manifest_url
+        .unwrap_or_else(|| loom_pal::updater::DEFAULT_MANIFEST_URL.to_owned());
+    #[cfg(not(debug_assertions))]
+    let manifest_url = loom_pal::updater::DEFAULT_MANIFEST_URL.to_owned();
+    #[cfg(debug_assertions)]
+    let update_check_delay = args.update_check_delay_ms.map(Duration::from_millis);
+    #[cfg(debug_assertions)]
+    let open_about = args.open_about;
+    #[cfg(debug_assertions)]
+    let initial_route = if open_about {
+        Route::Settings
+    } else {
+        initial_route
+    };
 
     // 4. Spawn EngineCoordinator BEFORE opening the window so sampler construction, slow-pool
     //    creation, and Tick 0 execute on `loom-fast-sampler` in parallel with GPUI/DirectX init.
@@ -166,10 +185,28 @@ pub(crate) fn run(args: LaunchArgs, raw_args: Vec<String>) {
         let store = cx.new(|cx| {
             UiStore::new_with_dormancy(coordinator, config_store, settings, start_in_tray, cx)
         });
+        let install_kind = loom_pal::updater::detect_install_kind();
+        let updater = cx.new(|_| {
+            let mut ctrl = UpdateController::new(
+                store.clone(),
+                manifest_url,
+                install_kind,
+                env!("CARGO_PKG_VERSION").to_owned(),
+            );
+            #[cfg(debug_assertions)]
+            if let Some(delay) = update_check_delay {
+                ctrl = ctrl.with_startup_delay(delay);
+            }
+            if start_in_tray {
+                ctrl = ctrl.disable_startup_check();
+            }
+            ctrl
+        });
         startup_trace::mark("store_created");
 
         cx.set_global(AppRuntime {
             store,
+            updater,
             active_window: None,
             main_window_visible: false,
             shallow_hidden_in_tray: false,
@@ -177,6 +214,8 @@ pub(crate) fn run(args: LaunchArgs, raw_args: Vec<String>) {
             waking_windowed: false,
             deep_dormancy_task: None,
             active_route: initial_route,
+            #[cfg(debug_assertions)]
+            pending_open_about: open_about,
             hiding_to_tray: false,
             explicit_exit: false,
             post_frame_initialized: false,
@@ -526,16 +565,22 @@ fn enter_deep_tray_dormancy(cx: &mut App) {
 }
 
 fn open_main_window(cx: &mut App) -> gpui_kit::Result<()> {
-    let (store, route, settings) = {
+    let (store, updater, route, settings) = {
         let runtime = cx.global_mut::<AppRuntime>();
         let store = runtime.store.clone();
+        let updater = runtime.updater.clone();
         let route = runtime.active_route;
         let settings = store.read(cx).settings().clone();
-        (store, route, settings)
+        (store, updater, route, settings)
     };
+    #[cfg(debug_assertions)]
+    let scroll_to_about = cx.update_global::<AppRuntime, _>(|runtime, _| {
+        std::mem::take(&mut runtime.pending_open_about)
+    });
 
     let options = build_window_options(&settings);
     let needs_post_frame = !cx.global::<AppRuntime>().post_frame_initialized;
+    let updater_for_shell = updater.clone();
     let (window_handle, _shell) = gpui_kit::open_window(options, cx, move |window, cx| {
         let initial_system_accent =
             apply_theme(settings.theme, settings.accent_color, Some(window), cx);
@@ -547,10 +592,30 @@ fn open_main_window(cx: &mut App) -> gpui_kit::Result<()> {
                 window.on_next_frame(move |_window, cx| {
                     startup_trace::mark("first_frame_painted");
                     initialize_post_frame_shell(cx);
+                    schedule_startup_update_check(cx);
                 });
             });
         }
-        cx.new(|cx| AppShell::new_with_accent(store, route, initial_system_accent, window, cx))
+        let shell = cx.new(|cx| {
+            AppShell::new_with_accent(
+                store,
+                updater_for_shell,
+                route,
+                initial_system_accent,
+                window,
+                cx,
+            )
+        });
+        #[cfg(debug_assertions)]
+        if scroll_to_about {
+            let weak_shell = shell.downgrade();
+            window.on_next_frame(move |window, cx| {
+                let _ = weak_shell.update(cx, |view, cx| {
+                    view.open_about(window, cx);
+                });
+            });
+        }
+        shell
     })?;
 
     cx.update_global::<AppRuntime, _>(|runtime, _| {
@@ -722,6 +787,22 @@ pub(crate) fn prepare_and_commit_privilege_switch(restore_route: &str, elevated:
 /// Exits the current Loom instance cleanly so a prepared privilege-switch broker can take over.
 pub(crate) fn quit_for_privilege_switch(cx: &mut App) {
     quit_application(cx);
+}
+
+/// Exits the current Loom instance cleanly so an already-launched update installer or portable
+/// swap can complete without file locks or lingering tray icons.
+pub(crate) fn quit_for_update(cx: &mut App) {
+    quit_application(cx);
+}
+
+fn schedule_startup_update_check(cx: &mut App) {
+    if !cx.has_global::<AppRuntime>() {
+        return;
+    }
+    let updater = cx.global::<AppRuntime>().updater.clone();
+    updater.update(cx, |u, cx| {
+        u.schedule_startup_check_once(cx);
+    });
 }
 
 fn quit_application(cx: &mut App) {
