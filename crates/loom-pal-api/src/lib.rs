@@ -4,15 +4,15 @@
 //! and structured [`PalError`] types. It depends exclusively on `loom-types` and
 //! `thiserror`, exposing no OS handles or UI toolkit types.
 //!
-//! # Frozen `0.1.0` Cross-Platform Static Contract
+//! # Frozen Cross-Platform Static Contract
 //!
 //! Starting in Loom `0.1.0` ([`PAL_API_CONTRACT_VERSION`] `= 1`), the 8 core PAL
 //! traits ([`PlatformBackend`], [`FastSystemSampler`], [`SlowMetadataProber`],
 //! [`ServiceManager`], [`StartupManager`], [`SessionManager`], [`AppHistoryReader`],
 //! and [`SystemOperator`]) together with caller-reused [`ProcessSampleScratch`] /
 //! [`PerfSampleScratch`] arenas form the frozen compile-time static-dispatch
-//! contract for `loom-pal-windows` and upcoming `0.2.0` (`loom-pal-linux`) and
-//! `0.3.0` (`loom-pal-macos`) backends. Hot paths use associated types and `Copy`
+//! contract for `loom-pal-windows` and reserved cross-platform backend crates
+//! (`loom-pal-linux` and `loom-pal-macos`). Hot paths use associated types and `Copy`
 //! sample structs without `dyn Trait` vtables or per-tick heap allocations.
 
 #![warn(missing_docs)]
@@ -21,10 +21,10 @@ pub mod error;
 pub mod scratch;
 pub mod traits;
 
-/// Frozen cross-platform PAL trait contract version established in Loom `0.1.0`.
+/// Frozen cross-platform PAL trait contract version (`v1`).
 ///
 /// Bumped only on breaking changes to the static PAL trait suite or scratch-buffer
-/// contracts across Windows, Linux (`0.2.0`), and macOS (`0.3.0`) backends.
+/// contracts across Windows and reserved cross-platform backends.
 pub const PAL_API_CONTRACT_VERSION: u32 = 1;
 
 pub use error::PalError;

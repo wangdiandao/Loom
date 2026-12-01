@@ -1151,26 +1151,38 @@ mod tests {
         assert!(collector.is_disk_active());
         assert!(!collector.is_net_active());
 
-        // Perform a real flushed disk write so `Microsoft-Windows-Kernel-Disk` emits write events.
+        // Perform real flushed disk writes and poll across multiple ETW buffer flush intervals
+        // so loaded CI VMs with slower ETW session startup still observe physical disk events.
         let tmp_path =
             std::env::temp_dir().join(format!("loom-etw-disk-test-{}.bin", std::process::id()));
-        {
-            let mut f = std::fs::File::create(&tmp_path).expect("create temp test file");
-            let buf = vec![0xA5u8; 256 * 1024];
-            f.write_all(&buf).expect("write temp test file");
-            f.sync_all().expect("sync temp test file");
-        }
-        let _ = std::fs::remove_file(&tmp_path);
-
-        // Wait slightly longer than the 1 s ETW buffer flush timer.
-        std::thread::sleep(Duration::from_millis(1300));
-
+        let buf = vec![0xA5u8; 256 * 1024];
         let mut disk_totals = HashMap::new();
-        collector.snapshot_disk_totals_into(&mut disk_totals);
-        let total_bytes: u64 = disk_totals
-            .values()
-            .map(|(r, w)| r.saturating_add(*w))
-            .sum();
+        let mut total_bytes: u64 = 0;
+
+        for attempt in 0..3 {
+            {
+                let mut f = std::fs::File::create(&tmp_path).expect("create temp test file");
+                f.write_all(&buf).expect("write temp test file");
+                f.sync_all().expect("sync temp test file");
+            }
+            let _ = std::fs::remove_file(&tmp_path);
+
+            // Wait slightly longer than the 1 s ETW buffer flush timer.
+            std::thread::sleep(Duration::from_millis(if attempt == 0 {
+                1300
+            } else {
+                1100
+            }));
+
+            collector.snapshot_disk_totals_into(&mut disk_totals);
+            total_bytes = disk_totals
+                .values()
+                .map(|(r, w)| r.saturating_add(*w))
+                .sum();
+            if total_bytes > 0 {
+                break;
+            }
+        }
         let self_bytes = disk_totals.get(&std::process::id()).copied();
         eprintln!(
             "ETW Disk live test: pid_count={} total_bytes={} self_pid={} self_bytes={:?}",

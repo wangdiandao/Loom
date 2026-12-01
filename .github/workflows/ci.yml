@@ -20,9 +20,10 @@ jobs:
   windows:
     name: Windows (check / clippy / doc / test)
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -49,9 +50,13 @@ jobs:
   linux-headless:
     name: Linux headless (check / clippy / test)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
+
+      - name: Run release script unit tests
+        run: python3 -m unittest discover -s .github/scripts -p "test_*.py" -v
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -69,3 +74,22 @@ jobs:
 
       - name: Run headless tests on Linux
         run: cargo test --locked -p loom-types -p loom-config -p loom-pal-api -p loom-pal-linux -p loom-pal-macos -p loom-pal -p loom-engine
+
+  ci-required:
+    name: CI required
+    needs:
+      - windows
+      - linux-headless
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all CI jobs to succeed
+        env:
+          WINDOWS_RESULT: ${{ needs.windows.result }}
+          LINUX_RESULT: ${{ needs.linux-headless.result }}
+        run: |
+          if [[ "$WINDOWS_RESULT" != "success" || "$LINUX_RESULT" != "success" ]]; then
+            echo "CI failed: windows=$WINDOWS_RESULT linux-headless=$LINUX_RESULT" >&2
+            exit 1
+          fi

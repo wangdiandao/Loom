@@ -1,6 +1,6 @@
 [package]
 name = "loom-pal-linux"
-description = "Linux Platform Abstraction Layer backend skeleton for Loom (planned for 0.2.0)"
+description = "Reserved Linux Platform Abstraction Layer backend stub for Loom"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

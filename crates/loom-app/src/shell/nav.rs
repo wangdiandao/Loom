@@ -14,17 +14,17 @@ pub(crate) enum Route {
     /// Primary live Processes view.
     #[default]
     Processes,
-    /// Multi-device hardware Performance graphs (`v0.0.4`).
+    /// Multi-device hardware Performance graphs.
     Performance,
-    /// Cumulative App History table (`v0.0.5`).
+    /// Cumulative App History table.
     AppHistory,
-    /// Startup applications manager (`v0.0.5`).
+    /// Startup applications manager.
     Startup,
-    /// Logged-in user sessions (`v0.0.5`).
+    /// Logged-in user sessions.
     Users,
     /// On-demand full-field Details view (bound to `MonitorDomain::Details`).
     Details,
-    /// System services manager (`v0.0.5`).
+    /// System services manager.
     Services,
     /// Inline application Settings page (pinned in sidebar footer).
     Settings,

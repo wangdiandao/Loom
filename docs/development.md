@@ -7,7 +7,7 @@ English | [中文](development.zh.md)
 ## Contribution workflow and branch naming
 
 - See [Contributing](../CONTRIBUTING.md) for issue guidelines, performance budget compliance, and PR review rules.
-- Always branch from the latest `main` using lowercase kebab-case `<type>/<short-topic>` (for example `feat/pal-windows-ntproc`, `fix/tree-kill-order`, `docs/architecture-update`), and reference the tracking issue in the PR description.
+- Always branch from the latest `main` using lowercase kebab-case `<type>/<short-topic>` (for example `feat/pal-windows-d3dkmt`, `fix/tree-kill-order`, `docs/release-policy`), and reference the tracking issue in the PR description.
 - Allowed prefixes: `feat/`, `fix/`, `docs/`, `test/`, `refactor/`, `ci/`, `chore/`, `release/`.
 
 <a id="workspace-and-module-organization"></a>
@@ -17,7 +17,7 @@ English | [中文](development.zh.md)
 Loom uses a 10-crate unidirectional Cargo Workspace DAG documented in [System architecture](architecture.md#workspace-module-layout-and-dependency-dag):
 
 - **Domain types & config (`crates/loom-{types,config}`)** provide pure POD models and fast (`< 1 ms` target) local configuration persistence without OS or UI dependencies.
-- **Static PAL & OS backends (`crates/loom-{pal-api,pal-windows,pal-macos,pal-linux,pal}`)** define monomorphized contracts and reusable scratch arenas in `loom-pal-api`, isolate per-OS FFI into focused submodules inside dedicated backend crates (e.g. `loom-pal-windows/src/{fast_sampler,slow_prober,operator,startup,filelock,perf/{disk,gpu},taskmgr,admin}/`), and re-export `NativeBackend` statically in `loom-pal`.
+- **Static PAL & OS backends (`crates/loom-{pal-api,pal-windows,pal-macos,pal-linux,pal}`)** define monomorphized contracts and reusable scratch arenas in `loom-pal-api`, isolate Windows FFI into focused submodules inside `loom-pal-windows` (`fast_sampler/`, `slow_prober/`, `operator/`, `startup/`, `filelock/`, `perf/{disk,gpu}/`, `taskmgr/`, `admin/`), keep compile-time stubs in `loom-pal-linux` and `loom-pal-macos` so cross-platform boundaries remain verified, and re-export `NativeBackend` statically in `loom-pal`.
 - **Headless sampling engine (`crates/loom-engine`)** organizes the dual-lane scheduler (`coordinator/`), pre-sorted view projections (`projection/`), bulkhead probe pool (`slow_lane/`), anti-PID-reuse process tree, structured query engine, and RAII `MonitorLease` ref-counting—**without GPUI or multi-thread Tokio dependencies**.
 - **Composable UI kit & desktop app (`crates/loom-{ui-kit,app}`)** organize `gpui-kit` composites into focused modules (`theme/`, `format/`, `heatmap`, `sparkline`, `logic`) in `loom-ui-kit` and follow a **Bootstrap + Shell + Feature Slices** layout (`bootstrap/`, `shell/{window,dialogs}/`, and `features/{table_columns,processes,performance,app_history,startup,users,details,services,settings}/`) in `loom-app`.
 
@@ -47,9 +47,9 @@ Select the lowest effective test tier for the behavior being verified:
 | Tier | Mechanism & Location | Coverage |
 | --- | --- | --- |
 | Pure unit tests | Standard `#[test]` inside `crates/` | `loom-config` migrations, quantized `HistoryRing`, anti-PID-reuse process tree construction, raw SMBIOS byte parsing, heatmap bucketing, and unit formatters. |
-| Headless engine & fault-injection tests | `crates/loom-engine/tests/` | End-to-end `MockBackend` tests covering `+250 ms` bootstrap delta ticks, `MonitorLease` ref-counting, bottom-up tree kill ordering, and simulated 5s stalled-disk probes verifying `< 2 ms` non-blocking Fast Lane execution. |
+| Headless engine & fault-injection tests | `crates/loom-engine/tests/` | End-to-end `MockBackend` tests covering `+250 ms` bootstrap delta ticks, `MonitorLease` ref-counting, bottom-up tree kill ordering, and simulated stalled-disk probes verifying `< 2 ms` non-blocking Fast Lane execution. |
 | Headless UI tests | `#[gpui::test]` using `gpui-kit` test harness | Feature slice mounting, `UiStore` selective `Revision` updates, `ProcessKey` selection stability across resorts, cross-view jumps, and live bilingual switching. |
-| Desktop real-window & smoke verification | `agent-desktop` automation + host checks | Verify real window layout, accessibility tree snapshots, search filtering, and context menus via `agent-desktop`; measure `< 50 ms` cold start, 100%-CPU preemption wakeup, `0% GPU` minimized hibernation, and on-demand UAC elevation. |
+| Desktop real-window & smoke verification | `agent-desktop` automation + host checks | Verify real window layout, accessibility tree snapshots, search filtering, and context menus via `agent-desktop`; measure `< 50 ms` cold start, 100%-CPU preemption wakeup, `0% GPU` tray dormancy, and on-demand UAC elevation. |
 
 Testing guidelines:
 
@@ -70,13 +70,12 @@ Testing guidelines:
 
 ## Development environment
 
-Install [Rustup](https://rustup.rs/) matching the workspace toolchain pinned in `rust-toolchain.toml` (once initialized in `0.0.1`).
+Install [Rustup](https://rustup.rs/) with Rust `1.100.0` or newer matching `rust-toolchain.toml` and `Cargo.toml` (`rust-version = "1.100.0"`).
 
-| Platform | Prerequisites |
+| Environment | Prerequisites |
 | --- | --- |
-| Windows 11 x64 / ARM64 (primary target) | Visual Studio Build Tools ("Desktop development with C++" workload: MSVC + Windows 11 SDK). |
-| Linux (Ubuntu 24.04 x64, `0.2.0` target) | Standard Rust/C toolchain, Wayland/X11 and Vulkan headers required by GPUI, and `dbus` development headers. |
-| macOS (Apple Silicon / x64, `0.3.0` target) | Xcode Command Line Tools. |
+| Windows 10/11 x64 (supported target) | Visual Studio Build Tools ("Desktop development with C++" workload: MSVC + Windows 11 SDK). Optional: [NSIS](https://nsis.sourceforge.io/) (`makensis.exe`) to build Windows `.exe` installers locally. |
+| Linux (headless PAL/engine CI verification) | Standard Rust/C toolchain to check and test the platform-independent crates (`loom-types`, `loom-config`, `loom-pal-api`, `loom-pal-linux`, `loom-pal-macos`, `loom-pal`, `loom-engine`) and `.github/scripts/release.py`. |
 
 When working across parallel Git worktrees, point `CARGO_TARGET_DIR` to the main checkout's `target` directory to reuse incremental build artifacts.
 
@@ -84,7 +83,7 @@ When working across parallel Git worktrees, point `CARGO_TARGET_DIR` to the main
 
 ## Local checks
 
-Before opening or updating a PR, run the checks matching your change scope (active once the Rust workspace is initialized in `0.0.1`):
+Before opening or updating a PR, run the checks matching your change scope:
 
 ```powershell
 git diff --check origin/main
@@ -92,6 +91,7 @@ cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 $env:RUSTDOCFLAGS = '-D warnings'; cargo doc --locked --workspace --no-deps --all-features
 cargo test --locked --workspace --all-features
+python -m unittest discover -s .github/scripts -p "test_*.py" -v
 ```
 
 Targeted headless checks during backend and engine iteration:
