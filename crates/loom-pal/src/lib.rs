@@ -321,28 +321,51 @@ pub mod updater {
     /// Always runs non-blockingly or returns `None` so normal startup continues without delay.
     #[inline]
     pub fn handle_post_update_cleanup_args(args: &[String]) {
-        let _ = args;
+        #[cfg(windows)]
+        {
+            loom_pal_windows::updater::handle_post_update_cleanup_args(args);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = args;
+        }
     }
 
     /// Detects whether the running binary is an NSIS system install, a portable archive, or a dev build.
     #[inline]
     pub fn detect_install_kind() -> InstallKind {
-        if cfg!(debug_assertions) {
-            InstallKind::DevBuild
-        } else {
-            InstallKind::Portable
+        #[cfg(windows)]
+        {
+            loom_pal_windows::updater::detect_install_kind()
+        }
+        #[cfg(not(windows))]
+        {
+            if cfg!(debug_assertions) {
+                InstallKind::DevBuild
+            } else {
+                InstallKind::Portable
+            }
         }
     }
 
     /// Fetches the raw `update-manifest.json` bytes from `url` using the OS native HTTP stack.
+    #[inline]
     pub fn fetch_manifest(url: &str) -> Result<Vec<u8>, PalError> {
-        let _ = url;
-        Err(PalError::Unsupported(
-            "software update fetching is not implemented on this platform",
-        ))
+        #[cfg(windows)]
+        {
+            loom_pal_windows::updater::fetch_manifest(url)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = url;
+            Err(PalError::Unsupported(
+                "software update fetching is not implemented on this platform",
+            ))
+        }
     }
 
     /// Streams `artifact` into `dest_dir`, verifies its SHA-256 checksum, and returns the verified path.
+    #[inline]
     pub fn download_and_verify<F>(
         artifact: &UpdateArtifact,
         dest_dir: &Path,
@@ -352,39 +375,70 @@ pub mod updater {
     where
         F: FnMut(UpdateDownloadProgress),
     {
-        let _ = (artifact, dest_dir, cancel, on_progress);
-        Err(PalError::Unsupported(
-            "software update download is not implemented on this platform",
-        ))
+        #[cfg(windows)]
+        {
+            loom_pal_windows::updater::download_and_verify(artifact, dest_dir, cancel, on_progress)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (artifact, dest_dir, cancel, on_progress);
+            Err(PalError::Unsupported(
+                "software update download is not implemented on this platform",
+            ))
+        }
     }
 
     /// Applies a downloaded and verified update (silent NSIS upgrade or atomic portable binary swap).
     ///
     /// On success, the caller should release locks/tray and exit cleanly immediately.
+    #[inline]
     pub fn apply_prepared_update(
         prepared: &PreparedUpdate,
         restore_route: Option<&str>,
     ) -> Result<(), PalError> {
-        let _ = (prepared, restore_route);
-        Err(PalError::Unsupported(
-            "in-place update apply is not implemented on this platform",
-        ))
+        #[cfg(windows)]
+        {
+            loom_pal_windows::updater::apply_prepared_update(prepared, restore_route)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (prepared, restore_route);
+            Err(PalError::Unsupported(
+                "in-place update apply is not implemented on this platform",
+            ))
+        }
     }
 
     /// Opens a validated `https://` URL in the user's default system web browser.
+    #[inline]
     pub fn open_external_url(url: &str) -> Result<(), PalError> {
-        let _ = url;
-        Err(PalError::Unsupported(
-            "opening external URLs is not implemented on this platform",
-        ))
+        #[cfg(windows)]
+        {
+            loom_pal_windows::updater::open_external_url(url)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = url;
+            Err(PalError::Unsupported(
+                "opening external URLs is not implemented on this platform",
+            ))
+        }
     }
 
     /// Reveals `path` in the OS file manager (selecting the file when supported).
+    #[inline]
     pub fn reveal_in_file_manager(path: &Path) -> Result<(), PalError> {
-        let _ = path;
-        Err(PalError::Unsupported(
-            "revealing files is not implemented on this platform",
-        ))
+        #[cfg(windows)]
+        {
+            loom_pal_windows::updater::reveal_in_file_manager(path)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            Err(PalError::Unsupported(
+                "revealing files is not implemented on this platform",
+            ))
+        }
     }
 }
 
