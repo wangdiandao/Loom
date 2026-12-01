@@ -3,6 +3,7 @@ name = "loom-types"
 description = "Cross-platform, OS-independent, UI-independent domain types for Loom"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 

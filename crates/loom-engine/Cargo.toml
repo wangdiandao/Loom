@@ -3,6 +3,7 @@ name = "loom-engine"
 description = "Headless dual-lane sampling, diffing, process-tree, and snapshot projection engine for Loom"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
