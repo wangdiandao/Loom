@@ -7,7 +7,7 @@ use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::TableState;
 use gpui_kit::component::{Icon, IconName};
-use gpui_kit::{App, Context, Entity, FocusHandle, Focusable as _, Window};
+use gpui_kit::{App, Context, Entity, Window};
 use loom_types::{CapabilityFlags, ProcessRowProjection, ProcessStatusFlags, ResourceDisplayMode};
 
 use crate::bridge::{UiCommands, UiStore};
@@ -173,7 +173,7 @@ pub(super) fn build_row_context_menu(
     copy_fields: CopyRowFields,
     window: &mut Window,
     cx: &mut Context<TableState<ProcessesTableDelegate>>,
-) -> (PopupMenu, Vec<FocusHandle>) {
+) -> PopupMenu {
     let key = fallback_row.key;
     let is_group_header = fallback_row.is_group_header;
     // Borrow snapshot briefly without cloning the full AppSnapshot / PerformanceSnapshot rings.
@@ -207,7 +207,6 @@ pub(super) fn build_row_context_menu(
         .and_then(|_| leak_ignore_target(row.exe_path.as_deref(), &row.name));
     let exe_path = row.exe_path.clone();
     let query = search_online_query(&row);
-    let mut submenu_handles = Vec::with_capacity(2);
 
     if has_children {
         let store_expand = store.clone();
@@ -324,13 +323,11 @@ pub(super) fn build_row_context_menu(
     }
 
     let copy_submenu = build_copy_submenu(copy_fields, window, cx);
-    submenu_handles.push(copy_submenu.focus_handle(cx));
 
     let store_res = store.clone();
     let res_submenu = PopupMenu::build(window, cx, move |sub, window, cx| {
         build_resource_values_submenu(sub, store_res.clone(), window, cx)
     });
-    submenu_handles.push(res_submenu.focus_handle(cx));
 
     menu = menu
         .separator()
@@ -377,7 +374,7 @@ pub(super) fn build_row_context_menu(
 
     let store_props = store;
     let path_props = exe_path;
-    let built = menu.item(
+    menu.item(
         PopupMenuItem::new(i18n::tr("processes.menu_properties"))
             .icon(IconName::Info)
             .disabled(path_props.is_none())
@@ -386,6 +383,5 @@ pub(super) fn build_row_context_menu(
                     UiCommands::show_file_properties(&store_props, PathBuf::from(p.as_ref()), cx);
                 }
             }),
-    );
-    (built, submenu_handles)
+    )
 }

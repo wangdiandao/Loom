@@ -13,12 +13,12 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Div, Empty, Entity, Hsla, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement as _, Pixels, Render, SharedString, Stateful,
+    AnyElement, App, ClickEvent, Context, Div, Entity, Hsla, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Pixels, Render, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use loom_types::{LeakWarning, ProcessKey};
-use loom_ui_kit::{CachedSemanticColors, DEFAULT_CELL_PREVIEW_CHARS, MetricDisplay, RowTextCache};
+use loom_ui_kit::{DEFAULT_CELL_PREVIEW_CHARS, MetricDisplay, RowTextCache};
 
 use crate::i18n;
 
@@ -72,136 +72,6 @@ impl<D: TableDelegate> Render for DataTablePane<D> {
             .header_row_height(self.header_row_height)
             .bordered(self.bordered)
             .accessibility_label(self.accessibility_label.clone())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Pause-sort-on-hover state machine and header indicator
-// ---------------------------------------------------------------------------
-
-/// Pure state machine coordinating row-order freezing across table body hover,
-/// column header hover, and open row context menus.
-///
-/// Row order freezes while hovering the table body (unless hovering the column
-/// header to click-sort) or while any row context menu is open.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct OrderFreezeState {
-    table_hovered: bool,
-    header_hovered: bool,
-    context_menu_open: bool,
-    frozen: bool,
-}
-
-impl OrderFreezeState {
-    /// Returns whether row order is currently frozen.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) const fn is_frozen(&self) -> bool {
-        self.frozen
-    }
-
-    #[inline]
-    const fn desired(&self) -> bool {
-        (self.table_hovered && !self.header_hovered) || self.context_menu_open
-    }
-
-    #[inline]
-    fn reconcile(&mut self) -> Option<bool> {
-        let next = self.desired();
-        if next != self.frozen {
-            self.frozen = next;
-            Some(next)
-        } else {
-            None
-        }
-    }
-
-    /// Updates table hover state and returns `Some(new_frozen)` when freeze transitions.
-    pub(crate) fn set_table_hovered(&mut self, hovered: bool) -> Option<bool> {
-        self.table_hovered = hovered;
-        if !hovered {
-            self.header_hovered = false;
-        }
-        self.reconcile()
-    }
-
-    /// Updates column-header hover state and returns `Some(new_frozen)` when freeze transitions.
-    pub(crate) fn set_header_hovered(&mut self, hovered: bool) -> Option<bool> {
-        self.header_hovered = hovered;
-        self.reconcile()
-    }
-
-    /// Updates row context-menu open state and returns `Some(new_frozen)` when freeze transitions.
-    pub(crate) fn set_context_menu_open(&mut self, open: bool) -> Option<bool> {
-        self.context_menu_open = open;
-        self.reconcile()
-    }
-}
-
-/// Isolated GPUI Entity rendering the active sort header's amber paused-sort indicator.
-///
-/// Hosting the 16 px badge in its own entity lets hover-freeze transitions update only
-/// this tiny header badge without notifying the enclosing `TableState` or invalidating
-/// the table body's viewport fingerprint.
-pub(crate) struct SortPausedBadge {
-    id_prefix: &'static str,
-    col_ix: usize,
-    frozen: bool,
-    tooltip: SharedString,
-    semantic_colors: CachedSemanticColors,
-}
-
-impl SortPausedBadge {
-    /// Creates a new hidden [`SortPausedBadge`] bound to `id_prefix`.
-    pub(crate) fn new(id_prefix: &'static str, tooltip: SharedString) -> Self {
-        Self {
-            id_prefix,
-            col_ix: 0,
-            frozen: false,
-            tooltip,
-            semantic_colors: CachedSemanticColors::new(),
-        }
-    }
-
-    /// Returns the currently tracked active sort column index.
-    #[inline]
-    pub(crate) const fn col_ix(&self) -> usize {
-        self.col_ix
-    }
-
-    /// Updates whether the badge should be displayed, notifying only on state transitions.
-    pub(crate) fn set_frozen(&mut self, frozen: bool, cx: &mut Context<Self>) {
-        if self.frozen != frozen {
-            self.frozen = frozen;
-            cx.notify();
-        }
-    }
-
-    /// Updates the localized tooltip text (e.g. after a live language switch).
-    pub(crate) fn set_tooltip(&mut self, tooltip: SharedString, cx: &mut Context<Self>) {
-        if self.tooltip != tooltip {
-            self.tooltip = tooltip;
-            if self.frozen {
-                cx.notify();
-            }
-        }
-    }
-
-    /// Updates the active sort column index used for the badge's element ID.
-    #[inline]
-    pub(crate) fn set_col_ix(&mut self, col_ix: usize) {
-        self.col_ix = col_ix;
-    }
-}
-
-impl Render for SortPausedBadge {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.frozen {
-            return Empty.into_any_element();
-        }
-        let color = self.semantic_colors.get_copy(cx.theme()).sort_paused;
-        sort_paused_indicator((self.id_prefix, self.col_ix), color, self.tooltip.clone())
-            .into_any_element()
     }
 }
 
@@ -325,32 +195,6 @@ pub(crate) fn should_attach_cell_tooltip(text: &str, col_width_px: f32) -> bool 
     (cols as f32) * CHAR_WIDTH_PX > usable_px
 }
 
-/// Renders a subtle amber paused-sort indicator icon on the active sort column header.
-///
-/// Accepts a pre-cached `tooltip` string from the table's locale cache to avoid
-/// per-frame `i18n::tr` allocations during header rendering.
-pub(crate) fn sort_paused_indicator(
-    id: (&'static str, usize),
-    accent_color: Hsla,
-    tooltip: SharedString,
-) -> impl IntoElement {
-    h_flex()
-        .id(id)
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .size(px(16.0))
-        .rounded_full()
-        .bg(accent_color.opacity(0.16))
-        .aria_label(tooltip.clone())
-        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-        .child(
-            Icon::new(IconName::Pause)
-                .size(px(10.0))
-                .text_color(accent_color),
-        )
-}
-
 /// Lightweight interactive expand/collapse chevron replacing the full `Button` widget
 /// inside high-density tree table rows.
 pub(crate) fn expand_chevron_button(
@@ -425,13 +269,11 @@ pub(crate) fn leak_warning_badge_with_prefix(
 // Shared table header, cell, empty-state, and toolbar badge helpers
 // ---------------------------------------------------------------------------
 
-/// Builds the shared table header container with hover-freeze tracking and an empty-space
-/// right-click header context menu.
+/// Builds the shared table header container with an empty-space right-click header context menu.
 pub(crate) fn render_table_header_row<D: TableDelegate>(
     header_id: &'static str,
     bg_menu_id: &'static str,
     cx: &mut Context<TableState<D>>,
-    on_hover: impl Fn(&mut TableState<D>, bool, &mut Context<TableState<D>>) + 'static,
     build_menu: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
 ) -> Stateful<Div> {
     let bg = cx.theme().secondary.opacity(0.45);
@@ -441,9 +283,6 @@ pub(crate) fn render_table_header_row<D: TableDelegate>(
         .bg(bg)
         .text_xs()
         .font_medium()
-        .on_hover(cx.listener(move |table, hovered: &bool, _, cx| {
-            on_hover(table, *hovered, cx);
-        }))
         .child(
             div()
                 .id(bg_menu_id)
@@ -454,7 +293,7 @@ pub(crate) fn render_table_header_row<D: TableDelegate>(
 }
 
 /// Builds a shared sortable column header cell (`render_th`) with active-sort emphasis,
-/// properly positioned [`SortPausedBadge`], click-to-sort, and column header context menu.
+/// click-to-sort, and column header context menu.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_table_th_cell<D: TableDelegate>(
     id_prefix: &'static str,
@@ -463,7 +302,6 @@ pub(crate) fn render_table_th_cell<D: TableDelegate>(
     is_active_sort: bool,
     is_heatmap: bool,
     right_aligned: bool,
-    sort_paused_badge: &Entity<SortPausedBadge>,
     cx: &mut Context<TableState<D>>,
     on_click_sort: impl Fn(&mut TableState<D>, &mut Context<TableState<D>>) + 'static,
     build_menu: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
@@ -476,7 +314,6 @@ pub(crate) fn render_table_th_cell<D: TableDelegate>(
         is_active_sort,
         is_heatmap,
         right_aligned,
-        sort_paused_badge,
         cx,
         on_click_sort,
         build_menu,
@@ -493,20 +330,13 @@ pub(crate) fn render_table_th_cell_with_tooltip<D: TableDelegate>(
     is_active_sort: bool,
     is_heatmap: bool,
     right_aligned: bool,
-    sort_paused_badge: &Entity<SortPausedBadge>,
     cx: &mut Context<TableState<D>>,
     on_click_sort: impl Fn(&mut TableState<D>, &mut Context<TableState<D>>) + 'static,
     build_menu: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
 ) -> AnyElement {
-    if is_active_sort && sort_paused_badge.read(cx).col_ix() != col_ix {
-        sort_paused_badge.update(cx, |badge, _| {
-            badge.set_col_ix(col_ix);
-        });
-    }
     let theme = cx.theme();
     let fg = theme.foreground;
     let muted_fg = theme.muted_foreground;
-    let badge = sort_paused_badge.clone();
 
     h_flex()
         .id((id_prefix, col_ix))
@@ -526,9 +356,7 @@ pub(crate) fn render_table_th_cell_with_tooltip<D: TableDelegate>(
         .on_click(cx.listener(move |table, _, _, cx| {
             on_click_sort(table, cx);
         }))
-        .when(is_active_sort && right_aligned, |d| d.child(badge.clone()))
         .child(div().min_w_0().truncate().child(label))
-        .when(is_active_sort && !right_aligned, |d| d.child(badge))
         .context_menu(build_menu)
         .into_any_element()
 }

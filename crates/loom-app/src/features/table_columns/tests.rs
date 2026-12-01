@@ -185,33 +185,6 @@ fn select_columns_draft_tracks_checkbox_toggles() {
 }
 
 #[test]
-fn order_freeze_state_coordinates_hover_header_and_context_menu() {
-    let mut state = OrderFreezeState::default();
-    assert!(!state.is_frozen());
-
-    // Hovering table body freezes order.
-    assert_eq!(state.set_table_hovered(true), Some(true));
-    assert!(state.is_frozen());
-    // Duplicate hover emits no transition.
-    assert_eq!(state.set_table_hovered(true), None);
-
-    // Moving onto the column header temporarily unfreezes so clicking sort works immediately.
-    assert_eq!(state.set_header_hovered(true), Some(false));
-    assert!(!state.is_frozen());
-    assert_eq!(state.set_header_hovered(false), Some(true));
-    assert!(state.is_frozen());
-
-    // Opening context menu keeps row order frozen even after mouse leaves table.
-    assert_eq!(state.set_context_menu_open(true), None);
-    assert_eq!(state.set_table_hovered(false), None);
-    assert!(state.is_frozen());
-
-    // Dismissing context menu while mouse is outside unfreezes immediately.
-    assert_eq!(state.set_context_menu_open(false), Some(false));
-    assert!(!state.is_frozen());
-}
-
-#[test]
 fn type_to_search_state_handles_direct_typing_and_cjk_ime_cancel_commit() {
     let mut search = TypeToSearchState::default();
 
@@ -402,7 +375,6 @@ fn suspend_resume_explorer_and_leak_target_gating() {
 #[test]
 fn processes_and_details_ux_locale_keys_exist_in_en_and_zh() {
     let keys = [
-        "proc_ux_sort_paused_tooltip",
         "proc_ux_hide_system_tooltip",
         "proc_ux_copy_submenu",
         "proc_ux_copy_name",

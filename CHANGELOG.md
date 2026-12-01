@@ -6,6 +6,8 @@ See [versioning and releases](docs/release.md) for the version progression polic
 
 ### Branding & UI
 
+- Removed automatic pause-sort-on-hover row freezing in Processes and Details tables so live ordering stays responsive under pointer hover while preserving Hold-`Ctrl` temporary freeze.
+- Stabilized the `TitleBar` horizontal layout with symmetric flex side slots (`flex_1`) and reserved right-slot minimum width so showing the `Frozen (Ctrl)` or `Paused` badge never shifts the centered global search box.
 - Added the official Loom minimalist rounded-`L` brand assets (`assets/loom-logo.svg`, `assets/loom-mark.svg`, and multi-resolution `assets/loom.ico`), embedded the icon resource (`RT_ICON` / `RT_GROUP_ICON`) into Windows `loom-app.exe` via `crates/loom-app/build.rs`, upgraded the system tray icon to an antialiased `32×32` renderer, and added the brand icon to the window TitleBar and README headers.
 
 ### Startup & Performance

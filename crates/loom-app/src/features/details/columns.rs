@@ -260,7 +260,6 @@ pub(super) fn table_min_width(capabilities: CapabilityFlags) -> f32 {
 /// per-frame `i18n::tr` allocations.
 pub(super) struct DetailsLocaleCache {
     pub(super) col_labels: [SharedString; 22],
-    pub(super) sort_paused_tooltip: SharedString,
     pub(super) leak_warning_prefix: SharedString,
     pub(super) running: SharedString,
     pub(super) suspended: SharedString,
@@ -312,7 +311,6 @@ impl DetailsLocaleCache {
                 DetailsColumn::ExePath.label(platform).into(),
                 DetailsColumn::CommandLine.label(platform).into(),
             ],
-            sort_paused_tooltip: i18n::tr("proc_ux_sort_paused_tooltip").into(),
             leak_warning_prefix: i18n::tr("leak_warning_badge_prefix").into(),
             running: i18n::tr("details.status_running").into(),
             suspended: i18n::tr("details.status_suspended").into(),

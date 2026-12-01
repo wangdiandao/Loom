@@ -70,6 +70,10 @@ pub(crate) struct AppShell {
     last_system_accent: Option<(u8, u8, u8)>,
     semantic_colors: CachedSemanticColors,
     brand_icon: Option<Arc<RenderImage>>,
+    #[cfg(test)]
+    search_input_bounds: std::rc::Rc<std::cell::Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
+    #[cfg(test)]
+    titlebar_right_slot_bounds: std::rc::Rc<std::cell::Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -265,6 +269,14 @@ impl AppShell {
             last_system_accent: initial_system_accent,
             semantic_colors: CachedSemanticColors::new(),
             brand_icon: brand_icon::brand_titlebar_render_image(),
+            #[cfg(test)]
+            search_input_bounds: std::rc::Rc::new(
+                std::cell::Cell::new(gpui_kit::Bounds::default()),
+            ),
+            #[cfg(test)]
+            titlebar_right_slot_bounds: std::rc::Rc::new(std::cell::Cell::new(
+                gpui_kit::Bounds::default(),
+            )),
             _subscriptions: subscriptions,
         }
     }

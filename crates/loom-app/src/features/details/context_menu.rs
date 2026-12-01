@@ -14,8 +14,8 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    App, Context, Entity, FocusHandle, Focusable as _, ParentElement as _, Styled as _, Window,
-    div, prelude::FluentBuilder as _, px,
+    App, Context, Entity, ParentElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use loom_types::{CapabilityFlags, ProcessStatusFlags, UacVirtualization};
 
@@ -175,7 +175,7 @@ pub(super) fn build_row_context_menu(
     capabilities: CapabilityFlags,
     window: &mut Window,
     cx: &mut Context<TableState<DetailsTableDelegate>>,
-) -> (PopupMenu, Vec<FocusHandle>) {
+) -> PopupMenu {
     let key = target.key;
     let current_priority = target.priority;
     let can_terminate = can_terminate_details_row(target.status);
@@ -227,7 +227,6 @@ pub(super) fn build_row_context_menu(
     let search_query = target.name.to_string();
     let shell_services = shell_handle.clone();
     let can_jump_services = key.pid > 0 && capabilities.contains(CapabilityFlags::SERVICES);
-    let mut submenu_handles = Vec::with_capacity(2);
 
     let priority_submenu = PopupMenu::build(window, cx, move |mut submenu, _window, _cx| {
         for level in PRIORITY_MENU_ORDER {
@@ -243,10 +242,8 @@ pub(super) fn build_row_context_menu(
         }
         submenu
     });
-    submenu_handles.push(priority_submenu.focus_handle(cx));
 
     let copy_submenu = build_copy_submenu(copy_fields, window, cx);
-    submenu_handles.push(copy_submenu.focus_handle(cx));
 
     let mut menu = menu
         .item(
@@ -399,8 +396,7 @@ pub(super) fn build_row_context_menu(
         }
     }
 
-    let built = menu
-        .separator()
+    menu.separator()
         .item(
             PopupMenuItem::submenu(i18n::tr("proc_ux_copy_submenu"), copy_submenu)
                 .icon(Icon::new(AssetIconName::Copy)),
@@ -449,6 +445,5 @@ pub(super) fn build_row_context_menu(
                 .on_click(move |_, window, cx| {
                     shell_services.jump_to_services(key.pid, window, cx);
                 }),
-        );
-    (built, submenu_handles)
+        )
 }

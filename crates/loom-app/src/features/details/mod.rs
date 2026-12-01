@@ -26,11 +26,9 @@ use gpui_kit::component::{ElementExt as _, IconName, Size, v_flex};
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement as _, Pixels, Render, ScrollStrategy, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
+    ParentElement as _, Pixels, Render, ScrollStrategy, Styled as _, Subscription, Task, Window,
+    div, prelude::FluentBuilder as _, px,
 };
-use loom_engine::{EngineCommand, EngineCoordinator};
-use loom_pal::NativeBackend;
 use loom_types::{
     CapabilityFlags, DetailsTableSlice, DetailsViewMode, LanguagePreference, MonitorDomain,
     PlatformProfile, ProcessKey,
@@ -65,7 +63,6 @@ struct PendingDetailsSnapshot {
 /// live snapshot updates refresh only `self.table` without re-rendering the outer shell.
 pub(crate) struct DetailsView {
     store: Entity<UiStore>,
-    coordinator: Arc<EngineCoordinator<NativeBackend>>,
     _details_lease: ScopedMonitorLease,
     table: Entity<TableState<DetailsTableDelegate>>,
     table_pane: Entity<DataTablePane<DetailsTableDelegate>>,
@@ -79,14 +76,6 @@ pub(crate) struct DetailsView {
     pending_snapshot: Option<PendingDetailsSnapshot>,
     scroll_flush_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
-}
-
-impl Drop for DetailsView {
-    fn drop(&mut self) {
-        let _ = self
-            .coordinator
-            .send_command(EngineCommand::SetDetailsOrderFreeze(false));
-    }
 }
 
 impl Focusable for DetailsView {
@@ -107,10 +96,9 @@ impl DetailsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let lease = store.read(cx).acquire_lease(MonitorDomain::Details);
-        let (coordinator, view_mode, last_locale, initial_query) = {
+        let (view_mode, last_locale, initial_query) = {
             let s = store.read(cx);
             (
-                Arc::clone(s.coordinator()),
                 s.snapshot().details.view_mode,
                 s.settings().language,
                 s.search_query().to_owned(),
@@ -222,16 +210,9 @@ impl DetailsView {
                         this.last_locale = next_locale;
                         table_for_store.update(cx, |table, cx| {
                             let platform = table.delegate().platform;
-                            let (badge, next_tip) = {
-                                let d = table.delegate_mut();
-                                d.locale = DetailsLocaleCache::build(platform);
-                                d.invalidate_viewport_fingerprint();
-                                (
-                                    d.sort_paused_badge.clone(),
-                                    d.locale.sort_paused_tooltip.clone(),
-                                )
-                            };
-                            badge.update(cx, |b, cx| b.set_tooltip(next_tip, cx));
+                            let d = table.delegate_mut();
+                            d.locale = DetailsLocaleCache::build(platform);
+                            d.invalidate_viewport_fingerprint();
                             table.refresh(cx);
                             cx.notify();
                         });
@@ -348,7 +329,6 @@ impl DetailsView {
 
         Self {
             store,
-            coordinator,
             _details_lease: lease,
             table,
             table_pane,
@@ -715,16 +695,11 @@ impl Render for DetailsView {
             .when_some(highlight_banner, |this, banner| this.child(banner))
             .child(
                 div()
-                    .id("details-table-hover-zone")
+                    .id("details-table-container")
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        this.table.update(cx, |table, cx| {
-                            table.delegate_mut().set_table_hovered(*hovered, cx);
-                        });
-                    }))
                     .capture_any_mouse_down(cx.listener(
                         move |this, event: &MouseDownEvent, _, cx| {
                             if event.button != MouseButton::Right {

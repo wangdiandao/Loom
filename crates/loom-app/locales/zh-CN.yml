@@ -507,7 +507,6 @@ diag_summary:
   copied_title: "已复制诊断摘要"
 
 # Processes & Details UX, CSV export, leak warnings, and WebView2 role labels
-proc_ux_sort_paused_tooltip: "悬停时已暂停行排序"
 proc_ux_hide_system_tooltip: "隐藏 Windows 系统进程"
 proc_ux_copy_submenu: "复制"
 proc_ux_copy_name: "复制名称"
