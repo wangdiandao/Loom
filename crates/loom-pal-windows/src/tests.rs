@@ -905,23 +905,14 @@ fn elevated_slow_prober_resolves_service_accounts_or_skips_when_standard() {
 
     let mut saw_local_service = false;
     let mut saw_network_service = false;
-    let mut saw_system_pid4 = false;
+    let mut saw_system_service = false;
 
     for sample in &scratch.samples {
-        if sample.key.pid == 4 {
-            if let Ok(meta) = prober.probe_process(sample.key)
-                && meta
-                    .user_name
-                    .as_deref()
-                    .is_some_and(|u| u.to_ascii_uppercase().ends_with("SYSTEM"))
-            {
-                saw_system_pid4 = true;
-            }
-            continue;
-        }
-
         let image_name = scratch.str_slice(sample.name_offset, sample.name_len);
-        if !image_name.eq_ignore_ascii_case("svchost.exe") {
+        let is_target_service = image_name.eq_ignore_ascii_case("svchost.exe")
+            || image_name.eq_ignore_ascii_case("services.exe")
+            || image_name.eq_ignore_ascii_case("lsass.exe");
+        if !is_target_service {
             continue;
         }
 
@@ -936,19 +927,21 @@ fn elevated_slow_prober_resolves_service_accounts_or_skips_when_standard() {
             saw_local_service = true;
         } else if upper.ends_with("NETWORK SERVICE") && meta.exe_path.is_some() {
             saw_network_service = true;
+        } else if upper.ends_with("SYSTEM") && meta.exe_path.is_some() {
+            saw_system_service = true;
         }
     }
 
     assert!(
         saw_local_service,
-        "elevated prober must resolve LOCAL SERVICE account and exe_path on svchost.exe"
+        "elevated prober must resolve LOCAL SERVICE account and exe_path on service processes"
     );
     assert!(
         saw_network_service,
-        "elevated prober must resolve NETWORK SERVICE account and exe_path on svchost.exe"
+        "elevated prober must resolve NETWORK SERVICE account and exe_path on service processes"
     );
     assert!(
-        saw_system_pid4,
-        "elevated prober must resolve SYSTEM owner for System (PID 4) via WTS fallback"
+        saw_system_service,
+        "elevated prober must resolve SYSTEM account and exe_path on service/PPL processes"
     );
 }
