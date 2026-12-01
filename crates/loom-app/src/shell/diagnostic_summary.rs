@@ -276,7 +276,7 @@ mod tests {
         let summary = build_diagnostic_summary(&snapshot, &settings);
 
         // Required safe fields are present.
-        assert!(summary.contains("Loom Version: 0.1.0"));
+        assert!(summary.contains(concat!("Loom Version: ", env!("CARGO_PKG_VERSION"))));
         assert!(summary.contains("Platform: Windows"));
         assert!(summary.contains("Elevated: Yes"));
         assert!(summary.contains("Logical CPUs: 16 (8 physical cores)"));
