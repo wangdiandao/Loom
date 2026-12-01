@@ -1,4 +1,4 @@
-; Loom Task Manager Windows Installer (NSIS 3.x / MUI2 Unicode)
+﻿; Loom Task Manager Windows Installer (NSIS 3.x / MUI2 Unicode)
 ;
 ; Required /D defines (passed by packaging/windows/package-release.ps1):
 ;   VERSION      - Semantic version string (e.g. 0.1.0 or 0.1.0-rc.1)

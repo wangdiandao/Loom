@@ -241,6 +241,7 @@ try {
             Write-Host "[package-release] Building NSIS installer ($normalizedVersion, $Arch): $setupName"
             & $makensisPath `
                 /V3 `
+                /INPUTCHARSET UTF8 `
                 "/DVERSION=$normalizedVersion" `
                 "/DVI_VERSION=$viVersion" `
                 "/DARCH=$Arch" `
