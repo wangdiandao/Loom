@@ -27,6 +27,10 @@ pub(crate) struct LaunchArgs {
     /// (`--update-check-delay-ms=<ms>`, defaults to 2000 ms).
     #[cfg(debug_assertions)]
     pub(crate) update_check_delay_ms: Option<u64>,
+    /// Optional debug-only flag (`--open-about`) that opens Settings scrolled directly to the
+    /// bottom About & Updates card for headless visual verification.
+    #[cfg(debug_assertions)]
+    pub(crate) open_about: bool,
 }
 
 impl LaunchArgs {
@@ -102,6 +106,8 @@ impl LaunchArgs {
                         && let Ok(ms) = next.as_ref().trim().parse::<u64>()
                     {
                         parsed.update_check_delay_ms = Some(ms);
+                    } else if arg == "--open-about" {
+                        parsed.open_about = true;
                     }
                 }
             }

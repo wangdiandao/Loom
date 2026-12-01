@@ -2,7 +2,6 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::color_picker::ColorSelect;
-use gpui_kit::component::link::Link;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::select::Select;
 use gpui_kit::component::switch::Switch;
@@ -623,9 +622,7 @@ pub(super) fn render_about_section(
     };
 
     let auto_check_label = i18n::tr("settings.about_auto_check_label");
-    let auto_check_desc = i18n::tr("settings.about_auto_check_desc");
     let github_label = i18n::tr("settings.about_github_label");
-    let github_link_text = i18n::tr("settings.about_github_link_text");
     let brand = view.brand_icon.clone();
 
     let status_line: Option<(String, Hsla)> = match &update_state {
@@ -826,10 +823,8 @@ pub(super) fn render_about_section(
 
     settings_section(i18n::tr("settings.section_about"), IconName::Info, palette)
         .child(identity_row)
-        .child(setting_row_with_description(
+        .child(setting_row(
             auto_check_label.clone(),
-            Some(auto_check_desc),
-            palette.muted_fg,
             palette,
             true,
             Switch::new("setting-auto-check-updates")
@@ -839,14 +834,17 @@ pub(super) fn render_about_section(
                     view.set_auto_check_updates(*checked, cx);
                 })),
         ))
-        .child(setting_row_with_description(
-            github_label,
-            Some("github.com/wangdiandao/Loom".to_owned()),
-            palette.muted_fg,
+        .child(setting_row(
+            github_label.clone(),
             palette,
             true,
-            Link::new("settings-about-github-link")
-                .text_sm()
+            Button::new("settings-about-github-link")
+                .outline()
+                .small()
+                .cursor_pointer()
+                .icon(Icon::new(IconName::Github).small())
+                .accessibility_label(github_label)
+                .tooltip(loom_pal::updater::REPOSITORY_URL)
                 .on_click(|_, window, cx| {
                     if let Err(err) =
                         loom_pal::updater::open_external_url(loom_pal::updater::REPOSITORY_URL)
@@ -858,14 +856,7 @@ pub(super) fn render_about_section(
                         .into_owned();
                         window.push_notification(Notification::error(msg), cx);
                     }
-                })
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .child(github_link_text)
-                        .child(Icon::new(gpui_kit::assets::IconName::ExternalLink).xsmall()),
-                ),
+                }),
         ))
 }
 

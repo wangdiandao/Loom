@@ -330,6 +330,12 @@ impl AppShell {
         self.route
     }
 
+    /// Navigates to Settings and scrolls directly to the bottom About & Updates card.
+    #[cfg(debug_assertions)]
+    pub(crate) fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.handle_intent(NavigationIntent::OpenAbout, window, cx);
+    }
+
     fn make_shell_handle(cx: &Context<Self>) -> ShellHandle {
         let weak = cx.entity().downgrade();
         ShellHandle::new(move |intent, window, cx| {

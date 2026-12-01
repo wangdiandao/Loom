@@ -62,6 +62,7 @@ mod tests {
             AssetIconName::ExternalLink,
             AssetIconName::EyeOff,
             AssetIconName::FileLock,
+            AssetIconName::Github,
             AssetIconName::LayoutList,
             AssetIconName::List,
             AssetIconName::ListTree,

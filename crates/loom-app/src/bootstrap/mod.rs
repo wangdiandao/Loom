@@ -54,6 +54,8 @@ struct AppRuntime {
     waking_windowed: bool,
     deep_dormancy_task: Option<Task<()>>,
     active_route: Route,
+    #[cfg(debug_assertions)]
+    pending_open_about: bool,
     hiding_to_tray: bool,
     explicit_exit: bool,
     post_frame_initialized: bool,
@@ -132,6 +134,14 @@ pub(crate) fn run(args: LaunchArgs, raw_args: Vec<String>) {
     let manifest_url = loom_pal::updater::DEFAULT_MANIFEST_URL.to_owned();
     #[cfg(debug_assertions)]
     let update_check_delay = args.update_check_delay_ms.map(Duration::from_millis);
+    #[cfg(debug_assertions)]
+    let open_about = args.open_about;
+    #[cfg(debug_assertions)]
+    let initial_route = if open_about {
+        Route::Settings
+    } else {
+        initial_route
+    };
 
     // 4. Spawn EngineCoordinator BEFORE opening the window so sampler construction, slow-pool
     //    creation, and Tick 0 execute on `loom-fast-sampler` in parallel with GPUI/DirectX init.
@@ -204,6 +214,8 @@ pub(crate) fn run(args: LaunchArgs, raw_args: Vec<String>) {
             waking_windowed: false,
             deep_dormancy_task: None,
             active_route: initial_route,
+            #[cfg(debug_assertions)]
+            pending_open_about: open_about,
             hiding_to_tray: false,
             explicit_exit: false,
             post_frame_initialized: false,
@@ -561,6 +573,10 @@ fn open_main_window(cx: &mut App) -> gpui_kit::Result<()> {
         let settings = store.read(cx).settings().clone();
         (store, updater, route, settings)
     };
+    #[cfg(debug_assertions)]
+    let scroll_to_about = cx.update_global::<AppRuntime, _>(|runtime, _| {
+        std::mem::take(&mut runtime.pending_open_about)
+    });
 
     let options = build_window_options(&settings);
     let needs_post_frame = !cx.global::<AppRuntime>().post_frame_initialized;
@@ -580,7 +596,7 @@ fn open_main_window(cx: &mut App) -> gpui_kit::Result<()> {
                 });
             });
         }
-        cx.new(|cx| {
+        let shell = cx.new(|cx| {
             AppShell::new_with_accent(
                 store,
                 updater_for_shell,
@@ -589,7 +605,17 @@ fn open_main_window(cx: &mut App) -> gpui_kit::Result<()> {
                 window,
                 cx,
             )
-        })
+        });
+        #[cfg(debug_assertions)]
+        if scroll_to_about {
+            let weak_shell = shell.downgrade();
+            window.on_next_frame(move |window, cx| {
+                let _ = weak_shell.update(cx, |view, cx| {
+                    view.open_about(window, cx);
+                });
+            });
+        }
+        shell
     })?;
 
     cx.update_global::<AppRuntime, _>(|runtime, _| {
