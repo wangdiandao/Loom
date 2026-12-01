@@ -4,6 +4,11 @@ See [versioning and releases](docs/release.md) for the versioning policy and rel
 
 ## Unreleased
 
+### Added
+
+- **Settings About section**: Added an **About** section at the bottom of **Settings** displaying the Loom icon, application name, GitHub repository link, current version and installation-mode badge (`Installed` / `Portable` / `DevBuild`), manual **Check for updates** action, and **Automatically check for updates** toggle.
+- **In-app software updates**: Added a zero-`tokio` Windows native updater powered by WinHTTP (with automatic OS proxy support and strict GitHub HTTPS host allowlisting) and Windows CNG SHA-256 verification against `update-manifest.json` published with each GitHub Release. Automatic checks run after first-frame paint (skipped in `--start-in-tray`), open a scrollable CHANGELOG update dialog with **Skip this version**, **Remind me later**, **Download update**, and an inline auto-check toggle, stream downloads with live progress/cancel inside the dialog, and apply verified updates via NSIS silent upgrade (`/S /AUTOSTART`) or atomic portable binary replacement.
+
 ### Fixed
 
 - Fixed garbled Simplified Chinese component labels and descriptions in the Windows NSIS installer by passing `/INPUTCHARSET UTF8` to `makensis.exe` and adding a UTF-8 BOM to `packaging/windows/nsis/installer.nsi`.

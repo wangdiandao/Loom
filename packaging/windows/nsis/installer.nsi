@@ -8,6 +8,11 @@
 ;   ICON_PATH    - Path to assets/loom.ico
 ;   LICENSE_PATH - Path to LICENSE
 ;   OUTPUT_PATH  - Output setup executable path
+;
+; Optional silent-upgrade CLI flags:
+;   /S           - Silent install (skips MUI pages)
+;   /AUTOSTART   - When combined with /S, relaunches Loom via explorer.exe (standard user token)
+;                  after installation completes (in-place upgrades preserve IFEO & admin hooks).
 
 Unicode True
 ManifestDPIAware true
@@ -145,8 +150,25 @@ Function un.onInit
 FunctionEnd
 
 ; Launch Loom via explorer.exe so it starts under the interactive user's standard token.
+; If persistent administrator startup is configured, loom-app.exe routes via loom_pal::admin::route.
 Function LaunchLoomStandard
   Exec '"$WINDIR\explorer.exe" "$INSTDIR\${APP_EXE}"'
+FunctionEnd
+
+; In silent mode (/S), MUI_PAGE_FINISH is skipped; handle /AUTOSTART relaunch here.
+Function .onInstSuccess
+  ${If} ${Silent}
+    Push $R0
+    Push $R1
+    ${GetParameters} $R0
+    ClearErrors
+    ${GetOptions} $R0 "/AUTOSTART" $R1
+    ${IfNot} ${Errors}
+      Call LaunchLoomStandard
+    ${EndIf}
+    Pop $R1
+    Pop $R0
+  ${EndIf}
 FunctionEnd
 
 Section "$(SEC_CORE_NAME)" SecCore
@@ -154,17 +176,26 @@ Section "$(SEC_CORE_NAME)" SecCore
   SetShellVarContext all
   SetOutPath "$INSTDIR"
 
-  ; If upgrading over a running Loom instance, stop it cleanly so the binary can be replaced.
+  ; If upgrading over a running Loom instance, wait briefly (~3 s) for graceful exit
+  ; (e.g. when triggered via /S /AUTOSTART) before falling back to taskkill /F.
   ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
-    ClearErrors
-    FileOpen $0 "$INSTDIR\${APP_EXE}" a
-    ${If} ${Errors}
-      nsExec::ExecToLog 'taskkill /F /IM ${APP_EXE}'
-      Pop $0
-      Sleep 500
-    ${Else}
-      FileClose $0
-    ${EndIf}
+    StrCpy $1 0
+    ${Do}
+      ClearErrors
+      FileOpen $0 "$INSTDIR\${APP_EXE}" a
+      ${IfNot} ${Errors}
+        FileClose $0
+        ${ExitDo}
+      ${EndIf}
+      IntOp $1 $1 + 1
+      ${If} $1 >= 15
+        nsExec::ExecToLog 'taskkill /F /IM ${APP_EXE}'
+        Pop $0
+        Sleep 500
+        ${ExitDo}
+      ${EndIf}
+      Sleep 200
+    ${Loop}
   ${EndIf}
 
   File "/oname=${APP_EXE}" "${BINARY_PATH}"

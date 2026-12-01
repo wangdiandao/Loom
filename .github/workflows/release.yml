@@ -35,6 +35,7 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
+      release_date: ${{ steps.meta.outputs.release_date }}
       msrv: ${{ steps.meta.outputs.msrv }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       compare_url: ${{ steps.meta.outputs.compare_url }}
@@ -156,6 +157,31 @@ jobs:
           }
           Get-Content -LiteralPath "dist/SHA256SUMS.txt"
 
+      - name: Generate update-manifest.json
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          RELEASE_DATE: ${{ needs.verify.outputs.release_date }}
+        run: |
+          $notesPath = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          python .github/scripts/release.py metadata `
+            --version "$env:RELEASE_VERSION" `
+            --notes-out "$notesPath"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to extract release notes for update-manifest.json."
+          }
+          python .github/scripts/release.py generate-update-manifest `
+            --repo "$env:GITHUB_REPOSITORY" `
+            --version "$env:RELEASE_VERSION" `
+            --release-date "$env:RELEASE_DATE" `
+            --notes "$notesPath" `
+            --dist-dir "dist" `
+            --out "dist/update-manifest.json"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to generate dist/update-manifest.json."
+          }
+          Get-Content -LiteralPath "dist/update-manifest.json"
+
       - name: Smoke-test NSIS silent install and uninstall
         shell: pwsh
         run: |
@@ -221,6 +247,7 @@ jobs:
             dist/*-setup.exe
             dist/*-portable.zip
             dist/SHA256SUMS.txt
+            dist/update-manifest.json
           if-no-files-found: error
 
   publish:
@@ -257,11 +284,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          RELEASE_DATE: ${{ needs.verify.outputs.release_date }}
           COMPARE_URL: ${{ needs.verify.outputs.compare_url }}
         run: |
           python3 .github/scripts/release.py publish-github-release \
             --repo "$GITHUB_REPOSITORY" \
             --version "$RELEASE_VERSION" \
+            --release-date "$RELEASE_DATE" \
             --sha "$GITHUB_SHA" \
             --notes "$RUNNER_TEMP/release-notes.md" \
             --dist-dir dist \
