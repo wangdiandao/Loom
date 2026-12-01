@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 loom-pal-api.workspace = true
+loom-types.workspace = true
 
 [target.'cfg(not(windows))'.dependencies]
 single-instance.workspace = true

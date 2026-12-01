@@ -41,7 +41,9 @@ pub use schema::{
     AppSettings, CURRENT_SCHEMA_VERSION, MAX_RUN_TASK_HISTORY, TableColumnSetting, WindowGeometry,
     migrate_toml_value,
 };
-pub use store::{CONFIG_FILE_NAME, ConfigStore, default_config_path, default_crash_dir};
+pub use store::{
+    CONFIG_FILE_NAME, ConfigStore, default_config_path, default_crash_dir, default_updates_dir,
+};
 
 #[cfg(test)]
 mod tests {
@@ -115,6 +117,8 @@ mod tests {
             show_leak_warnings: true,
             leak_ignored_paths: Vec::new(),
             hide_windows_system_processes: false,
+            auto_check_updates: true,
+            skipped_update_version: None,
         };
         for i in 0..MAX_RUN_TASK_HISTORY {
             settings.push_run_task_history(format!(r"C:\Windows\System32\tool_{i}.exe --flag"));
@@ -602,6 +606,8 @@ visible = true
             show_leak_warnings: true,
             leak_ignored_paths: Vec::new(),
             hide_windows_system_processes: false,
+            auto_check_updates: true,
+            skipped_update_version: None,
         };
 
         let parsed = migrate_toml_value(GOLDEN_V1_TOML).expect("golden v1 TOML must deserialize");
@@ -887,5 +893,42 @@ theme = "Dark"
         assert_eq!(parsed.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(parsed.theme, ThemePreference::Dark);
         assert_eq!(parsed.language, LanguagePreference::EnUs);
+    }
+
+    #[test]
+    fn update_preferences_default_sanitize_and_roundtrip() {
+        assert_eq!(
+            default_updates_dir()
+                .file_name()
+                .and_then(|name| name.to_str()),
+            Some("updates")
+        );
+
+        let legacy = "schema_version = 1\ntheme = \"Dark\"\n";
+        let loaded = migrate_toml_value(legacy).expect("legacy v1 without update prefs");
+        assert!(loaded.auto_check_updates);
+        assert_eq!(loaded.skipped_update_version, None);
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let store = ConfigStore::new(dir.path().join(CONFIG_FILE_NAME));
+        let custom = AppSettings {
+            auto_check_updates: false,
+            skipped_update_version: Some("  0.2.0  ".to_owned()),
+            ..AppSettings::default()
+        };
+        store.save(&custom).expect("save update prefs");
+        let reloaded = store.load().expect("reload update prefs");
+        assert!(!reloaded.auto_check_updates);
+        assert_eq!(reloaded.skipped_update_version.as_deref(), Some("0.2.0"));
+
+        let blank_skip = AppSettings {
+            skipped_update_version: Some("   ".to_owned()),
+            ..reloaded
+        };
+        store.save(&blank_skip).expect("save blank skip");
+        assert_eq!(
+            store.load().expect("reload blank skip").skipped_update_version,
+            None
+        );
     }
 }

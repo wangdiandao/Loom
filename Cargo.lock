@@ -4505,6 +4505,7 @@ dependencies = [
  "loom-ui-kit",
  "parking_lot 0.13.0",
  "rust-i18n",
+ "serde_json",
  "tempfile",
  "tracing",
  "tracing-subscriber",
@@ -4546,6 +4547,7 @@ dependencies = [
  "loom-pal-linux",
  "loom-pal-macos",
  "loom-pal-windows",
+ "loom-types",
  "single-instance",
 ]
 

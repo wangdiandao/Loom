@@ -42,6 +42,19 @@ pub fn default_crash_dir() -> PathBuf {
     std::env::temp_dir().join("Loom").join("crashes")
 }
 
+/// Returns the default platform-specific directory for downloaded software update payloads.
+///
+/// Places verified installers and portable archives under `<data_local_dir>/updates`
+/// (falling back to `<temp_dir>/Loom/updates`). Performs no filesystem I/O.
+#[must_use]
+pub fn default_updates_dir() -> PathBuf {
+    if let Some(project_dirs) = ProjectDirs::from("io", "loom", "Loom") {
+        return project_dirs.data_local_dir().join("updates");
+    }
+
+    std::env::temp_dir().join("Loom").join("updates")
+}
+
 /// Fast, atomic file-backed store for [`AppSettings`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigStore {
