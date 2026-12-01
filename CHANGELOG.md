@@ -4,15 +4,29 @@ See [versioning and releases](docs/release.md) for the versioning policy and rel
 
 ## Unreleased
 
+## 0.1.1 - 2026-12-01
+
+Changes since [v0.1.0](https://github.com/wangdiandao/Loom/releases/tag/v0.1.0).
+
 ### Added
 
-- **Settings About section**: Added an **About** section at the bottom of **Settings** displaying the Loom icon, application name, GitHub repository link, current version and installation-mode badge (`Installed` / `Portable` / `DevBuild`), manual **Check for updates** action, and **Automatically check for updates** toggle.
+- **Settings About section**: Added an **About** section at the bottom of **Settings** displaying the Loom icon, application name, current version and installation-mode badge (`Installed` / `Portable` / `DevBuild`), manual **Check for updates** action, **Automatically check for updates** toggle, and an outline **GitHub** icon button linking to the repository, along with Settings keyboard scrolling and a TitleBar tools menu shortcut.
 - **In-app software updates**: Added a zero-`tokio` Windows native updater powered by WinHTTP (with automatic OS proxy support and strict GitHub HTTPS host allowlisting) and Windows CNG SHA-256 verification against `update-manifest.json` published with each GitHub Release. Automatic checks run after first-frame paint (skipped in `--start-in-tray`), open a scrollable CHANGELOG update dialog with **Skip this version**, **Remind me later**, **Download update**, and an inline auto-check toggle, stream downloads with live progress/cancel inside the dialog, and apply verified updates via NSIS silent upgrade (`/S /AUTOSTART`) or atomic portable binary replacement.
+
+### Changed
+
+- Removed the redundant top-left **Administrator** badge from the window TitleBar when running elevated; current privilege status remains visible in **Settings -> Privileges & Storage**.
 
 ### Fixed
 
 - Fixed elevated Windows process probing missing `LOCAL SERVICE`, `NETWORK SERVICE`, and hardened service/protected process user names and icons (`—`) by activating `SeDebugPrivilege` when elevated and falling back to a short-TTL circuit-broken `WTSEnumerateProcessesW` owner-SID cache for Protected Processes (PPL) and kernel processes.
 - Fixed garbled Simplified Chinese component labels and descriptions in the Windows NSIS installer by passing `/INPUTCHARSET UTF8` to `makensis.exe` and adding a UTF-8 BOM to `packaging/windows/nsis/installer.nsi`.
+
+### Contributors
+
+- [@wangdiandao](https://github.com/wangdiandao)
+
+**Full Changelog** [`v0.1.0...v0.1.1`](https://github.com/wangdiandao/Loom/compare/v0.1.0...v0.1.1)
 
 ## 0.1.0 - 2026-12-01
 
