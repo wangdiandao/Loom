@@ -224,6 +224,101 @@ def verify_checksums(dist_dir: Path, expected_files: list[str]) -> list[tuple[st
     return verified
 
 
+def expected_windows_x64_artifacts(version: str) -> list[str]:
+    return [
+        f"loom-{version}-windows-x64-setup.exe",
+        f"loom-{version}-windows-x64-portable.zip",
+    ]
+
+
+def build_update_manifest(
+    repo: str,
+    version: str,
+    release_date: str,
+    notes: str,
+    verified: list[tuple[str, int, str]],
+) -> dict[str, Any]:
+    clean_version = version.strip().lstrip("vV")
+    if not SEMVER_RE.fullmatch(clean_version):
+        fail(f"invalid semantic version '{version}' (expected X.Y.Z or X.Y.Z-pre)")
+
+    tag = f"v{clean_version}"
+    artifact_key_by_filename = {
+        f"loom-{clean_version}-windows-x64-setup.exe": "windows-x64-setup",
+        f"loom-{clean_version}-windows-x64-portable.zip": "windows-x64-portable",
+    }
+    verified_by_name = {name: (size, sha) for name, size, sha in verified}
+
+    artifacts: dict[str, dict[str, Any]] = {}
+    for filename, key in artifact_key_by_filename.items():
+        if filename not in verified_by_name:
+            fail(f"verified artifact '{filename}' missing when building update-manifest.json")
+        size, sha = verified_by_name[filename]
+        artifacts[key] = {
+            "filename": filename,
+            "url": f"https://github.com/{repo}/releases/download/{tag}/{filename}",
+            "sha256": sha,
+            "size": size,
+        }
+
+    normalized_notes = notes.strip()
+    return {
+        "schema_version": 1,
+        "version": clean_version,
+        "published_at": release_date.strip(),
+        "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
+        "notes": normalized_notes,
+        "notes_en": normalized_notes,
+        "notes_zh": None,
+        "artifacts": artifacts,
+    }
+
+
+def resolve_release_date(release_date: str, repo_root: Path, version: str) -> str:
+    cleaned = release_date.strip()
+    if cleaned:
+        return cleaned
+    changelog_path = repo_root / "CHANGELOG.md"
+    if changelog_path.is_file():
+        changelog_text = changelog_path.read_text(encoding="utf-8")
+        extracted_date, _, _ = extract_changelog_section(changelog_text, version)
+        return extracted_date
+    return ""
+
+
+def write_update_manifest(out_path: Path, manifest: dict[str, Any]) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
+    out_path.write_text(payload, encoding="utf-8")
+
+
+def cmd_generate_update_manifest(args: argparse.Namespace) -> None:
+    version = args.version.strip().lstrip("vV")
+    if not SEMVER_RE.fullmatch(version):
+        fail(f"invalid semantic version '{args.version}' (expected X.Y.Z or X.Y.Z-pre)")
+
+    dist_dir = Path(args.dist_dir).resolve()
+    notes_path = Path(args.notes).resolve()
+    if not notes_path.is_file():
+        fail(f"release notes file missing: {notes_path}")
+
+    verified = verify_checksums(dist_dir, expected_windows_x64_artifacts(version))
+    repo_root = Path(args.repo_root).resolve()
+    release_date = resolve_release_date(args.release_date, repo_root, version)
+    notes_text = notes_path.read_text(encoding="utf-8")
+
+    manifest = build_update_manifest(
+        repo=args.repo,
+        version=version,
+        release_date=release_date,
+        notes=notes_text,
+        verified=verified,
+    )
+    out_path = Path(args.out).resolve() if args.out else dist_dir / "update-manifest.json"
+    write_update_manifest(out_path, manifest)
+    print(f"Generated update manifest: {out_path}")
+
+
 def cmd_metadata(args: argparse.Namespace) -> None:
     version = args.version.strip().lstrip("vV")
     if not SEMVER_RE.fullmatch(version):
@@ -384,17 +479,39 @@ def ensure_annotated_tag(repo: str, tag: str, version: str, sha: str) -> None:
 def cmd_publish_github_release(args: argparse.Namespace) -> None:
     repo = args.repo
     version = args.version.strip().lstrip("vV")
+    if not SEMVER_RE.fullmatch(version):
+        fail(f"invalid semantic version '{args.version}' (expected X.Y.Z or X.Y.Z-pre)")
     tag = f"v{version}"
     dist_dir = Path(args.dist_dir).resolve()
 
-    expected_artifacts = [
-        f"loom-{version}-windows-x64-setup.exe",
-        f"loom-{version}-windows-x64-portable.zip",
-    ]
+    expected_artifacts = expected_windows_x64_artifacts(version)
     verified = verify_checksums(dist_dir, expected_artifacts)
+
+    notes_path = Path(args.notes).resolve()
+    if not notes_path.is_file():
+        fail(f"release notes file missing: {notes_path}")
+    repo_root = Path(args.repo_root).resolve()
+    release_date = resolve_release_date(args.release_date, repo_root, version)
+    notes_text = notes_path.read_text(encoding="utf-8")
+
+    manifest = build_update_manifest(
+        repo=repo,
+        version=version,
+        release_date=release_date,
+        notes=notes_text,
+        verified=verified,
+    )
+    manifest_path = dist_dir / "update-manifest.json"
+    write_update_manifest(manifest_path, manifest)
+    manifest_bytes = manifest_path.read_bytes()
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+
     upload_paths = [
         str(dist_dir / name) for name, _, _ in verified
-    ] + [str(dist_dir / "SHA256SUMS.txt")]
+    ] + [
+        str(dist_dir / "SHA256SUMS.txt"),
+        str(manifest_path),
+    ]
 
     ensure_annotated_tag(repo, tag, version, args.sha)
 
@@ -437,8 +554,9 @@ def cmd_publish_github_release(args: argparse.Namespace) -> None:
         print(f"Verified compare URL (HTTP {cmp_status}): {args.compare_url}")
 
     write_github_output(args.github_output, {"release_url": release_url})
+    summary_items = verified + [("update-manifest.json", len(manifest_bytes), manifest_sha)]
     rows = "\n".join(
-        f"| `{name}` | {size:,} | `{sha}` |" for name, size, sha in verified
+        f"| `{name}` | {size:,} | `{sha}` |" for name, size, sha in summary_items
     )
     append_summary(
         args.summary_out,
@@ -473,15 +591,30 @@ def main() -> None:
     p_ci.add_argument("--summary-out")
     p_ci.set_defaults(func=cmd_check_ci)
 
+    p_manifest = sub.add_parser(
+        "generate-update-manifest",
+        help="Verify SHA256SUMS.txt and write update-manifest.json",
+    )
+    p_manifest.add_argument("--repo", required=True)
+    p_manifest.add_argument("--version", required=True)
+    p_manifest.add_argument("--release-date", default="")
+    p_manifest.add_argument("--notes", required=True)
+    p_manifest.add_argument("--dist-dir", required=True)
+    p_manifest.add_argument("--out", default="")
+    p_manifest.add_argument("--repo-root", default=".")
+    p_manifest.set_defaults(func=cmd_generate_update_manifest)
+
     p_rel = sub.add_parser(
         "publish-github-release",
-        help="Verify checksums, create annotated tag, and publish GitHub Release",
+        help="Verify checksums, generate update-manifest.json, create annotated tag, and publish GitHub Release",
     )
     p_rel.add_argument("--repo", required=True)
     p_rel.add_argument("--version", required=True)
     p_rel.add_argument("--sha", required=True)
+    p_rel.add_argument("--release-date", default="")
     p_rel.add_argument("--notes", required=True)
     p_rel.add_argument("--dist-dir", required=True)
+    p_rel.add_argument("--repo-root", default=".")
     p_rel.add_argument("--compare-url", default="")
     p_rel.add_argument("--github-output")
     p_rel.add_argument("--summary-out")

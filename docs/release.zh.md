@@ -31,14 +31,15 @@
 
 ## Windows 分发与打包
 
-每次发布向 GitHub Releases 提供三项经校验的 Windows x64 发行产物：
+每次发布向 GitHub Releases 提供四项经校验的 Windows x64 发行产物：
 
 - **`loom-<Version>-windows-x64-setup.exe`** —— 系统级 Unicode NSIS 安装程序（`packaging/windows/nsis/installer.nsi`）：
   - 以 `RequestExecutionLevel admin` 默认安装至 `C:\Program Files\Loom`，满足 `loom-pal-windows::install_guard` 的受保护目录 ACL 校验，支持启用可选的 IFEO 系统任务管理器替换与计划任务常驻管理员启动。
-  - 支持英文与简体中文安装界面、开始菜单与可选桌面快捷方式、静默安装/卸载（`/S`）、含 `EstimatedSize` 的系统「应用和功能」注册，以及保留原安装目录与用户配置的原地升级。
+  - 支持英文与简体中文安装界面、开始菜单与可选桌面快捷方式、静默安装/卸载（`/S`）、静默原地升级自动重启（`/S /AUTOSTART`，先短暂轮询等待 Loom 优雅退出再按需回退 `taskkill /F`，安装完成后通过 `explorer.exe` 以交互用户标准令牌重新启动 Loom）、含 `EstimatedSize` 的系统「应用和功能」注册，以及保留原安装目录、用户配置与 IFEO/计划任务集成的原地升级。
   - 完整卸载删除 `loom-app.exe` 前自动调用 `--loom-taskmgr-uninstall` 与 `--loom-admin-uninstall`，确保不残留系统集成项。
 - **`loom-<Version>-windows-x64-portable.zip`** —— 便携压缩包，包含 `loom-app.exe`、`LICENSE`、`README.md` 与 `CHANGELOG.md`。可执行文件静态链接 MSVC VC++ 运行时（`libcmt.lib` + `libvcruntime.lib`，保留系统自带动态 `ucrt.lib`）、启用 `/DEPENDENTLOADFLAG:0x800`，并内嵌 `assets/loom.ico` 与 `VS_VERSION_INFO` 版本信息资源。
-- **`SHA256SUMS.txt`** —— 全部发行产物的小写 SHA-256 校验清单。
+- **`SHA256SUMS.txt`** —— 二进制发行产物（`setup.exe` 与 `portable.zip`）的小写 SHA-256 校验清单。
+- **`update-manifest.json`** —— 由 `.github/scripts/release.py` 生成的 Schema v1 JSON 更新清单，包含版本号、发布日期、GitHub Release 链接、更新说明以及经校验的产物下载链接、字节大小与 SHA-256 摘要，供 Loom 内置更新器读取（`releases/latest/download/update-manifest.json`）。
 
 本地打包命令（`packaging/windows/package-release.ps1`）：
 
@@ -55,5 +56,5 @@ cargo build --locked --release -p loom-app
 
 1. **发布 PR**：在根 `Cargo.toml` 中更新 `[workspace.package].version` 与内部 Crate 依赖版本，刷新 `Cargo.lock`，整理 `CHANGELOG.md`，并同步更新 `docs/release.md` / `docs/release.zh.md` 中的当前版本号。
 2. **CI 与桌面冒烟检查**：确认 `main` 上 `CI required` 全绿，并在 Windows 11 x64 本机完成桌面冒烟验证（冷启动、进程/性能/设置页渲染、托盘休眠与 PE 版本资源）。
-3. **干跑验证（Dry run）**：在 `main` 上手动触发 [Release 工作流](../.github/workflows/release.yml)（`version = X.Y.Z`、`publish: false`）。工作流会通过 `.github/scripts/release.py` 校验清单与 `CHANGELOG.md`、编译 release 版 `loom-app.exe`、检查 PE `VS_VERSION_INFO`、构建 NSIS 安装包与便携 ZIP、在 `windows-latest` 上执行真实的静默安装与卸载冒烟测试，并上传产物供人工核验。
-4. **正式发布（Publish）**：核验无误后在 `main` 上触发 [Release 工作流](../.github/workflows/release.yml)（`version = X.Y.Z`、`publish: true`）。工作流会强制确认 `main` 提交的 `CI required` 为绿灯，完成打包与 NSIS 静默装卸验证、校验 `SHA256SUMS.txt` 完整性，在 `main` 上创建带附注的 `vX.Y.Z` tag，并发布附带版本更新说明与全部产物的 GitHub Release（`vX.Y.Z`）。
+3. **干跑验证（Dry run）**：在 `main` 上手动触发 [Release 工作流](../.github/workflows/release.yml)（`version = X.Y.Z`、`publish: false`）。工作流会通过 `.github/scripts/release.py` 校验清单与 `CHANGELOG.md`、编译 release 版 `loom-app.exe`、检查 PE `VS_VERSION_INFO`、构建 NSIS 安装包与便携 ZIP、生成并校验 `update-manifest.json`、在 `windows-latest` 上执行真实的静默安装与卸载冒烟测试，并上传全部发行产物供人工核验。
+4. **正式发布（Publish）**：核验无误后在 `main` 上触发 [Release 工作流](../.github/workflows/release.yml)（`version = X.Y.Z`、`publish: true`）。工作流会强制确认 `main` 提交的 `CI required` 为绿灯，完成打包与 NSIS 静默装卸验证、校验 `SHA256SUMS.txt` 完整性、生成 `update-manifest.json`，在 `main` 上创建带附注的 `vX.Y.Z` tag，并发布附带版本更新说明与全部四项产物（`setup.exe`、`portable.zip`、`SHA256SUMS.txt` 与 `update-manifest.json`）的 GitHub Release（`vX.Y.Z`）。
