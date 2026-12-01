@@ -9,6 +9,7 @@ mod confirm_end_task;
 mod file_locks;
 mod minidump;
 mod run_new_task;
+mod update_dialog;
 
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::{Hsla, IntoElement, ParentElement as _, Styled as _, div};
@@ -17,6 +18,7 @@ pub(crate) use confirm_end_task::open_confirm_end_task_dialog;
 pub(crate) use file_locks::open_file_locks_dialog;
 pub(crate) use minidump::open_minidump_dialog;
 pub(crate) use run_new_task::open_run_new_task_dialog;
+pub(crate) use update_dialog::open_update_dialog;
 
 /// Renders a compact inline form validation error row shared across shell dialogs.
 pub(super) fn validation_error_row(message: String, danger: Hsla) -> impl IntoElement {

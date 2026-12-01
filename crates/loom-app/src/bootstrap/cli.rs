@@ -19,6 +19,14 @@ pub(crate) struct LaunchArgs {
     pub(crate) start_in_tray: bool,
     /// Optional opt-in startup phase trace destination via `--startup-trace[=<path>]`.
     pub(crate) startup_trace: Option<StartupTraceTarget>,
+    /// Optional local/staging manifest URL override for debug builds and live UI verification
+    /// (`--update-manifest-url=<url>`).
+    #[cfg(debug_assertions)]
+    pub(crate) update_manifest_url: Option<String>,
+    /// Optional startup auto-check delay override in milliseconds for debug builds
+    /// (`--update-check-delay-ms=<ms>`, defaults to 2000 ms).
+    #[cfg(debug_assertions)]
+    pub(crate) update_check_delay_ms: Option<u64>,
 }
 
 impl LaunchArgs {
@@ -69,6 +77,32 @@ impl LaunchArgs {
                     )));
                 } else {
                     parsed.startup_trace = Some(StartupTraceTarget::Stderr);
+                }
+            } else {
+                #[cfg(debug_assertions)]
+                {
+                    if let Some(val) = arg.strip_prefix("--update-manifest-url=") {
+                        let trimmed = val.trim();
+                        if !trimmed.is_empty() {
+                            parsed.update_manifest_url = Some(trimmed.to_owned());
+                        }
+                    } else if arg == "--update-manifest-url" {
+                        if let Some(next) = iter.next() {
+                            let trimmed = next.as_ref().trim();
+                            if !trimmed.is_empty() {
+                                parsed.update_manifest_url = Some(trimmed.to_owned());
+                            }
+                        }
+                    } else if let Some(val) = arg.strip_prefix("--update-check-delay-ms=") {
+                        if let Ok(ms) = val.trim().parse::<u64>() {
+                            parsed.update_check_delay_ms = Some(ms);
+                        }
+                    } else if arg == "--update-check-delay-ms"
+                        && let Some(next) = iter.next()
+                        && let Ok(ms) = next.as_ref().trim().parse::<u64>()
+                    {
+                        parsed.update_check_delay_ms = Some(ms);
+                    }
                 }
             }
         }
@@ -140,5 +174,30 @@ mod tests {
         let minimized_alias = LaunchArgs::parse_from(["--minimized", "--allow-multiple"]);
         assert!(minimized_alias.start_in_tray);
         assert!(minimized_alias.allow_multiple);
+
+        #[cfg(debug_assertions)]
+        {
+            let eq_update = LaunchArgs::parse_from([
+                "--update-manifest-url=http://127.0.0.1:8080/update-manifest.json",
+                "--update-check-delay-ms=150",
+            ]);
+            assert_eq!(
+                eq_update.update_manifest_url.as_deref(),
+                Some("http://127.0.0.1:8080/update-manifest.json")
+            );
+            assert_eq!(eq_update.update_check_delay_ms, Some(150));
+
+            let split_update = LaunchArgs::parse_from([
+                "--update-manifest-url",
+                "http://127.0.0.1:9000/manifest.json",
+                "--update-check-delay-ms",
+                "0",
+            ]);
+            assert_eq!(
+                split_update.update_manifest_url.as_deref(),
+                Some("http://127.0.0.1:9000/manifest.json")
+            );
+            assert_eq!(split_update.update_check_delay_ms, Some(0));
+        }
     }
 }

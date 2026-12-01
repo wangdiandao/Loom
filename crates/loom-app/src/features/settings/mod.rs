@@ -8,6 +8,8 @@ mod sections;
 #[cfg(test)]
 mod tests;
 
+use std::sync::Arc;
+
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::dialog::DialogFooter;
@@ -19,7 +21,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, Task, Window, div, px,
+    ParentElement as _, Render, RenderImage, Styled as _, Subscription, Task, Window, div, px,
 };
 use loom_engine::{CommandOutcome, CommandSuccess, EngineCommand};
 use loom_types::{
@@ -30,9 +32,12 @@ use loom_types::{
 use loom_ui_kit::{hsla_to_rgb_u8, rgb_to_hsla};
 
 use crate::bootstrap;
-use crate::bridge::{UiCommands, UiStore, UiStoreEvent, resolve_accent_rgb, system_accent_rgb};
+use crate::bridge::{
+    UiCommands, UiStore, UiStoreEvent, UpdateController, UpdateControllerEvent, resolve_accent_rgb,
+    system_accent_rgb,
+};
 use crate::i18n;
-use crate::shell::Route;
+use crate::shell::{Route, brand_icon};
 
 use options::{
     BG_PERF_SAMPLINGS, CLOSE_TO_TRAY_CHOICES, LANGUAGE_PREFS, PERF_CHART_MODES, REFRESH_SPEEDS,
@@ -41,14 +46,16 @@ use options::{
     refresh_speed_options, startup_page_options, theme_options,
 };
 use sections::{
-    SettingsThemePalette, render_appearance_section, render_diagnostics_section,
-    render_general_section, render_performance_section, render_privileges_section,
-    render_window_section,
+    SettingsThemePalette, render_about_section, render_appearance_section,
+    render_diagnostics_section, render_general_section, render_performance_section,
+    render_privileges_section, render_window_section,
 };
 
 /// Complete inline Settings page view.
 pub(crate) struct SettingsView {
     store: Entity<UiStore>,
+    updater: Entity<UpdateController>,
+    brand_icon: Option<Arc<RenderImage>>,
     last_locale: LanguagePreference,
     startup_page_select: Entity<SelectState<Vec<SelectOption<StartupPage>>>>,
     refresh_speed_select: Entity<SelectState<Vec<SelectOption<RefreshSpeed>>>>,
@@ -70,8 +77,13 @@ pub(crate) struct SettingsView {
 }
 
 impl SettingsView {
-    /// Creates a new [`SettingsView`] initialized from current [`UiStore`] settings.
-    pub(crate) fn new(store: Entity<UiStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Creates a new [`SettingsView`] initialized from current [`UiStore`] settings and shared [`UpdateController`].
+    pub(crate) fn new(
+        store: Entity<UiStore>,
+        updater: Entity<UpdateController>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let settings = store.read(cx).settings().clone();
 
         let startup_page_select = cx.new(|cx| {
@@ -302,8 +314,20 @@ impl SettingsView {
             }),
         );
 
+        subscriptions.push(cx.subscribe_in(
+            &updater,
+            window,
+            |_this, _updater, event: &UpdateControllerEvent, _window, cx| {
+                if matches!(event, UpdateControllerEvent::StateChanged) {
+                    cx.notify();
+                }
+            },
+        ));
+
         let mut view = Self {
             store,
+            updater,
+            brand_icon: brand_icon::brand_about_render_image(),
             last_locale: settings.language,
             startup_page_select,
             refresh_speed_select,
@@ -593,6 +617,11 @@ impl SettingsView {
         });
     }
 
+    /// Toggles automatic startup update checks and persists the preference to `settings.toml`.
+    pub(crate) fn set_auto_check_updates(&self, enabled: bool, cx: &mut Context<Self>) {
+        UiCommands::set_auto_check_updates(&self.store, enabled, cx);
+    }
+
     /// Updates and live-applies the theme accent color (`System` or custom hex),
     /// keeping the inline color picker synchronized and persisting to `settings.toml`.
     pub(crate) fn set_accent_color(
@@ -778,7 +807,8 @@ impl Render for SettingsView {
                         config_path,
                         &palette,
                         cx,
-                    )),
+                    ))
+                    .child(render_about_section(self, &settings, &palette, cx)),
             )
     }
 }

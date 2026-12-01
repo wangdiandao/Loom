@@ -447,6 +447,8 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let collapsed = self.store.read(cx).settings().sidebar_collapsed;
+        let has_update = self.updater.read(cx).has_available_update();
+        let update_dot_color = cx.theme().primary;
         let active_route = self.route;
         let shell_for_nav = Self::make_shell_handle(cx);
         let shell_for_settings = shell_for_nav.clone();
@@ -461,14 +463,39 @@ impl AppShell {
                 })
         });
 
-        let settings_footer = SidebarMenuItem::new(Route::Settings.label())
+        let mut settings_item = SidebarMenuItem::new(Route::Settings.label())
             .icon(Route::Settings.icon())
             .active(active_route == Route::Settings)
             .collapsed(collapsed)
             .on_click(move |_, window, cx| {
                 shell_for_settings.navigate(Route::Settings, window, cx);
-            })
-            .render("nav-settings", window, cx);
+            });
+        if has_update {
+            settings_item = settings_item.accessibility_label(i18n::tr("update.sidebar_dot_label"));
+            if !collapsed {
+                settings_item = settings_item.suffix(|_window, cx| {
+                    div()
+                        .size(px(7.))
+                        .rounded_full()
+                        .bg(cx.theme().primary)
+                        .flex_shrink_0()
+                });
+            }
+        }
+        let rendered_settings = settings_item.render("nav-settings", window, cx);
+        let settings_footer = if has_update && collapsed {
+            div().relative().w_full().child(rendered_settings).child(
+                div()
+                    .absolute()
+                    .top(px(5.))
+                    .right(px(6.))
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(update_dot_color),
+            )
+        } else {
+            div().w_full().child(rendered_settings)
+        };
 
         Sidebar::new("loom-sidebar")
             .collapsed(collapsed)

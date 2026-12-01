@@ -23,7 +23,10 @@ use loom_types::{CapabilityFlags, LanguagePreference, ProcessKey, ThemePreferenc
 use loom_ui_kit::CachedSemanticColors;
 
 use crate::bootstrap;
-use crate::bridge::{UiCommands, UiStore, UiStoreEvent, apply_theme, system_accent_rgb};
+use crate::bridge::{
+    UiCommands, UiStore, UiStoreEvent, UpdateController, UpdateControllerEvent, apply_theme,
+    system_accent_rgb,
+};
 use crate::features::{
     AppHistoryView, DetailsView, PerformanceView, ProcessesView, ServicesView, SettingsView,
     StartupView, UsersView,
@@ -31,6 +34,7 @@ use crate::features::{
 use crate::i18n;
 use crate::shell::brand_icon;
 use crate::shell::diagnostic_summary::build_diagnostic_summary;
+use crate::shell::dialogs::open_update_dialog;
 use crate::shell::nav::{NavigationIntent, Route, ShellHandle};
 
 /// Debounce interval for typing in the global TitleBar search box.
@@ -59,6 +63,7 @@ enum ActivePage {
 /// Top-level application view wrapped by `gpui-kit`'s `Root` layer.
 pub(crate) struct AppShell {
     store: Entity<UiStore>,
+    updater: Entity<UpdateController>,
     focus_handle: FocusHandle,
     route: Route,
     active_page: ActivePage,
@@ -86,13 +91,15 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_with_accent(store, initial_route, None, window, cx)
+        let updater = cx.new(|_| UpdateController::new_for_test(store.clone()));
+        Self::new_with_accent(store, updater, initial_route, None, window, cx)
     }
 
     /// Constructs a new [`AppShell`] positioned on `initial_route`, reusing an already-queried
     /// Windows system accent color when available to avoid redundant startup DWM/registry reads.
     pub(crate) fn new_with_accent(
         store: Entity<UiStore>,
+        updater: Entity<UpdateController>,
         initial_route: Route,
         initial_system_accent: Option<(u8, u8, u8)>,
         window: &mut Window,
@@ -107,7 +114,37 @@ impl AppShell {
         let search_input = cx
             .new(|cx| InputState::new(window, cx).placeholder(i18n::tr("app.search_placeholder")));
 
-        let mut subscriptions = Vec::with_capacity(5);
+        let mut subscriptions = Vec::with_capacity(6);
+
+        // Subscribe to software update lifecycle events for CHANGELOG dialogs, toasts, and sidebar dot.
+        subscriptions.push(cx.subscribe_in(
+            &updater,
+            window,
+            |this, _updater, event: &UpdateControllerEvent, window, cx| match event {
+                UpdateControllerEvent::StateChanged => {
+                    cx.notify();
+                }
+                UpdateControllerEvent::ShowUpdateDialog(info) => {
+                    tracing::info!(
+                        version = %info.latest_version,
+                        "opening update available dialog"
+                    );
+                    open_update_dialog(this.store.clone(), this.updater.clone(), window, cx);
+                    cx.notify();
+                }
+                UpdateControllerEvent::NotifyUpToDate { latest_version } => {
+                    let msg =
+                        rust_i18n::t!("update.toast_up_to_date", version = latest_version.as_str())
+                            .into_owned();
+                    window.push_notification(Notification::success(msg), cx);
+                }
+                UpdateControllerEvent::NotifyCheckFailed { message } => {
+                    let msg = rust_i18n::t!("update.toast_check_failed", error = message.as_str())
+                        .into_owned();
+                    window.push_notification(Notification::error(msg), cx);
+                }
+            },
+        ));
 
         // Subscribe to TitleBar search input changes with ~150 ms debounce (instant clear).
         subscriptions.push(cx.subscribe_in(
@@ -251,13 +288,20 @@ impl AppShell {
         }
 
         let shell_handle = Self::make_shell_handle(cx);
-        let active_page =
-            Self::mount_route(&store, initial_route, None, None, shell_handle, window, cx);
+        let active_page = Self::mount_route(
+            &store,
+            &updater,
+            NavigationIntent::Navigate(initial_route),
+            shell_handle,
+            window,
+            cx,
+        );
         bootstrap::record_active_route(initial_route, cx);
         focus_handle.focus(window, cx);
 
         Self {
             store,
+            updater,
             focus_handle,
             route: initial_route,
             active_page,
@@ -297,13 +341,17 @@ impl AppShell {
 
     fn mount_route(
         store: &Entity<UiStore>,
-        route: Route,
-        highlight_details: Option<ProcessKey>,
-        filter_services_pid: Option<u32>,
+        updater: &Entity<UpdateController>,
+        intent: NavigationIntent,
         shell_handle: ShellHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ActivePage {
+        let (route, highlight_details, filter_services_pid) = match intent {
+            NavigationIntent::Navigate(route) => (route, None, None),
+            NavigationIntent::JumpToDetails(key) => (Route::Details, Some(key), None),
+            NavigationIntent::JumpToServices(pid) => (Route::Services, None, Some(pid)),
+        };
         match route {
             Route::Processes => {
                 let store = store.clone();
@@ -343,7 +391,8 @@ impl AppShell {
             }
             Route::Settings => {
                 let store = store.clone();
-                ActivePage::Settings(cx.new(|cx| SettingsView::new(store, window, cx)))
+                let updater = updater.clone();
+                ActivePage::Settings(cx.new(|cx| SettingsView::new(store, updater, window, cx)))
             }
         }
     }
@@ -374,17 +423,15 @@ impl AppShell {
             return;
         }
 
+        let intent = match (route, highlight_details, filter_services_pid) {
+            (Route::Details, Some(key), _) => NavigationIntent::JumpToDetails(key),
+            (Route::Services, _, Some(pid)) => NavigationIntent::JumpToServices(pid),
+            _ => NavigationIntent::Navigate(route),
+        };
         let shell_handle = Self::make_shell_handle(cx);
         self.route = route;
-        self.active_page = Self::mount_route(
-            &self.store,
-            route,
-            highlight_details,
-            filter_services_pid,
-            shell_handle,
-            window,
-            cx,
-        );
+        self.active_page =
+            Self::mount_route(&self.store, &self.updater, intent, shell_handle, window, cx);
         bootstrap::record_active_route(route, cx);
         cx.notify();
     }
