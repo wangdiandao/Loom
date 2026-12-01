@@ -25,6 +25,7 @@ fn main() {
     if let Some(exit_code) = loom_pal::taskmgr::try_handle_cli_mode(&raw_args) {
         std::process::exit(exit_code);
     }
+    loom_pal::updater::handle_post_update_cleanup_args(&raw_args);
 
     // 1. Parse optional CLI flags (`--restore-route`, `--config`, `--allow-multiple`,
     //    `--startup-trace`) and arm the opt-in startup tracer before any OS/UI work.

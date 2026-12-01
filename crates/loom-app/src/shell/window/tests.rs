@@ -346,3 +346,91 @@ fn titlebar_search_box_position_stays_fixed_during_ctrl_freeze_and_pause(cx: &mu
 
     coordinator.shutdown();
 }
+
+#[gpui_kit::test]
+fn shell_opens_update_dialog_on_event_without_duplicate_stacking_and_updates_sidebar_indicator(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::WindowExt as _;
+    use loom_types::{InstallKind, UpdateInfo, UpdateState};
+
+    use crate::bridge::UpdateController;
+
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let config_store = ConfigStore::new(dir.path().join("settings.toml"));
+    let settings = AppSettings::default();
+    let backend = NativeBackend::initialize().expect("init native backend");
+    let coordinator =
+        Arc::new(EngineCoordinator::new(backend, settings.clone()).expect("start coordinator"));
+    let store = cx.new(|cx| UiStore::new(Arc::clone(&coordinator), config_store, settings, cx));
+    let updater = cx.new(|_| UpdateController::new_for_test(store.clone()));
+
+    let mut shell_entity = None;
+    let window = cx.update(|cx| {
+        cx.open_window(Default::default(), |window, cx| {
+            let shell = cx.new(|cx| {
+                AppShell::new_with_accent(
+                    store.clone(),
+                    updater.clone(),
+                    Route::Processes,
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            shell_entity = Some(shell.clone());
+            cx.new(|cx| gpui_kit::base::Root::new(shell, window, cx))
+        })
+        .unwrap()
+    });
+    let _shell = shell_entity.expect("AppShell created");
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    assert!(!updater.read_with(&vcx, |u, _| u.has_available_update()));
+
+    let info = UpdateInfo {
+        current_version: "0.1.0".to_owned(),
+        latest_version: "0.2.0".to_owned(),
+        published_at: "2026-12-10".to_owned(),
+        release_url: "https://github.com/wangdiandao/Loom/releases/tag/v0.2.0".to_owned(),
+        notes: "### Added\n- Auto update".to_owned(),
+        artifact: None,
+        install_kind: InstallKind::Installed,
+    };
+
+    vcx.update(|_window, cx| {
+        updater.update(cx, |u, cx| {
+            u.inject_state_for_test(UpdateState::Available(info), cx);
+            u.request_open_dialog(cx);
+            // Second request while already open must be ignored cleanly.
+            u.request_open_dialog(cx);
+        });
+    });
+
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(updater.read(cx).has_available_update());
+        assert!(window.has_active_dialog(cx));
+        window.close_dialog(cx);
+        window.draw(cx).clear(cx);
+        assert!(!window.has_active_dialog(cx));
+    });
+
+    // After closing, the dialog slot must be released so a subsequent open succeeds cleanly.
+    vcx.update(|_window, cx| {
+        updater.update(cx, |u, cx| {
+            u.request_open_dialog(cx);
+        });
+    });
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(window.has_active_dialog(cx));
+        window.close_dialog(cx);
+        window.draw(cx).clear(cx);
+        assert!(!window.has_active_dialog(cx));
+    });
+
+    coordinator.shutdown();
+}

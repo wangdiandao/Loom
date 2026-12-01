@@ -2,18 +2,20 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::color_picker::ColorSelect;
+use gpui_kit::component::link::Link;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::select::Select;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
     Context, Div, Hsla, IntoElement, ParentElement as _, Pixels, SharedString, Styled as _, div,
-    prelude::FluentBuilder as _, px,
+    img, prelude::FluentBuilder as _, px,
 };
 use loom_config::AppSettings;
-use loom_types::{AccentColorPreference, CapabilityFlags};
+use loom_types::{AccentColorPreference, CapabilityFlags, UpdateState};
 use loom_ui_kit::{ACCENT_COLOR_PRESETS, rgb_to_hsla};
 
 use crate::bridge::{UiCommands, system_accent_rgb};
@@ -27,6 +29,8 @@ use super::options::{AdminStartupPresentation, StatusTone, TaskMgrReplacementPre
 pub(super) struct SettingsThemePalette {
     pub(super) fg: Hsla,
     pub(super) muted_fg: Hsla,
+    pub(super) accent_fg: Hsla,
+    pub(super) accent_bg: Hsla,
     pub(super) warn_fg: Hsla,
     pub(super) warn_bg: Hsla,
     pub(super) danger_fg: Hsla,
@@ -47,6 +51,8 @@ impl SettingsThemePalette {
         Self {
             fg: theme.foreground,
             muted_fg: theme.muted_foreground,
+            accent_fg: theme.list_highlight_foreground,
+            accent_bg: theme.primary.opacity(0.16),
             warn_fg: theme.warning,
             warn_bg: theme.warning.opacity(0.16),
             danger_fg: theme.danger,
@@ -449,7 +455,7 @@ pub(super) fn render_privileges_section(
 
     settings_section(
         i18n::tr("settings.section_privileges"),
-        IconName::Info,
+        gpui_kit::assets::IconName::Shield,
         palette,
     )
     .child(setting_row(
@@ -599,6 +605,270 @@ pub(super) fn render_privileges_section(
     ))
 }
 
+/// 7. About section: brand identity, version/install badges, live update status & check button,
+///    automatic update toggle, and GitHub repository external link.
+pub(super) fn render_about_section(
+    view: &SettingsView,
+    settings: &AppSettings,
+    palette: &SettingsThemePalette,
+    cx: &mut Context<SettingsView>,
+) -> Div {
+    let (update_state, install_kind, current_version) = {
+        let u = view.updater.read(cx);
+        (
+            u.state().clone(),
+            u.install_kind(),
+            u.current_version().to_owned(),
+        )
+    };
+
+    let auto_check_label = i18n::tr("settings.about_auto_check_label");
+    let auto_check_desc = i18n::tr("settings.about_auto_check_desc");
+    let github_label = i18n::tr("settings.about_github_label");
+    let github_link_text = i18n::tr("settings.about_github_link_text");
+    let brand = view.brand_icon.clone();
+
+    let status_line: Option<(String, Hsla)> = match &update_state {
+        UpdateState::Idle | UpdateState::Checking => None,
+        UpdateState::UpToDate { .. } => Some((
+            i18n::tr("settings.about_status_up_to_date"),
+            palette.success_fg,
+        )),
+        UpdateState::Available(info) => Some((
+            rust_i18n::t!(
+                "settings.about_status_available",
+                version = info.latest_version.as_str()
+            )
+            .into_owned(),
+            palette.accent_fg,
+        )),
+        UpdateState::Downloading { progress, .. } => {
+            let text = match progress.percent() {
+                Some(pct) => rust_i18n::t!(
+                    "settings.about_status_downloading",
+                    percent = pct.round() as u32
+                )
+                .into_owned(),
+                None => i18n::tr("settings.about_status_downloading_indeterminate"),
+            };
+            Some((text, palette.accent_fg))
+        }
+        UpdateState::Verifying { .. } => Some((
+            i18n::tr("settings.about_status_verifying"),
+            palette.muted_fg,
+        )),
+        UpdateState::ReadyToInstall { .. } => {
+            Some((i18n::tr("settings.about_status_ready"), palette.success_fg))
+        }
+        UpdateState::Applying { .. } => {
+            Some((i18n::tr("settings.about_status_applying"), palette.muted_fg))
+        }
+        UpdateState::Error { message, .. } => Some((message.clone(), palette.danger_fg)),
+    };
+
+    let action_button = match &update_state {
+        UpdateState::Idle
+        | UpdateState::UpToDate { .. }
+        | UpdateState::Error { info: None, .. } => Button::new("settings-about-check-updates")
+            .small()
+            .outline()
+            .icon(IconName::RefreshCw)
+            .label(i18n::tr("settings.about_check_updates"))
+            .on_click(cx.listener(|view, _, _window, cx| {
+                view.updater.update(cx, |u, cx| {
+                    u.check_for_updates(true, cx);
+                });
+            })),
+        UpdateState::Checking => Button::new("settings-about-check-updates")
+            .small()
+            .outline()
+            .disabled(true)
+            .label(i18n::tr("settings.about_checking_updates")),
+        UpdateState::Available(info) => {
+            let label = rust_i18n::t!(
+                "settings.about_view_new_version",
+                version = info.latest_version.as_str()
+            )
+            .into_owned();
+            Button::new("settings-about-check-updates")
+                .small()
+                .primary()
+                .label(label)
+                .on_click(cx.listener(|view, _, _window, cx| {
+                    view.updater.update(cx, |u, cx| {
+                        u.request_open_dialog(cx);
+                    });
+                }))
+        }
+        UpdateState::Downloading { .. } => Button::new("settings-about-check-updates")
+            .small()
+            .outline()
+            .label(i18n::tr("settings.about_view_progress"))
+            .on_click(cx.listener(|view, _, _window, cx| {
+                view.updater.update(cx, |u, cx| {
+                    u.request_open_dialog(cx);
+                });
+            })),
+        UpdateState::Verifying { .. } => Button::new("settings-about-check-updates")
+            .small()
+            .outline()
+            .label(i18n::tr("settings.about_verifying"))
+            .on_click(cx.listener(|view, _, _window, cx| {
+                view.updater.update(cx, |u, cx| {
+                    u.request_open_dialog(cx);
+                });
+            })),
+        UpdateState::ReadyToInstall { .. } => Button::new("settings-about-check-updates")
+            .small()
+            .primary()
+            .label(i18n::tr("update.install_and_restart"))
+            .on_click(cx.listener(|view, _, _window, cx| {
+                view.updater.update(cx, |u, cx| {
+                    u.request_open_dialog(cx);
+                });
+            })),
+        UpdateState::Applying { .. } => Button::new("settings-about-check-updates")
+            .small()
+            .outline()
+            .disabled(true)
+            .label(i18n::tr("update.applying_btn")),
+        UpdateState::Error { info: Some(_), .. } => Button::new("settings-about-check-updates")
+            .small()
+            .outline()
+            .label(i18n::tr("settings.about_view_error"))
+            .on_click(cx.listener(|view, _, _window, cx| {
+                view.updater.update(cx, |u, cx| {
+                    u.request_open_dialog(cx);
+                });
+            })),
+    };
+
+    let identity_row = h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .px_4()
+        .py_4()
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_3()
+                .when_some(brand, |row, icon| {
+                    row.child(img(icon).size(px(40.)).flex_shrink_0())
+                })
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(palette.fg)
+                                        .child(i18n::tr("app.window_title")),
+                                )
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(palette.radius)
+                                        .bg(palette.accent_bg)
+                                        .text_xs()
+                                        .font_medium()
+                                        .font_family(palette.mono_font.clone())
+                                        .text_color(palette.accent_fg)
+                                        .child(format!("v{current_version}")),
+                                )
+                                .child(status_badge(
+                                    i18n::install_kind_label(install_kind),
+                                    palette.neutral_badge_bg,
+                                    palette.muted_fg,
+                                    palette.radius,
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.muted_fg)
+                                        .child(i18n::tr("settings.about_arch_windows_x64")),
+                                )
+                                .when_some(status_line, |row, (text, color)| {
+                                    row.child(
+                                        div().text_xs().text_color(palette.muted_fg).child("·"),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(color)
+                                            .truncate()
+                                            .child(text),
+                                    )
+                                }),
+                        ),
+                ),
+        )
+        .child(div().flex_shrink_0().child(action_button));
+
+    settings_section(i18n::tr("settings.section_about"), IconName::Info, palette)
+        .child(identity_row)
+        .child(setting_row_with_description(
+            auto_check_label.clone(),
+            Some(auto_check_desc),
+            palette.muted_fg,
+            palette,
+            true,
+            Switch::new("setting-auto-check-updates")
+                .checked(settings.auto_check_updates)
+                .accessibility_label(auto_check_label)
+                .on_change(cx.listener(|view, checked, _, cx| {
+                    view.set_auto_check_updates(*checked, cx);
+                })),
+        ))
+        .child(setting_row_with_description(
+            github_label,
+            Some("github.com/wangdiandao/Loom".to_owned()),
+            palette.muted_fg,
+            palette,
+            true,
+            Link::new("settings-about-github-link")
+                .text_sm()
+                .on_click(|_, window, cx| {
+                    if let Err(err) =
+                        loom_pal::updater::open_external_url(loom_pal::updater::REPOSITORY_URL)
+                    {
+                        let msg = rust_i18n::t!(
+                            "settings.about_open_url_failed",
+                            error = err.to_string()
+                        )
+                        .into_owned();
+                        window.push_notification(Notification::error(msg), cx);
+                    }
+                })
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(github_link_text)
+                        .child(Icon::new(gpui_kit::assets::IconName::ExternalLink).xsmall()),
+                ),
+        ))
+}
+
 fn status_badge(label: String, bg: Hsla, fg: Hsla, radius: Pixels) -> Div {
     div()
         .px_2()
@@ -611,7 +881,7 @@ fn status_badge(label: String, bg: Hsla, fg: Hsla, radius: Pixels) -> Div {
         .child(label)
 }
 
-fn settings_section(title: String, icon: IconName, palette: &SettingsThemePalette) -> Div {
+fn settings_section(title: String, icon: impl Into<Icon>, palette: &SettingsThemePalette) -> Div {
     v_flex()
         .w_full()
         .rounded(palette.radius_lg)
@@ -626,7 +896,7 @@ fn settings_section(title: String, icon: IconName, palette: &SettingsThemePalett
                 .py_3()
                 .border_b_1()
                 .border_color(palette.border)
-                .child(Icon::new(icon).small().text_color(palette.fg))
+                .child(icon.into().small().text_color(palette.fg))
                 .child(
                     div()
                         .text_sm()

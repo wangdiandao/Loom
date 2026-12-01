@@ -1,7 +1,7 @@
 //! Localization helpers wrapping `rust-i18n` for live `zh-CN` / `en-US` switching.
 
 use loom_types::{
-    BackgroundPerfSampling, DiskMediaType, LanguagePreference, NetConnectionType,
+    BackgroundPerfSampling, DiskMediaType, InstallKind, LanguagePreference, NetConnectionType,
     PerformanceChartMode, PlatformKind, PlatformProfile, ProcessArch, ProcessCategory,
     ProcessPriority, RefreshSpeed, ServiceState, StartupImpact, StartupPage, ThemePreference,
     UacVirtualization, UserSessionState,
@@ -251,6 +251,15 @@ pub(crate) fn app_history_since(datetime: &str) -> String {
     rust_i18n::t!("app_history.since", datetime = datetime).into_owned()
 }
 
+/// Returns the localized installation footprint badge label (`Installed` / `Portable` / `Dev build`).
+pub(crate) fn install_kind_label(kind: InstallKind) -> String {
+    match kind {
+        InstallKind::Installed => tr("settings.about_install_installed"),
+        InstallKind::Portable => tr("settings.about_install_portable"),
+        InstallKind::DevBuild => tr("settings.about_install_dev"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,6 +427,46 @@ mod tests {
         "settings.language_label",
         "settings.restart_as_admin",
         "settings.protected_dir_dialog_title",
+        "settings.section_about",
+        "settings.about_arch_windows_x64",
+        "settings.about_install_installed",
+        "settings.about_install_portable",
+        "settings.about_install_dev",
+        "settings.about_check_updates",
+        "settings.about_checking_updates",
+        "settings.about_view_progress",
+        "settings.about_verifying",
+        "settings.about_view_error",
+        "settings.about_status_up_to_date",
+        "settings.about_status_downloading_indeterminate",
+        "settings.about_status_verifying",
+        "settings.about_status_ready",
+        "settings.about_status_applying",
+        "settings.about_auto_check_label",
+        "settings.about_auto_check_desc",
+        "settings.about_github_label",
+        "settings.about_github_link_text",
+        "update.dialog_title",
+        "update.view_on_github",
+        "update.changelog_empty",
+        "update.auto_check_label",
+        "update.skip_version",
+        "update.remind_later",
+        "update.download_update",
+        "update.cancel_download",
+        "update.verifying_btn",
+        "update.applying_btn",
+        "update.install_later",
+        "update.install_and_restart",
+        "update.open_download_folder",
+        "update.view_release_page",
+        "update.retry",
+        "update.downloading_title",
+        "update.verifying_desc",
+        "update.ready_desc",
+        "update.ready_dev_desc",
+        "update.applying_desc",
+        "update.sidebar_dot_label",
         "uac.title",
         "uac.message",
         "uac.action",

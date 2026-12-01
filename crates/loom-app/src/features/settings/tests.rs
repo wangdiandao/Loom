@@ -8,12 +8,13 @@ use loom_config::{AppSettings, ConfigStore};
 use loom_engine::EngineCoordinator;
 use loom_pal::{NativeBackend, PlatformBackend};
 use loom_types::{
-    AccentColorPreference, AdminStartupStatus, BackgroundPerfSampling, PerformanceChartMode,
-    TaskManagerReplacementState, TaskManagerReplacementStatus, ThemePreference,
+    AccentColorPreference, AdminStartupStatus, BackgroundPerfSampling, InstallKind,
+    PerformanceChartMode, PreparedUpdate, TaskManagerReplacementState,
+    TaskManagerReplacementStatus, ThemePreference, UpdateDownloadProgress, UpdateInfo, UpdateState,
 };
 use loom_ui_kit::hsla_to_rgb_u8;
 
-use crate::bridge::{UiCommands, UiStore};
+use crate::bridge::{UiCommands, UiStore, UpdateController};
 
 use super::SettingsView;
 use super::options::{
@@ -160,11 +161,12 @@ fn settings_view_diagnostic_toggles_persist_and_reload_cleanly(cx: &mut TestAppC
     let coordinator =
         Arc::new(EngineCoordinator::new(backend, settings.clone()).expect("start coordinator"));
     let store = cx.new(|cx| UiStore::new(coordinator.clone(), config_store, settings, cx));
+    let updater = cx.new(|_| UpdateController::new_for_test(store.clone()));
 
     let mut settings_view_handle = None;
     let window = cx.update(|cx| {
         cx.open_window(Default::default(), |window, cx| {
-            let view = cx.new(|cx| SettingsView::new(store.clone(), window, cx));
+            let view = cx.new(|cx| SettingsView::new(store.clone(), updater.clone(), window, cx));
             settings_view_handle = Some(view.clone());
             cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
         })
@@ -263,6 +265,7 @@ fn settings_view_accent_color_defaults_to_system_switches_live_and_persists(
     let coordinator =
         Arc::new(EngineCoordinator::new(backend, settings.clone()).expect("start coordinator"));
     let store = cx.new(|cx| UiStore::new(coordinator.clone(), config_store, settings, cx));
+    let updater = cx.new(|_| UpdateController::new_for_test(store.clone()));
 
     let mut settings_view_handle = None;
     let window = cx.update(|cx| {
@@ -273,7 +276,7 @@ fn settings_view_accent_color_defaults_to_system_switches_live_and_persists(
                 Some(window),
                 cx,
             );
-            let view = cx.new(|cx| SettingsView::new(store.clone(), window, cx));
+            let view = cx.new(|cx| SettingsView::new(store.clone(), updater.clone(), window, cx));
             settings_view_handle = Some(view.clone());
             cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
         })
@@ -373,11 +376,12 @@ fn settings_protected_dir_click_opens_dialog_and_chart_mode_persists(cx: &mut Te
     let coordinator =
         Arc::new(EngineCoordinator::new(backend, settings.clone()).expect("start coordinator"));
     let store = cx.new(|cx| UiStore::new(coordinator.clone(), config_store, settings, cx));
+    let updater = cx.new(|_| UpdateController::new_for_test(store.clone()));
 
     let mut settings_view_handle = None;
     let window = cx.update(|cx| {
         cx.open_window(Default::default(), |window, cx| {
-            let view = cx.new(|cx| SettingsView::new(store.clone(), window, cx));
+            let view = cx.new(|cx| SettingsView::new(store.clone(), updater.clone(), window, cx));
             settings_view_handle = Some(view.clone());
             cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
         })
@@ -460,6 +464,114 @@ fn settings_protected_dir_click_opens_dialog_and_chart_mode_persists(cx: &mut Te
         BackgroundPerfSampling::Normal2S
     );
     assert!(reloaded.close_to_tray);
+
+    drop(settings_view);
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    coordinator.shutdown();
+}
+
+#[gpui_kit::test]
+fn settings_about_section_renders_all_update_states_and_persists_auto_check(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+
+    let dir = tempfile::tempdir().expect("create temp about config dir");
+    let config_path = dir.path().join("settings.toml");
+    let config_store = ConfigStore::new(config_path.clone());
+    let settings = AppSettings::default();
+    assert!(settings.auto_check_updates);
+
+    let backend = NativeBackend::initialize().expect("initialize native backend");
+    let coordinator =
+        Arc::new(EngineCoordinator::new(backend, settings.clone()).expect("start coordinator"));
+    let store = cx.new(|cx| UiStore::new(coordinator.clone(), config_store, settings, cx));
+    let updater = cx.new(|_| UpdateController::new_for_test(store.clone()));
+
+    let mut settings_view_handle = None;
+    let window = cx.update(|cx| {
+        cx.open_window(Default::default(), |window, cx| {
+            let view = cx.new(|cx| SettingsView::new(store.clone(), updater.clone(), window, cx));
+            settings_view_handle = Some(view.clone());
+            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
+        })
+        .expect("open about settings test window")
+    });
+    let settings_view = settings_view_handle.expect("SettingsView constructed");
+
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // Toggle auto_check_updates OFF and verify live store + settings.toml persistence.
+    vcx.update(|window, cx| {
+        settings_view.update(cx, |view, cx| {
+            view.set_auto_check_updates(false, cx);
+        });
+        window.draw(cx).clear(cx);
+        assert!(!store.read(cx).settings().auto_check_updates);
+    });
+    let reloaded = ConfigStore::new(config_path)
+        .load()
+        .expect("reload settings after auto_check_updates toggle");
+    assert!(!reloaded.auto_check_updates);
+
+    // Cycle through every UpdateState variant to verify About section renders cleanly in all states.
+    let sample_info = UpdateInfo {
+        current_version: "0.1.0".to_owned(),
+        latest_version: "0.2.0".to_owned(),
+        published_at: "2026-12-10".to_owned(),
+        release_url: "https://github.com/wangdiandao/Loom/releases/tag/v0.2.0".to_owned(),
+        notes: "### Added\n- Auto updater".to_owned(),
+        artifact: None,
+        install_kind: InstallKind::Installed,
+    };
+    let sample_prepared = PreparedUpdate {
+        version: "0.2.0".to_owned(),
+        artifact_path: dir.path().join("loom-0.2.0-setup.exe"),
+        sha256: "a".repeat(64),
+        install_kind: InstallKind::Installed,
+    };
+
+    let states = [
+        UpdateState::Idle,
+        UpdateState::Checking,
+        UpdateState::UpToDate {
+            latest_version: "0.1.0".to_owned(),
+        },
+        UpdateState::Available(sample_info.clone()),
+        UpdateState::Downloading {
+            info: sample_info.clone(),
+            progress: UpdateDownloadProgress {
+                downloaded_bytes: 5 * 1024 * 1024,
+                total_bytes: Some(10 * 1024 * 1024),
+                speed_bytes_per_sec: 2 * 1024 * 1024,
+            },
+        },
+        UpdateState::Verifying {
+            info: sample_info.clone(),
+        },
+        UpdateState::ReadyToInstall {
+            info: sample_info.clone(),
+            prepared: sample_prepared,
+        },
+        UpdateState::Applying {
+            info: sample_info.clone(),
+        },
+        UpdateState::Error {
+            message: "Network timeout".to_owned(),
+            info: Some(sample_info),
+        },
+    ];
+
+    for state in states {
+        vcx.update(|window, cx| {
+            updater.update(cx, |u, cx| {
+                u.inject_state_for_test(state, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+    }
 
     drop(settings_view);
     vcx.update(|window, _| window.remove_window());

@@ -10,6 +10,9 @@ use loom_ui_kit::rgba_icon_to_render_image;
 /// Logical pixel dimensions rendered for the HiDPI TitleBar brand icon (displayed at `18×18` px).
 const TITLEBAR_ICON_RENDER_SIZE: usize = 40;
 
+/// Logical pixel dimensions rendered for the HiDPI About & Update dialog brand icon (displayed at `40×40` px).
+const ABOUT_ICON_RENDER_SIZE: usize = 80;
+
 #[inline]
 fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
     let qx = (px - cx).abs() - (hx - r);
@@ -131,18 +134,30 @@ pub(crate) fn render_loom_rgba(size: usize) -> Vec<u8> {
 
 /// Builds a HiDPI GPUI [`RenderImage`] of the Loom brand icon for synchronous Frame-0 TitleBar rendering.
 pub(crate) fn brand_titlebar_render_image() -> Option<Arc<RenderImage>> {
-    let size_u16 = u16::try_from(TITLEBAR_ICON_RENDER_SIZE).ok()?;
+    build_brand_render_image(TITLEBAR_ICON_RENDER_SIZE)
+}
+
+/// Builds a HiDPI GPUI [`RenderImage`] of the Loom brand icon for the Settings About card and Update dialog.
+pub(crate) fn brand_about_render_image() -> Option<Arc<RenderImage>> {
+    build_brand_render_image(ABOUT_ICON_RENDER_SIZE)
+}
+
+fn build_brand_render_image(size: usize) -> Option<Arc<RenderImage>> {
+    let size_u16 = u16::try_from(size).ok()?;
     let icon = ExeIconRgba {
         width: size_u16,
         height: size_u16,
-        rgba: Arc::from(render_loom_rgba(TITLEBAR_ICON_RENDER_SIZE)),
+        rgba: Arc::from(render_loom_rgba(size)),
     };
     rgba_icon_to_render_image(&icon)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{TITLEBAR_ICON_RENDER_SIZE, brand_titlebar_render_image, render_loom_rgba};
+    use super::{
+        ABOUT_ICON_RENDER_SIZE, TITLEBAR_ICON_RENDER_SIZE, brand_about_render_image,
+        brand_titlebar_render_image, render_loom_rgba,
+    };
 
     #[test]
     fn brand_icon_renders_antialiased_folded_pill_l_with_transparent_corners() {
@@ -176,5 +191,11 @@ mod tests {
         let size = img.size(0);
         assert_eq!(size.width.0 as usize, TITLEBAR_ICON_RENDER_SIZE);
         assert_eq!(size.height.0 as usize, TITLEBAR_ICON_RENDER_SIZE);
+
+        let about = brand_about_render_image().expect("about brand icon should render");
+        assert_eq!(about.frame_count(), 1);
+        let about_size = about.size(0);
+        assert_eq!(about_size.width.0 as usize, ABOUT_ICON_RENDER_SIZE);
+        assert_eq!(about_size.height.0 as usize, ABOUT_ICON_RENDER_SIZE);
     }
 }
