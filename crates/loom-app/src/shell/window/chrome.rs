@@ -14,7 +14,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Anchor, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    SharedString, Styled as _, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use loom_types::{CapabilityFlags, PlatformKind, RefreshSpeed};
 
@@ -270,6 +270,7 @@ impl AppShell {
 
         let store_toggle = self.store.clone();
         let store_pause_badge = self.store.clone();
+        let brand_icon = self.brand_icon.clone();
         let search_help_popover = self.render_search_help_popover(mono_font, cx);
         let tools_menu = self.render_tools_menu(is_paused, supports_file_locks, is_windows, cx);
 
@@ -306,6 +307,9 @@ impl AppShell {
                                         }),
                                 ),
                         )
+                        .when_some(brand_icon, |this, icon| {
+                            this.child(img(icon).size(px(18.)).flex_shrink_0())
+                        })
                         .child(
                             div()
                                 .text_sm()

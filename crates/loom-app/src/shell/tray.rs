@@ -11,6 +11,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::i18n;
+use crate::shell::brand_icon;
 
 const TRAY_MENU_SHOW_ID: &str = "loom.tray.show";
 const TRAY_MENU_EXIT_ID: &str = "loom.tray.exit";
@@ -178,81 +179,23 @@ impl Drop for TrayController {
 
 /// Generates a crisp 16x16 RGBA8 programmatic Loom tray emblem (zero external file assets).
 fn build_embedded_loom_icon() -> Icon {
-    const SIZE: u32 = 16;
-    let rgba = render_loom_rgba_16x16();
-    Icon::from_rgba(rgba, SIZE, SIZE).expect("embedded 16x16 RGBA icon dimensions are valid")
-}
-
-/// Renders a 16x16 RGBA8 geometric Loom badge (rounded deep-slate tile with cyan/teal woven bars).
-pub(crate) fn render_loom_rgba_16x16() -> Vec<u8> {
-    const SIZE: usize = 16;
-    let mut pixels = vec![0u8; SIZE * SIZE * 4];
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let idx = (y * SIZE + x) * 4;
-
-            // Round the 4 outer corners of the 16x16 badge.
-            let is_corner = matches!(
-                (x, y),
-                (0, 0)
-                    | (1, 0)
-                    | (0, 1)
-                    | (15, 0)
-                    | (14, 0)
-                    | (15, 1)
-                    | (0, 15)
-                    | (1, 15)
-                    | (0, 14)
-                    | (15, 15)
-                    | (14, 15)
-                    | (15, 14)
-            );
-            if is_corner {
-                continue;
-            }
-
-            // Crisp border frame.
-            let is_border = x == 0 || y == 0 || x == SIZE - 1 || y == SIZE - 1;
-            if is_border {
-                pixels[idx..idx + 4].copy_from_slice(&[38, 99, 138, 255]);
-                continue;
-            }
-
-            // Stylized "L" + pulse bars representing Loom task monitoring.
-            let is_l_stem = (x == 3 || x == 4) && (3..=12).contains(&y);
-            let is_l_base = (y == 11 || y == 12) && (3..=11).contains(&x);
-            let is_bar_high = (x == 7 || x == 8) && (5..=9).contains(&y);
-            let is_bar_tall = (x == 11 || x == 12) && (3..=9).contains(&y);
-
-            if is_l_stem || is_l_base {
-                // Bright sky-cyan primary glyph
-                pixels[idx..idx + 4].copy_from_slice(&[56, 189, 248, 255]);
-            } else if is_bar_high || is_bar_tall {
-                // Emerald activity pulse bars
-                pixels[idx..idx + 4].copy_from_slice(&[52, 211, 153, 255]);
-            } else {
-                // Deep slate background
-                pixels[idx..idx + 4].copy_from_slice(&[18, 24, 38, 255]);
-            }
-        }
-    }
-
-    pixels
+    const SIZE: u32 = 32;
+    let rgba = brand_icon::render_loom_rgba(SIZE as usize);
+    Icon::from_rgba(rgba, SIZE, SIZE).expect("embedded 32x32 RGBA icon dimensions are valid")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::render_loom_rgba_16x16;
+    use crate::shell::brand_icon::render_loom_rgba;
 
     #[test]
-    fn embedded_tray_icon_has_exact_16x16_rgba_dimensions_and_visible_pixels() {
-        let rgba = render_loom_rgba_16x16();
-        assert_eq!(rgba.len(), 16 * 16 * 4);
+    fn embedded_tray_icon_has_exact_32x32_rgba_dimensions_and_visible_pixels() {
+        let rgba = render_loom_rgba(32);
+        assert_eq!(rgba.len(), 32 * 32 * 4);
 
         // Top-left corner is transparent (rounded), center pixels are opaque.
         assert_eq!(rgba[3], 0);
-        let center_idx = (8 * 16 + 8) * 4;
+        let center_idx = (16 * 32 + 16) * 4;
         assert_eq!(rgba[center_idx + 3], 255);
     }
 }

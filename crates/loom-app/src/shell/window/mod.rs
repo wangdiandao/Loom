@@ -7,6 +7,7 @@ mod shortcuts;
 #[cfg(test)]
 mod tests;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -16,7 +17,7 @@ use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeyDownEvent, ModifiersChangedEvent, ParentElement as _,
-    Render, Styled as _, Subscription, Task, Window, WindowVisibility, div,
+    Render, RenderImage, Styled as _, Subscription, Task, Window, WindowVisibility, div,
 };
 use loom_types::{CapabilityFlags, LanguagePreference, ProcessKey, ThemePreference};
 use loom_ui_kit::CachedSemanticColors;
@@ -28,6 +29,7 @@ use crate::features::{
     StartupView, UsersView,
 };
 use crate::i18n;
+use crate::shell::brand_icon;
 use crate::shell::diagnostic_summary::build_diagnostic_summary;
 use crate::shell::nav::{NavigationIntent, Route, ShellHandle};
 
@@ -67,6 +69,7 @@ pub(crate) struct AppShell {
     last_elevated: bool,
     last_system_accent: Option<(u8, u8, u8)>,
     semantic_colors: CachedSemanticColors,
+    brand_icon: Option<Arc<RenderImage>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -261,6 +264,7 @@ impl AppShell {
             last_elevated: initial_elevated,
             last_system_accent: initial_system_accent,
             semantic_colors: CachedSemanticColors::new(),
+            brand_icon: brand_icon::brand_titlebar_render_image(),
             _subscriptions: subscriptions,
         }
     }
