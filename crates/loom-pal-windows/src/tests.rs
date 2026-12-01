@@ -883,3 +883,65 @@ fn write_minidump_writes_mdmp_magic_and_pre_cancel_leaves_no_file() {
     let _ = std::fs::remove_file(&dump_path);
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn elevated_slow_prober_resolves_service_accounts_or_skips_when_standard() {
+    if !WindowsSystemOperator::new().is_elevated() {
+        return;
+    }
+
+    let backend = WindowsBackend::initialize().expect("WindowsBackend::initialize");
+    let mut fast = backend.create_fast_sampler().expect("create_fast_sampler");
+    let prober = backend.create_slow_prober().expect("create_slow_prober");
+
+    assert!(
+        crate::handle::ensure_debug_privilege_enabled(),
+        "elevated process should be able to activate SeDebugPrivilege"
+    );
+
+    let mut scratch = ProcessSampleScratch::default();
+    fast.sample_processes(&mut scratch)
+        .expect("sample_processes");
+
+    let mut saw_local_service = false;
+    let mut saw_network_service = false;
+    let mut saw_system_service = false;
+
+    for sample in &scratch.samples {
+        let image_name = scratch.str_slice(sample.name_offset, sample.name_len);
+        let is_target_service = image_name.eq_ignore_ascii_case("svchost.exe")
+            || image_name.eq_ignore_ascii_case("services.exe")
+            || image_name.eq_ignore_ascii_case("lsass.exe");
+        if !is_target_service {
+            continue;
+        }
+
+        let Ok(meta) = prober.probe_process(sample.key) else {
+            continue;
+        };
+        let Some(user) = meta.user_name.as_deref() else {
+            continue;
+        };
+        let upper = user.to_ascii_uppercase();
+        if upper.ends_with("LOCAL SERVICE") && meta.exe_path.is_some() {
+            saw_local_service = true;
+        } else if upper.ends_with("NETWORK SERVICE") && meta.exe_path.is_some() {
+            saw_network_service = true;
+        } else if upper.ends_with("SYSTEM") && meta.exe_path.is_some() {
+            saw_system_service = true;
+        }
+    }
+
+    assert!(
+        saw_local_service,
+        "elevated prober must resolve LOCAL SERVICE account and exe_path on service processes"
+    );
+    assert!(
+        saw_network_service,
+        "elevated prober must resolve NETWORK SERVICE account and exe_path on service processes"
+    );
+    assert!(
+        saw_system_service,
+        "elevated prober must resolve SYSTEM account and exe_path on service/PPL processes"
+    );
+}

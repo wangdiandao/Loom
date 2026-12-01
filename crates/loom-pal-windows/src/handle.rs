@@ -15,15 +15,21 @@ use loom_pal_api::PalError;
 use loom_types::ProcessKey;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_ELEVATION_REQUIRED,
-    ERROR_INVALID_PARAMETER, FALSE, FILETIME, FreeLibrary, GetLastError, HANDLE, HMODULE,
-    INVALID_HANDLE_VALUE, LocalFree, STATUS_SUCCESS,
+    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, FALSE, FILETIME, FreeLibrary, GetLastError, HANDLE,
+    HMODULE, INVALID_HANDLE_VALUE, LUID, LocalFree, STATUS_SUCCESS,
+};
+use windows_sys::Win32::Security::{
+    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_DEBUG_NAME,
+    SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows_sys::Win32::System::Registry::{HKEY, RegCloseKey};
+use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 /// NT `PROCESSINFOCLASS::ProcessSequenceNumber` (`92`, Windows 10 20H1+).
@@ -192,6 +198,78 @@ impl Drop for LocalAllocGuard {
 #[inline]
 pub(crate) fn filetime_to_u64(ft: FILETIME) -> u64 {
     (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
+}
+
+/// Returns the current system UTC time in 100-nanosecond `FILETIME` units.
+#[inline]
+pub(crate) fn current_system_time_100ns() -> u64 {
+    let mut ft = FILETIME::default();
+    // SAFETY: `ft` is an initialized stack `FILETIME` out-parameter.
+    unsafe {
+        GetSystemTimeAsFileTime(&mut ft);
+    }
+    filetime_to_u64(ft)
+}
+
+/// Attempts once per process lifetime to activate `SeDebugPrivilege` on the current process token.
+///
+/// Even when Loom runs elevated as Administrator, Windows keeps `SeDebugPrivilege` disabled in the
+/// primary token by default. Without enabling it, `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`
+/// fails with `ERROR_ACCESS_DENIED` on `LOCAL SERVICE`, `NETWORK SERVICE`, and hardened service
+/// processes whose DACLs exclude `BUILTIN\Administrators`.
+///
+/// On standard (non-elevated) tokens this silently returns `false` without prompting UAC.
+pub(crate) fn ensure_debug_privilege_enabled() -> bool {
+    static DEBUG_PRIVILEGE_ENABLED: OnceLock<bool> = OnceLock::new();
+    *DEBUG_PRIVILEGE_ENABLED.get_or_init(try_enable_debug_privilege)
+}
+
+fn try_enable_debug_privilege() -> bool {
+    let mut raw_token: HANDLE = ptr::null_mut();
+    // SAFETY: `GetCurrentProcess` returns the current process pseudo-handle; `raw_token` is an out-param.
+    let ok = unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut raw_token,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+    let Some(token) = OwnedHandle::from_raw(raw_token) else {
+        return false;
+    };
+
+    let mut luid = LUID::default();
+    // SAFETY: `SE_DEBUG_NAME` is a valid static NUL-terminated UTF-16 privilege name.
+    if unsafe { LookupPrivilegeValueW(ptr::null(), SE_DEBUG_NAME, &mut luid) } == 0 {
+        return false;
+    }
+
+    let tp = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+    // SAFETY: `token` has `TOKEN_ADJUST_PRIVILEGES` and `tp` is a valid single-entry `TOKEN_PRIVILEGES`.
+    let adjusted = unsafe {
+        AdjustTokenPrivileges(
+            token.as_raw(),
+            FALSE,
+            &tp,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    // `AdjustTokenPrivileges` returns non-zero even on `ERROR_NOT_ALL_ASSIGNED`, so verify `GetLastError`.
+    // SAFETY: Reads thread-local Win32 error set by `AdjustTokenPrivileges`.
+    let enabled = adjusted != 0 && unsafe { GetLastError() } == ERROR_SUCCESS;
+    tracing::debug!(enabled, "SeDebugPrivilege activation check completed");
+    enabled
 }
 
 /// Maps a Win32 `GetLastError()` code into a structured [`PalError`].
@@ -386,5 +464,16 @@ mod tests {
             map_win32_error(ERROR_CANCELLED, None, "test"),
             PalError::Cancelled
         ));
+    }
+
+    #[test]
+    fn debug_privilege_activation_is_idempotent_and_system_time_is_nonzero() {
+        let first = ensure_debug_privilege_enabled();
+        let second = ensure_debug_privilege_enabled();
+        assert_eq!(first, second);
+        assert!(
+            current_system_time_100ns() > 0,
+            "GetSystemTimeAsFileTime must return a non-zero FILETIME"
+        );
     }
 }

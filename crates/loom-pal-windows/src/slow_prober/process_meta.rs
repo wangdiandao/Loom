@@ -479,7 +479,7 @@ fn query_token_user(
 }
 
 /// Resolves a binary Windows SID to a cached `"DOMAIN\\User"` (or `"User"`) [`Arc<str>`].
-fn resolve_sid(
+pub(super) fn resolve_sid(
     sid_ptr: *mut c_void,
     sid_cache: &RwLock<HashMap<Vec<u8>, Arc<str>>>,
 ) -> Option<Arc<str>> {

@@ -6,6 +6,7 @@ See [versioning and releases](docs/release.md) for the versioning policy and rel
 
 ### Fixed
 
+- Fixed elevated Windows process probing missing `LOCAL SERVICE`, `NETWORK SERVICE`, and hardened service/protected process user names and icons (`—`) by activating `SeDebugPrivilege` when elevated and falling back to a short-TTL circuit-broken `WTSEnumerateProcessesW` owner-SID cache for Protected Processes (PPL) and kernel processes.
 - Fixed garbled Simplified Chinese component labels and descriptions in the Windows NSIS installer by passing `/INPUTCHARSET UTF8` to `makensis.exe` and adding a UTF-8 BOM to `packaging/windows/nsis/installer.nsi`.
 
 ## 0.1.0 - 2026-12-01

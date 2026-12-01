@@ -18,6 +18,7 @@ mod pe_version;
 mod process_meta;
 #[cfg(test)]
 mod tests;
+mod wts_users;
 
 use std::collections::HashMap;
 use std::ptr;
@@ -26,8 +27,8 @@ use std::time::Instant;
 
 use loom_pal_api::{PalError, SlowMetadataProber};
 use loom_types::{
-    DiskDeviceSample, ExeStaticAsset, HardwareStaticInfo, ProcessColdMeta, ProcessKey,
-    ProcessSocketRecord,
+    DiskDeviceSample, ExeStaticAsset, HardwareStaticInfo, ProcessArch, ProcessColdMeta, ProcessKey,
+    ProcessSocketRecord, UacVirtualization,
 };
 use parking_lot::RwLock;
 use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
@@ -40,7 +41,7 @@ use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
 
 use crate::circuit_breaker::CircuitBreaker;
-use crate::handle::open_verified_process;
+use crate::handle::{ensure_debug_privilege_enabled, open_verified_process};
 use crate::perf::cpu::probe_hardware_static_info as probe_win_hardware_static_info;
 use crate::perf::disk::DiskPerformanceProber;
 
@@ -51,6 +52,7 @@ use self::process_meta::{
     query_efficiency_mode, query_process_arch, query_process_command_line,
     query_process_image_path, query_process_package_family_name, query_token_metadata,
 };
+use self::wts_users::WtsProcessUserCache;
 
 /// Upper bound on cached local PE architecture inspections to prevent unbounded growth.
 const MAX_PE_ARCH_CACHE_ENTRIES: usize = 4_096;
@@ -119,6 +121,7 @@ pub struct WindowsSlowProber {
     circuit_breaker: CircuitBreaker,
     drive_type_cache: RwLock<HashMap<u8, u32>>,
     pub(super) sid_cache: RwLock<HashMap<Vec<u8>, Arc<str>>>,
+    wts_user_cache: WtsProcessUserCache,
     pe_arch_cache: RwLock<HashMap<String, Option<PeImageArchInfo>>>,
     disk_prober: DiskPerformanceProber,
 }
@@ -135,6 +138,7 @@ impl WindowsSlowProber {
             circuit_breaker,
             drive_type_cache: RwLock::new(HashMap::new()),
             sid_cache: RwLock::new(HashMap::new()),
+            wts_user_cache: WtsProcessUserCache::default(),
             pe_arch_cache: RwLock::new(HashMap::new()),
             disk_prober: DiskPerformanceProber::new(),
         }
@@ -218,28 +222,70 @@ impl WindowsSlowProber {
 
 impl SlowMetadataProber for WindowsSlowProber {
     fn probe_process(&self, key: ProcessKey) -> Result<ProcessColdMeta, PalError> {
-        let handle = open_verified_process(key, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        ensure_debug_privilege_enabled();
 
-        let exe_path = query_process_image_path(handle.as_raw()).map(Arc::<str>::from);
-        let command_line = query_process_command_line(handle.as_raw()).map(Arc::<str>::from);
-        let arch = query_process_arch(handle.as_raw(), || self.probe_pe_arch(exe_path.as_deref()));
-        let efficiency_mode = query_efficiency_mode(handle.as_raw());
-        let app_group_id = query_process_package_family_name(handle.as_raw()).map(Arc::<str>::from);
-        let (user_name, uac_virtualization, is_elevated) =
-            query_token_metadata(handle.as_raw(), &self.sid_cache);
+        match open_verified_process(key, PROCESS_QUERY_LIMITED_INFORMATION) {
+            Ok(handle) => {
+                let exe_path = query_process_image_path(handle.as_raw()).map(Arc::<str>::from);
+                let command_line =
+                    query_process_command_line(handle.as_raw()).map(Arc::<str>::from);
+                let arch =
+                    query_process_arch(handle.as_raw(), || self.probe_pe_arch(exe_path.as_deref()));
+                let efficiency_mode = query_efficiency_mode(handle.as_raw());
+                let app_group_id =
+                    query_process_package_family_name(handle.as_raw()).map(Arc::<str>::from);
+                let (mut user_name, uac_virtualization, is_elevated) =
+                    query_token_metadata(handle.as_raw(), &self.sid_cache);
 
-        Ok(ProcessColdMeta {
-            key,
-            exe_path,
-            command_line,
-            user_name,
-            arch,
-            uac_virtualization,
-            efficiency_mode,
-            is_elevated,
-            app_group_id,
-            asset: None,
-        })
+                // For Protected Processes (PPL, e.g. `MsMpEng.exe`, `lsass.exe`, `services.exe`,
+                // `csrss.exe`), `PROCESS_QUERY_LIMITED_INFORMATION` succeeds when elevated while
+                // `OpenProcessToken(TOKEN_QUERY)` is denied. Fall back to the cached WTS owner
+                // SID while `handle` is still open (guaranteeing `key.pid` has not been recycled).
+                if user_name.is_none() {
+                    user_name =
+                        self.wts_user_cache
+                            .lookup(key, &self.sid_cache, &self.circuit_breaker);
+                }
+
+                Ok(ProcessColdMeta {
+                    key,
+                    exe_path,
+                    command_line,
+                    user_name,
+                    arch,
+                    uac_virtualization,
+                    efficiency_mode,
+                    is_elevated,
+                    app_group_id,
+                    asset: None,
+                })
+            }
+            Err(PalError::ElevationRequired) if key.pid != 0 => {
+                // For kernel / ultra-protected processes (e.g. `System` PID 4, `Registry`,
+                // `MemCompression`) where even `PROCESS_QUERY_LIMITED_INFORMATION` is denied,
+                // report the owning account when WTS exposes its SID (elevated sessions).
+                let Some(user_name) =
+                    self.wts_user_cache
+                        .lookup(key, &self.sid_cache, &self.circuit_breaker)
+                else {
+                    return Err(PalError::ElevationRequired);
+                };
+
+                Ok(ProcessColdMeta {
+                    key,
+                    exe_path: None,
+                    command_line: None,
+                    user_name: Some(user_name),
+                    arch: ProcessArch::Unknown,
+                    uac_virtualization: UacVirtualization::Unknown,
+                    efficiency_mode: false,
+                    is_elevated: false,
+                    app_group_id: None,
+                    asset: None,
+                })
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn probe_exe_asset(&self, exe_path: &str) -> Result<ExeStaticAsset, PalError> {
