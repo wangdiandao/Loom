@@ -85,6 +85,21 @@ class ReleaseScriptTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 release.verify_checksums(dist, [setup.name, portable.name])
 
+    def test_nsis_installer_uses_utf8_bom_and_inputcharset(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        nsi_bytes = (repo_root / "packaging" / "windows" / "nsis" / "installer.nsi").read_bytes()
+        self.assertTrue(
+            nsi_bytes.startswith(b"\xef\xbb\xbf"),
+            "installer.nsi must include a UTF-8 BOM so makensis parses CJK LangStrings cleanly",
+        )
+        nsi_text = nsi_bytes.decode("utf-8-sig")
+        self.assertIn("Loom 任务管理器（必需）", nsi_text)
+
+        pkg_script = (
+            repo_root / "packaging" / "windows" / "package-release.ps1"
+        ).read_text(encoding="utf-8")
+        self.assertIn("/INPUTCHARSET UTF8", pkg_script)
+
 
 if __name__ == "__main__":
     unittest.main()

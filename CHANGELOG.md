@@ -4,6 +4,10 @@ See [versioning and releases](docs/release.md) for the versioning policy and rel
 
 ## Unreleased
 
+### Fixed
+
+- Fixed garbled Simplified Chinese component labels and descriptions in the Windows NSIS installer by passing `/INPUTCHARSET UTF8` to `makensis.exe` and adding a UTF-8 BOM to `packaging/windows/nsis/installer.nsi`.
+
 ## 0.1.0 - 2026-12-01
 
 Initial public Windows release of **Loom Task Manager**, built with Rust and [GPUI Kit](https://github.com/longbridge/gpui-kit) (`gpui-kit 0.12.0`).
