@@ -301,7 +301,7 @@ Windows 内核会高频复用已退出进程的 `PID`。Loom 统一使用 `Proce
 
 自 Loom `0.1.0` 起，以下两项契约边界正式冻结并由确定性单元测试守卫：
 
-- **`loom-pal-api`（`PAL_API_CONTRACT_VERSION = 1`）**：冻结 8 个零开销静态分派 PAL Trait（`PlatformBackend`、`FastSystemSampler`、`SlowMetadataProber`、`ServiceManager`、`StartupManager`、`SessionManager`、`AppHistoryReader`、`SystemOperator`）、关联类型与线程安全约束、热样本结构的 `Copy` 布局约束（`ProcessKey`、`ProcessHotSample<()>`、`SystemPerfSample`）以及调用方复用缓冲（`ProcessSampleScratch`、`PerfSampleScratch`），为 `loom-pal-windows` 与后续 `0.2.0`（`loom-pal-linux`）、`0.3.0`（`loom-pal-macos`）提供稳定接口边界。
+- **`loom-pal-api`（`PAL_API_CONTRACT_VERSION = 1`）**：冻结 8 个零开销静态分派 PAL Trait（`PlatformBackend`、`FastSystemSampler`、`SlowMetadataProber`、`ServiceManager`、`StartupManager`、`SessionManager`、`AppHistoryReader`、`SystemOperator`）、关联类型与线程安全约束、热样本结构的 `Copy` 布局约束（`ProcessKey`、`ProcessHotSample<()>`、`SystemPerfSample`）以及调用方复用缓冲（`ProcessSampleScratch`、`PerfSampleScratch`），为 `loom-pal-windows` 与后续 `0.2.0`（`loom-pal-linux`）、`0.3.0`（`loom-pal-macos`）提供稳定接口边界。平台特定语义（如可重启桌面壳层 `ProcessStatusFlags::DESKTOP_SHELL`、交互式壳层豁免 `ProcessStatusFlags::INTERACTIVE_SHELL`、关键合成进程 `ProcessStatusFlags::CRITICAL`、`FileLockHolder::is_desktop_shell` 以及能力位 `CapabilityFlags::{SHELL_RESTART, WEBVIEW2_GROUPING}`）均由各平台后端标注，上层引擎与 UI 不硬编码 OS 专属进程名或魔数 PID。
 - **`loom-config`（`CONFIG_CONTRACT_VERSION = "1.0"`，`CURRENT_SCHEMA_VERSION = 1`）**：冻结 `settings.toml` v1 配置向前迁移保障——历史/部分 v0 配置可平滑迁移至 v1，未知未来可选键会被安全忽略（不启用 `deny_unknown_fields`），高于当前支持版本的 `schema_version`（如 `2`）会结构化返回 `ConfigError::UnsupportedSchemaVersion`。
 
 ```rust
@@ -329,10 +329,11 @@ pub trait PlatformBackend: Send + Sync + 'static {
     /// 进程入口优先级提升
     fn boost_self_priority();
 
-    /// 宿主主窗口置顶与恢复钩子（无头或未实现平台默认空操作）
+    /// 宿主主窗口置顶、恢复与转储扩展名钩子（无头或未实现平台提供安全默认值）
     fn set_main_window_always_on_top(_enabled: bool) {}
     fn is_main_window_minimized() -> bool { false }
     fn restore_and_focus_main_window() {}
+    fn default_minidump_extension() -> &'static str { "dmp" }
 
     fn initialize() -> Result<Self, PalError>
     where

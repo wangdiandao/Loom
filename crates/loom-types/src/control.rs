@@ -56,6 +56,10 @@ bitflags! {
         const ADMIN_STARTUP = 1 << 19;
         /// Supports elevated per-process physical disk I/O attribution (e.g., real-time ETW).
         const ELEVATED_PROCESS_DISK = 1 << 20;
+        /// Supports restarting the desktop shell / file explorer (e.g., Windows `explorer.exe`).
+        const SHELL_RESTART = 1 << 21;
+        /// Supports attributing embedded WebView2 subprocesses under their host application.
+        const WEBVIEW2_GROUPING = 1 << 22;
     }
 }
 
@@ -174,6 +178,8 @@ pub struct FileLockHolder {
     pub app_type: Arc<str>,
     /// Whether the OS indicates the lock holder can be safely restarted automatically.
     pub restartable: bool,
+    /// Whether this lock holder represents the restartable desktop shell / file explorer.
+    pub is_desktop_shell: bool,
 }
 
 /// Lifecycle state of OS-level system Task Manager replacement (e.g., Windows IFEO).

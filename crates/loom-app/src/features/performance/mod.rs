@@ -264,9 +264,13 @@ impl PerformanceView {
     /// Copies a plain-text summary of the currently selected hardware pane to
     /// the system clipboard and shows a confirmation [`Notification`].
     pub(crate) fn copy_selected_summary(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let perf = self.store.read(cx).snapshot().performance.clone();
+        let (perf, platform_kind) = {
+            let store = self.store.read(cx);
+            let snap = store.snapshot();
+            (snap.performance.clone(), snap.platform.kind)
+        };
         let selected = self.state.selected_device.resolve(&perf);
-        let text = format_performance_summary(&perf, selected);
+        let text = format_performance_summary(&perf, selected, platform_kind);
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         window.push_notification(
             Notification::success(i18n::tr("perf.perf_polish_copied_summary")),
@@ -367,13 +371,22 @@ impl PerformanceView {
 
 impl Render for PerformanceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (perf_rev, perf, sidebar_collapsed, chart_mode, refresh_speed, temp_frozen) = {
+        let (
+            perf_rev,
+            perf,
+            platform_kind,
+            sidebar_collapsed,
+            chart_mode,
+            refresh_speed,
+            temp_frozen,
+        ) = {
             let store = self.store.read(cx);
             let snap = store.snapshot();
             let settings = store.settings();
             (
                 snap.revisions.performance,
                 snap.performance.clone(),
+                snap.platform.kind,
                 settings.sidebar_collapsed,
                 settings.performance_chart_mode,
                 settings.refresh_speed,
@@ -444,6 +457,7 @@ impl Render for PerformanceView {
                 let disk_slice = perf.disks.iter().find(|d| d.index == index).unwrap();
                 disk::render_disk_detail(
                     disk_slice,
+                    platform_kind,
                     chart_style,
                     &mut self.series_cache,
                     &colors,
@@ -474,6 +488,7 @@ impl Render for PerformanceView {
                 );
                 gpu::render_gpu_detail(
                     gpu_slice,
+                    platform_kind,
                     effective_count,
                     max_panes,
                     engine_indices,

@@ -25,8 +25,9 @@ pub(crate) use menu::{
     track_context_menu_focus,
 };
 pub(crate) use process_controls::{
-    can_suspend_or_resume_process, dispatch_hide_system_processes, dispatch_ignore_leak_path,
-    dispatch_restart_explorer, dispatch_suspend_or_resume, is_explorer_image, leak_ignore_target,
+    can_restart_desktop_shell, can_suspend_or_resume_process, dispatch_hide_system_processes,
+    dispatch_ignore_leak_path, dispatch_restart_explorer, dispatch_suspend_or_resume,
+    leak_ignore_target,
 };
 pub(crate) use telemetry::{ListTelemetryRegistry, ListViewTelemetryKind, list_telemetry};
 pub(crate) use type_to_search::{

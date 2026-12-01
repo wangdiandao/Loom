@@ -7,7 +7,7 @@ use gpui_kit::{
     Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     Styled as _, div, prelude::FluentBuilder as _, px,
 };
-use loom_types::GpuAdapterSlice;
+use loom_types::{GpuAdapterSlice, PlatformKind};
 use loom_ui_kit::{
     LoomSemanticColors, format_bytes, format_opt_clock_mhz, format_opt_fan_percent,
     format_opt_percent_permille, format_opt_power_mw, format_opt_temp_celsius,
@@ -65,6 +65,7 @@ impl SelectItem for GpuEngineOption {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_gpu_detail(
     gpu: &GpuAdapterSlice,
+    platform_kind: PlatformKind,
     effective_count: usize,
     max_panes: usize,
     engine_indices: [usize; MAX_GPU_ENGINE_PANES],
@@ -236,20 +237,25 @@ pub(crate) fn render_gpu_detail(
         }
     }
 
-    let mut right_specs = vec![
-        SpecRow::new(
-            i18n::tr("perf.gpu_driver_version"),
-            opt_arc_str_or_fallback(&gpu.driver_version, &unavailable),
-        ),
-        SpecRow::new(
+    let mut right_specs = vec![SpecRow::new(
+        i18n::tr("perf.gpu_driver_version"),
+        opt_arc_str_or_fallback(&gpu.driver_version, &unavailable),
+    )];
+    if platform_kind == PlatformKind::Windows {
+        right_specs.push(SpecRow::new(
             i18n::tr("perf.gpu_directx_version"),
             opt_arc_str_or_fallback(&gpu.directx_version, &unavailable),
-        ),
-        SpecRow::new(
-            i18n::tr("perf.gpu_pci_location"),
-            opt_arc_str_or_fallback(&gpu.pci_location, &unavailable),
-        ),
-    ];
+        ));
+    } else if gpu.directx_version.is_some() {
+        right_specs.push(SpecRow::new(
+            i18n::tr("perf.gpu_graphics_api"),
+            opt_arc_str_or_fallback(&gpu.directx_version, &unavailable),
+        ));
+    }
+    right_specs.push(SpecRow::new(
+        i18n::tr("perf.gpu_pci_location"),
+        opt_arc_str_or_fallback(&gpu.pci_location, &unavailable),
+    ));
     if !gpu.d3_asleep {
         if gpu.core_clock_mhz.is_some() {
             right_specs.push(SpecRow::new(

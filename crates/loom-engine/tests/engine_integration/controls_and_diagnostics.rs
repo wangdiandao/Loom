@@ -412,6 +412,7 @@ fn structured_port_search_is_strictly_on_demand_and_hide_system_filter_works() {
     sys_proc.category = ProcessCategory::System;
     let mut shell_proc = MockProcSpec::new(401, 10, 0, "pwsh.exe");
     shell_proc.category = ProcessCategory::System;
+    shell_proc.status = ProcessStatusFlags::INTERACTIVE_SHELL;
 
     let state = MockState::new(vec![node_proc, sys_proc, shell_proc]);
     state.listening_ports.lock().push(ProcessSocketRecord {
@@ -657,6 +658,7 @@ fn new_process_controls_file_locks_etw_lease_and_app_history_save_work_end_to_en
         service_name: None,
         app_type: Arc::from("MainWindow"),
         restartable: true,
+        is_desktop_shell: false,
     });
 
     let backend = MockBackend::from_state(Arc::clone(&state));

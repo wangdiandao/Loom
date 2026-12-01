@@ -35,20 +35,22 @@ pub(crate) fn format_csv_export_filename(prefix: &str, epoch_secs: u64) -> Strin
     format!("{prefix}-{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}.csv")
 }
 
-/// Resolves a writable user export directory (`Downloads` -> `Desktop` -> `Documents` -> temp).
+/// Resolves a writable user export directory (`Downloads` -> `Desktop` -> `Documents` -> home -> temp)
+/// via platform-native directory conventions (`directories::UserDirs`).
 pub(crate) fn default_csv_export_dir() -> PathBuf {
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from);
-    if let Some(base) = home {
-        for sub in ["Downloads", "Desktop", "Documents"] {
-            let candidate = base.join(sub);
+    if let Some(user_dirs) = directories::UserDirs::new() {
+        for candidate in [
+            user_dirs.download_dir(),
+            user_dirs.desktop_dir(),
+            user_dirs.document_dir(),
+            Some(user_dirs.home_dir()),
+        ]
+        .into_iter()
+        .flatten()
+        {
             if candidate.is_dir() {
-                return candidate;
+                return candidate.to_path_buf();
             }
-        }
-        if base.is_dir() {
-            return base;
         }
     }
     std::env::temp_dir()

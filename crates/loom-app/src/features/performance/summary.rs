@@ -1,7 +1,7 @@
 //! Plain-text hardware summary formatter for Performance pane clipboard copy.
 
 use loom_types::{
-    CpuCoreKind, DiskDeviceSlice, GpuAdapterSlice, NetAdapterSlice, PerformanceSlice,
+    CpuCoreKind, DiskDeviceSlice, GpuAdapterSlice, NetAdapterSlice, PerformanceSlice, PlatformKind,
 };
 use loom_ui_kit::{
     format_bits_per_sec, format_bytes, format_freq_ghz, format_latency_us,
@@ -19,6 +19,7 @@ use crate::i18n;
 pub(crate) fn format_performance_summary(
     perf: &PerformanceSlice,
     selected: SelectedDevice,
+    platform_kind: PlatformKind,
 ) -> String {
     match selected.resolve(perf) {
         SelectedDevice::Cpu => format_cpu_summary(perf),
@@ -27,7 +28,7 @@ pub(crate) fn format_performance_summary(
             .disks
             .iter()
             .find(|d| d.index == index)
-            .map(format_disk_summary)
+            .map(|d| format_disk_summary(d, platform_kind))
             .unwrap_or_else(|| format_cpu_summary(perf)),
         SelectedDevice::Network(luid) => perf
             .networks
@@ -39,7 +40,7 @@ pub(crate) fn format_performance_summary(
             .gpus
             .iter()
             .find(|g| g.luid == luid)
-            .map(format_gpu_summary)
+            .map(|g| format_gpu_summary(g, platform_kind))
             .unwrap_or_else(|| format_cpu_summary(perf)),
     }
 }
@@ -267,7 +268,7 @@ fn format_memory_summary(perf: &PerformanceSlice) -> String {
     .join("\n")
 }
 
-fn format_disk_summary(disk: &DiskDeviceSlice) -> String {
+fn format_disk_summary(disk: &DiskDeviceSlice, platform_kind: PlatformKind) -> String {
     let unavailable = i18n::tr("perf.unavailable");
     let title = i18n::perf_disk_title(disk.index, disk.drive_letters.as_ref());
     let model = if disk.model.trim().is_empty() {
@@ -280,13 +281,14 @@ fn format_disk_summary(disk: &DiskDeviceSlice) -> String {
     } else {
         unavailable.clone()
     };
-    let drives = if disk.drive_letters.trim().is_empty() {
+    let drives_trimmed = disk.drive_letters.trim();
+    let drives = if drives_trimmed.is_empty() {
         unavailable.clone()
     } else {
-        disk.drive_letters.trim().to_owned()
+        drives_trimmed.to_owned()
     };
 
-    [
+    let mut lines = vec![
         format!("{title} — {model}"),
         format!(
             "{}: {}",
@@ -309,14 +311,18 @@ fn format_disk_summary(disk: &DiskDeviceSlice) -> String {
             format_rate_bytes_per_sec(disk.write_bytes_per_sec)
         ),
         format!("{}: {capacity}", i18n::tr("perf.disk_capacity")),
-        format!("{}: {drives}", i18n::tr("perf.disk_drive_letters")),
-        format!(
-            "{}: {}",
-            i18n::tr("perf.disk_type"),
-            i18n::disk_media_type_label(disk.media_type)
-        ),
-    ]
-    .join("\n")
+    ];
+    if platform_kind == PlatformKind::Windows {
+        lines.push(format!("{}: {drives}", i18n::tr("perf.disk_drive_letters")));
+    } else if !drives_trimmed.is_empty() {
+        lines.push(format!("{}: {drives}", i18n::tr("perf.disk_volumes")));
+    }
+    lines.push(format!(
+        "{}: {}",
+        i18n::tr("perf.disk_type"),
+        i18n::disk_media_type_label(disk.media_type)
+    ));
+    lines.join("\n")
 }
 
 fn format_network_summary(adapter: &NetAdapterSlice) -> String {
@@ -376,7 +382,7 @@ fn format_network_summary(adapter: &NetAdapterSlice) -> String {
     .join("\n")
 }
 
-fn format_gpu_summary(gpu: &GpuAdapterSlice) -> String {
+fn format_gpu_summary(gpu: &GpuAdapterSlice, platform_kind: PlatformKind) -> String {
     let unavailable = i18n::tr("perf.unavailable");
     let title = i18n::perf_gpu_title(gpu.index);
     let name = if gpu.name.trim().is_empty() {
@@ -439,23 +445,29 @@ fn format_gpu_summary(gpu: &GpuAdapterSlice) -> String {
             ));
         }
     }
-    lines.extend([
-        format!(
-            "{}: {}",
-            i18n::tr("perf.gpu_driver_version"),
-            opt_arc_str_or_fallback(&gpu.driver_version, &unavailable)
-        ),
-        format!(
+    lines.push(format!(
+        "{}: {}",
+        i18n::tr("perf.gpu_driver_version"),
+        opt_arc_str_or_fallback(&gpu.driver_version, &unavailable)
+    ));
+    if platform_kind == PlatformKind::Windows {
+        lines.push(format!(
             "{}: {}",
             i18n::tr("perf.gpu_directx_version"),
             opt_arc_str_or_fallback(&gpu.directx_version, &unavailable)
-        ),
-        format!(
+        ));
+    } else if gpu.directx_version.is_some() {
+        lines.push(format!(
             "{}: {}",
-            i18n::tr("perf.gpu_pci_location"),
-            opt_arc_str_or_fallback(&gpu.pci_location, &unavailable)
-        ),
-    ]);
+            i18n::tr("perf.gpu_graphics_api"),
+            opt_arc_str_or_fallback(&gpu.directx_version, &unavailable)
+        ));
+    }
+    lines.push(format!(
+        "{}: {}",
+        i18n::tr("perf.gpu_pci_location"),
+        opt_arc_str_or_fallback(&gpu.pci_location, &unavailable)
+    ));
     lines.join("\n")
 }
 
@@ -465,7 +477,8 @@ mod tests {
 
     use loom_types::{
         CpuCoreKind, CpuStaticInfo, DiskDeviceSlice, DiskMediaType, GpuAdapterSlice,
-        LanguagePreference, NetAdapterSlice, NetConnectionType, PerformanceSlice, SystemPerfSample,
+        LanguagePreference, NetAdapterSlice, NetConnectionType, PerformanceSlice, PlatformKind,
+        SystemPerfSample,
     };
 
     use super::format_performance_summary;
@@ -538,29 +551,46 @@ mod tests {
             ..Default::default()
         });
 
-        let cpu_text = format_performance_summary(&perf, SelectedDevice::Cpu);
+        let cpu_text =
+            format_performance_summary(&perf, SelectedDevice::Cpu, PlatformKind::Windows);
         assert!(cpu_text.contains("Intel Core Ultra 9"));
         assert!(cpu_text.contains("24.5%"));
         assert!(cpu_text.contains("P 2 / E 1 / LP-E 1"));
 
-        let mem_text = format_performance_summary(&perf, SelectedDevice::Memory);
+        let mem_text =
+            format_performance_summary(&perf, SelectedDevice::Memory, PlatformKind::Windows);
         assert!(mem_text.contains("32.0 GB"));
         assert!(mem_text.contains("50.0%"));
 
-        let disk_text = format_performance_summary(&perf, SelectedDevice::Disk(0));
+        let disk_text =
+            format_performance_summary(&perf, SelectedDevice::Disk(0), PlatformKind::Windows);
         assert!(disk_text.contains("Samsung 990 PRO"));
         assert!(disk_text.contains("12.0%"));
+        assert!(disk_text.contains("Drive letters: C:"));
 
-        let net_text = format_performance_summary(&perf, SelectedDevice::Network(42));
+        let linux_disk_text =
+            format_performance_summary(&perf, SelectedDevice::Disk(0), PlatformKind::Linux);
+        assert!(linux_disk_text.contains("Mount points: C:"));
+        assert!(!linux_disk_text.contains("Drive letters:"));
+
+        let net_text =
+            format_performance_summary(&perf, SelectedDevice::Network(42), PlatformKind::Windows);
         assert!(net_text.contains("Intel I226-V"));
         assert!(net_text.contains("192.168.1.10"));
 
-        let gpu_text = format_performance_summary(&perf, SelectedDevice::Gpu(99));
+        let gpu_text =
+            format_performance_summary(&perf, SelectedDevice::Gpu(99), PlatformKind::Windows);
         assert!(gpu_text.contains("NVIDIA GeForce RTX 4070 Laptop"));
         assert!(gpu_text.contains("Sleeping (D3)"));
         assert!(gpu_text.contains("GPU Temperature: —"));
+        assert!(gpu_text.contains("DirectX version: —"));
         assert!(!gpu_text.contains("0°C"));
         assert!(!gpu_text.contains("Power draw:"));
+
+        let linux_gpu_text =
+            format_performance_summary(&perf, SelectedDevice::Gpu(99), PlatformKind::Linux);
+        assert!(!linux_gpu_text.contains("DirectX version:"));
+        assert!(!linux_gpu_text.contains("Graphics API:"));
 
         perf.gpus.push(GpuAdapterSlice {
             index: 0,
@@ -571,14 +601,21 @@ mod tests {
             fan_speed_percent: Some(42),
             core_clock_mhz: Some(2520),
             memory_clock_mhz: Some(11200),
+            directx_version: Some(Arc::from("Vulkan 1.3")),
             util_permille: 650,
             d3_asleep: false,
             ..Default::default()
         });
-        let active_gpu_text = format_performance_summary(&perf, SelectedDevice::Gpu(100));
+        let active_gpu_text =
+            format_performance_summary(&perf, SelectedDevice::Gpu(100), PlatformKind::Windows);
         assert!(active_gpu_text.contains("Power draw: 184.5 W"));
         assert!(active_gpu_text.contains("Fan speed: 42%"));
         assert!(active_gpu_text.contains("GPU clock: 2520 MHz"));
         assert!(active_gpu_text.contains("Memory clock: 11200 MHz"));
+
+        let linux_active_gpu_text =
+            format_performance_summary(&perf, SelectedDevice::Gpu(100), PlatformKind::Linux);
+        assert!(linux_active_gpu_text.contains("Graphics API: Vulkan 1.3"));
+        assert!(!linux_active_gpu_text.contains("DirectX version:"));
     }
 }

@@ -81,6 +81,10 @@ bitflags! {
         const SYSTEM_IDLE = 1 << 6;
         /// OS kernel / non-user-modifiable core process (e.g., Windows System/Idle, Linux `kthreadd`, macOS `kernel_task`).
         const KERNEL = 1 << 7;
+        /// Process represents the restartable desktop shell / file explorer (e.g., Windows `explorer.exe`).
+        const DESKTOP_SHELL = 1 << 8;
+        /// Process is an interactive user shell / terminal host that stays visible when system processes are hidden.
+        const INTERACTIVE_SHELL = 1 << 9;
     }
 }
 

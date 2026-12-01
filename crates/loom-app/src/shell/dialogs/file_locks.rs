@@ -42,13 +42,14 @@ fn normalize_file_lock_path(raw: &str) -> Option<PathBuf> {
     }
 }
 
-/// Returns `true` when `holder` identifies Windows Explorer (`explorer.exe` / `RmExplorer`).
-fn is_explorer_lock_holder(holder: &FileLockHolder) -> bool {
-    if holder.app_type.eq_ignore_ascii_case("Explorer") {
-        return true;
-    }
-    let lower = holder.app_name.to_ascii_lowercase();
-    lower.contains("explorer.exe") || lower.contains("windows explorer")
+/// Returns `true` when `holders` includes a restartable desktop shell process and the active
+/// platform backend advertises [`CapabilityFlags::SHELL_RESTART`].
+fn has_restartable_desktop_shell(
+    holders: &[FileLockHolder],
+    capabilities: CapabilityFlags,
+) -> bool {
+    capabilities.contains(CapabilityFlags::SHELL_RESTART)
+        && holders.iter().any(|holder| holder.is_desktop_shell)
 }
 
 /// Resolves the live [`ProcessKey`] matching `pid` from `snapshot` so jumping to Details
@@ -372,9 +373,9 @@ impl Render for FileLocksDialogView {
                     .into_any_element(),
             ),
             FileLocksState::Results(holders) => {
-                let has_explorer = holders.iter().any(is_explorer_lock_holder);
                 let store_for_explorer = self.store.clone();
                 let snapshot = self.store.read(cx).snapshot().clone();
+                let has_explorer = has_restartable_desktop_shell(holders, snapshot.capabilities);
 
                 Some(
                     v_flex()
@@ -662,16 +663,16 @@ mod tests {
     use loom_engine::EngineCoordinator;
     use loom_pal::{NativeBackend, PlatformBackend as _};
     use loom_types::{
-        AppSnapshot, FileLockHolder, ProcessKey, ProcessRowKind, ProcessRowProjection,
-        ProcessTableSlice, RefreshSpeed,
+        AppSnapshot, CapabilityFlags, FileLockHolder, ProcessKey, ProcessRowKind,
+        ProcessRowProjection, ProcessTableSlice, RefreshSpeed,
     };
 
     use crate::bridge::UiStore;
     use crate::shell::ShellHandle;
 
     use super::{
-        FileLocksDialogView, FileLocksState, is_explorer_lock_holder, normalize_file_lock_path,
-        resolve_process_key_for_pid,
+        FileLocksDialogView, FileLocksState, has_restartable_desktop_shell,
+        normalize_file_lock_path, resolve_process_key_for_pid,
     };
 
     #[test]
@@ -683,23 +684,22 @@ mod tests {
             Some(PathBuf::from(r"C:\Data\My File.txt"))
         );
 
-        let explorer_by_type = FileLockHolder {
+        let shell_holder = FileLockHolder {
             pid: 4200,
             app_name: Arc::from("Desktop Shell"),
             service_name: None,
             app_type: Arc::from("Explorer"),
             restartable: true,
+            is_desktop_shell: true,
         };
-        assert!(is_explorer_lock_holder(&explorer_by_type));
-
-        let explorer_by_name = FileLockHolder {
-            pid: 4200,
-            app_name: Arc::from("Windows Explorer"),
-            service_name: None,
-            app_type: Arc::from("MainWindow"),
-            restartable: true,
-        };
-        assert!(is_explorer_lock_holder(&explorer_by_name));
+        assert!(has_restartable_desktop_shell(
+            std::slice::from_ref(&shell_holder),
+            CapabilityFlags::SHELL_RESTART
+        ));
+        assert!(!has_restartable_desktop_shell(
+            std::slice::from_ref(&shell_holder),
+            CapabilityFlags::empty()
+        ));
 
         let notepad = FileLockHolder {
             pid: 9001,
@@ -707,8 +707,12 @@ mod tests {
             service_name: None,
             app_type: Arc::from("MainWindow"),
             restartable: true,
+            is_desktop_shell: false,
         };
-        assert!(!is_explorer_lock_holder(&notepad));
+        assert!(!has_restartable_desktop_shell(
+            &[notepad],
+            CapabilityFlags::SHELL_RESTART
+        ));
 
         let key = ProcessKey::new(9001, 555_000);
         let snapshot = AppSnapshot {
@@ -800,6 +804,7 @@ mod tests {
                         service_name: Some(Arc::from("ShellSvc")),
                         app_type: Arc::from("Explorer"),
                         restartable: true,
+                        is_desktop_shell: true,
                     }]),
                     cx,
                 );

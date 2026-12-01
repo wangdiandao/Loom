@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 crossbeam-channel.workspace = true
+directories.workspace = true
 gpui-kit.workspace = true
 loom-config.workspace = true
 loom-engine.workspace = true

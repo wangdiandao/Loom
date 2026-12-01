@@ -1246,17 +1246,20 @@ fn hide_windows_system_processes_filters_core_os_but_keeps_interactive_shells() 
     let mut scratch = ProcessSampleScratch::<()>::new();
     scratch.perf.logical_cpu_count = 4;
 
-    for (pid, name, cat) in [
-        (4, "System", ProcessCategory::System),
-        (100, "svchost.exe", ProcessCategory::System),
-        (101, "csrss.exe", ProcessCategory::System),
-        (102, "explorer.exe", ProcessCategory::System),
-        (103, "cmd.exe", ProcessCategory::System),
-        (104, "pwsh.exe", ProcessCategory::System),
-        (105, "wt.exe", ProcessCategory::System),
-        (200, "myapp.exe", ProcessCategory::App),
+    for (pid, name, cat, is_shell) in [
+        (4, "System", ProcessCategory::System, false),
+        (100, "svchost.exe", ProcessCategory::System, false),
+        (101, "csrss.exe", ProcessCategory::System, false),
+        (102, "explorer.exe", ProcessCategory::System, true),
+        (103, "cmd.exe", ProcessCategory::System, true),
+        (104, "pwsh.exe", ProcessCategory::System, true),
+        (105, "wt.exe", ProcessCategory::System, true),
+        (200, "myapp.exe", ProcessCategory::App, false),
     ] {
         make_sample(&mut scratch, pid, 10, 4, name, cat, 0, 0);
+        if is_shell {
+            scratch.samples.last_mut().unwrap().status |= ProcessStatusFlags::INTERACTIVE_SHELL;
+        }
     }
     engine.ingest_process_sample(Timestamp100Ns::new(10_000_000), &scratch, 4);
 

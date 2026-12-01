@@ -21,8 +21,9 @@ use loom_types::{CapabilityFlags, ProcessStatusFlags, UacVirtualization};
 
 use crate::bridge::{UiCommands, UiStore};
 use crate::features::table_columns::{
-    CopyRowFields, build_copy_submenu, can_suspend_or_resume_process, dispatch_ignore_leak_path,
-    dispatch_restart_explorer, dispatch_suspend_or_resume, is_explorer_image, leak_ignore_target,
+    CopyRowFields, build_copy_submenu, can_restart_desktop_shell, can_suspend_or_resume_process,
+    dispatch_ignore_leak_path, dispatch_restart_explorer, dispatch_suspend_or_resume,
+    leak_ignore_target,
 };
 use crate::i18n;
 use crate::shell::{ShellHandle, dialogs};
@@ -188,9 +189,8 @@ pub(super) fn build_row_context_menu(
     let eco_enabled = target.status.contains(ProcessStatusFlags::EFFICIENCY_MODE);
     let eco_eligible = is_eco_mode_eligible(target.status, capabilities);
     let is_suspended = target.status.contains(ProcessStatusFlags::SUSPENDED);
-    let suspend_eligible =
-        can_suspend_or_resume_process(key.pid, &target.name, target.status, capabilities);
-    let is_explorer = is_explorer_image(&target.name);
+    let suspend_eligible = can_suspend_or_resume_process(key.pid, target.status, capabilities);
+    let can_restart_shell = can_restart_desktop_shell(target.status, capabilities);
     let leak_ignore = target
         .has_leak_warning
         .then(|| leak_ignore_target(target.exe_path.as_deref(), &target.name))
@@ -281,17 +281,17 @@ pub(super) fn build_row_context_menu(
                     dispatch_suspend_or_resume(&store_suspend, key, is_suspended, cx);
                 }),
         );
+    }
 
-        if is_explorer {
-            let store_restart = store.clone();
-            menu = menu.item(
-                PopupMenuItem::new(i18n::tr("proc_ux_menu_restart_explorer"))
-                    .icon(Icon::new(AssetIconName::RotateCw))
-                    .on_click(move |_, _, cx| {
-                        dispatch_restart_explorer(&store_restart, cx);
-                    }),
-            );
-        }
+    if can_restart_shell {
+        let store_restart = store.clone();
+        menu = menu.item(
+            PopupMenuItem::new(i18n::tr("proc_ux_menu_restart_explorer"))
+                .icon(Icon::new(AssetIconName::RotateCw))
+                .on_click(move |_, _, cx| {
+                    dispatch_restart_explorer(&store_restart, cx);
+                }),
+        );
     }
 
     menu = menu

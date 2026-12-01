@@ -301,7 +301,7 @@ Windows frequently recycles exited `PID`s. Loom keys each process instance by `P
 
 Starting in Loom `0.1.0`, two stability boundaries are frozen and enforced by deterministic unit tests:
 
-- **`loom-pal-api` (`PAL_API_CONTRACT_VERSION = 1`)**: Freezes the 8 zero-cost static-dispatch PAL traits (`PlatformBackend`, `FastSystemSampler`, `SlowMetadataProber`, `ServiceManager`, `StartupManager`, `SessionManager`, `AppHistoryReader`, and `SystemOperator`), their associated type/thread-safety bounds, `Copy` hot sample structs (`ProcessKey`, `ProcessHotSample<()>`, `SystemPerfSample`), and caller-reused scratch buffers (`ProcessSampleScratch`, `PerfSampleScratch`) for `loom-pal-windows`, `0.2.0` (`loom-pal-linux`), and `0.3.0` (`loom-pal-macos`).
+- **`loom-pal-api` (`PAL_API_CONTRACT_VERSION = 1`)**: Freezes the 8 zero-cost static-dispatch PAL traits (`PlatformBackend`, `FastSystemSampler`, `SlowMetadataProber`, `ServiceManager`, `StartupManager`, `SessionManager`, `AppHistoryReader`, and `SystemOperator`), their associated type/thread-safety bounds, `Copy` hot sample structs (`ProcessKey`, `ProcessHotSample<()>`, `SystemPerfSample`), and caller-reused scratch buffers (`ProcessSampleScratch`, `PerfSampleScratch`) for `loom-pal-windows`, `0.2.0` (`loom-pal-linux`), and `0.3.0` (`loom-pal-macos`). Platform-specific classifications (`ProcessStatusFlags::{DESKTOP_SHELL, INTERACTIVE_SHELL, CRITICAL}`, `FileLockHolder::is_desktop_shell`, and `CapabilityFlags::{SHELL_RESTART, WEBVIEW2_GROUPING}`) are stamped exclusively by each PAL backend so upper engine and UI crates never hardcode OS-specific process names or magic PIDs.
 - **`loom-config` (`CONFIG_CONTRACT_VERSION = "1.0"`, `CURRENT_SCHEMA_VERSION = 1`)**: Freezes the `settings.toml` v1 schema forward-migration guarantee—legacy/partial v0 files migrate forward cleanly, unknown future optional keys are ignored cleanly (no `deny_unknown_fields`), and unsupported future schema versions (`schema_version > 1`) fail with `ConfigError::UnsupportedSchemaVersion`.
 
 ```rust
@@ -329,10 +329,11 @@ pub trait PlatformBackend: Send + Sync + 'static {
     /// Startup priority boost on process entry
     fn boost_self_priority();
 
-    /// Host main window z-order & restore hooks (default no-op for headless/unsupported platforms)
+    /// Host main window z-order, restore, and dump extension hooks (safe defaults on other platforms)
     fn set_main_window_always_on_top(_enabled: bool) {}
     fn is_main_window_minimized() -> bool { false }
     fn restore_and_focus_main_window() {}
+    fn default_minidump_extension() -> &'static str { "dmp" }
 
     fn initialize() -> Result<Self, PalError>
     where

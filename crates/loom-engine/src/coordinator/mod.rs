@@ -270,7 +270,9 @@ impl<B: PlatformBackend> EngineCoordinator<B> {
                         B::PLATFORM,
                         leak_cfg,
                     ),
-                    cold_cache: ColdMetaCache::new(),
+                    cold_cache: ColdMetaCache::with_webview2_attribution(
+                        B::CAPABILITIES.contains(loom_types::CapabilityFlags::WEBVIEW2_GROUPING),
+                    ),
                     pending_procs: HashSet::with_capacity_and_hasher(256, FastBuildHasher),
                     pending_paths: HashSet::with_capacity_and_hasher(64, FastBuildHasher),
                     pending_domains: [false; MonitorDomain::COUNT],
