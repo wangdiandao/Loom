@@ -16,6 +16,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100.0"
 license = "Apache-2.0"
 repository = "https://github.com/wangdiandao/Loom"
 
@@ -49,7 +50,7 @@ windows-sys = "0.61"
 rust-i18n = "4"
 tray-icon = "0.27"
 single-instance = "0.3"
-gpui-kit = { version = "0.11.0", features = ["gpui-fast"] }
+gpui-kit = { version = "0.12.0", features = ["gpui-fast"] }
 
 [profile.dev]
 debug = "line-tables-only"

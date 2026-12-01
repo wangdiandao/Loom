@@ -3,6 +3,7 @@ name = "loom-config"
 description = "Fast, atomic local configuration persistence and migration for Loom"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 

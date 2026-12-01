@@ -3,6 +3,7 @@ name = "loom-pal-api"
 description = "Static-dispatch Platform Abstraction Layer (PAL) traits, scratch buffers, and errors for Loom"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 

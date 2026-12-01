@@ -3,6 +3,7 @@ name = "loom-pal"
 description = "Compile-time static platform backend facade exporting NativeBackend for Loom"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
