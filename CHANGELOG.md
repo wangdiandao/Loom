@@ -4,6 +4,10 @@ See [versioning and releases](docs/release.md) for the version progression polic
 
 ## Unreleased
 
+### Branding & UI
+
+- Added the official Loom minimalist rounded-`L` brand assets (`assets/loom-logo.svg`, `assets/loom-mark.svg`, and multi-resolution `assets/loom.ico`), embedded the icon resource (`RT_ICON` / `RT_GROUP_ICON`) into Windows `loom-app.exe` via `crates/loom-app/build.rs`, upgraded the system tray icon to an antialiased `32×32` renderer, and added the brand icon to the window TitleBar and README headers.
+
 ### Startup & Performance
 
 - Enabled Windows GUI subsystem (`#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`) in `loom-app` release builds (eliminating console host allocation latency on GUI launches) and added tuned workspace Cargo profiles (`[profile.release]` with `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, and `[profile.dev]` / `[profile.dev.package."*"]` dependency optimization).

@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/loom-logo.svg" alt="Loom" width="56" height="56" />
+</p>
+
 # Loom
 
 English | [中文](README.zh.md)

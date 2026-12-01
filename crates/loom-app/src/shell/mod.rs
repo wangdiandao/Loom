@@ -1,5 +1,6 @@
 //! Desktop window shell, navigation routing, shell dialogs, diagnostic summary, and system tray controller.
 
+pub(crate) mod brand_icon;
 pub(crate) mod diagnostic_summary;
 pub(crate) mod dialogs;
 pub(crate) mod nav;
