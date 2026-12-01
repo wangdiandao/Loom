@@ -48,7 +48,7 @@ jobs:
         run: cargo test --locked --workspace
 
   linux-headless:
-    name: Linux headless & release script tests
+    name: Linux headless (check / clippy / test)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
