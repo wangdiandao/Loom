@@ -12,8 +12,9 @@ use loom_types::{CapabilityFlags, ProcessRowProjection, ProcessStatusFlags, Reso
 
 use crate::bridge::{UiCommands, UiStore};
 use crate::features::table_columns::{
-    CopyRowFields, build_copy_submenu, can_suspend_or_resume_process, dispatch_ignore_leak_path,
-    dispatch_restart_explorer, dispatch_suspend_or_resume, is_explorer_image, leak_ignore_target,
+    CopyRowFields, build_copy_submenu, can_restart_desktop_shell, can_suspend_or_resume_process,
+    dispatch_ignore_leak_path, dispatch_restart_explorer, dispatch_suspend_or_resume,
+    leak_ignore_target,
 };
 use crate::i18n;
 use crate::shell::{ShellHandle, dialogs};
@@ -198,8 +199,8 @@ pub(super) fn build_row_context_menu(
     let eco_eligible = is_efficiency_mode_eligible(&row, caps);
     let eco_active = row.status.contains(ProcessStatusFlags::EFFICIENCY_MODE);
     let is_suspended = row.status.contains(ProcessStatusFlags::SUSPENDED);
-    let suspend_eligible = can_suspend_or_resume_process(key.pid, &row.name, row.status, caps);
-    let is_explorer = is_explorer_image(&row.name);
+    let suspend_eligible = can_suspend_or_resume_process(key.pid, row.status, caps);
+    let can_restart_shell = can_restart_desktop_shell(row.status, caps);
     let leak_ignore = row
         .leak_warning
         .as_ref()
@@ -253,17 +254,17 @@ pub(super) fn build_row_context_menu(
                     dispatch_suspend_or_resume(&store_suspend, key, is_suspended, cx);
                 }),
         );
+    }
 
-        if is_explorer {
-            let store_restart = store.clone();
-            menu = menu.item(
-                PopupMenuItem::new(i18n::tr("proc_ux_menu_restart_explorer"))
-                    .icon(Icon::new(AssetIconName::RotateCw))
-                    .on_click(move |_, _, cx| {
-                        dispatch_restart_explorer(&store_restart, cx);
-                    }),
-            );
-        }
+    if can_restart_shell {
+        let store_restart = store.clone();
+        menu = menu.item(
+            PopupMenuItem::new(i18n::tr("proc_ux_menu_restart_explorer"))
+                .icon(Icon::new(AssetIconName::RotateCw))
+                .on_click(move |_, _, cx| {
+                    dispatch_restart_explorer(&store_restart, cx);
+                }),
+        );
     }
 
     if eco_supported {

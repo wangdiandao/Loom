@@ -341,48 +341,52 @@ fn csv_export_filename_and_formula_safe_write_output() {
 #[test]
 fn suspend_resume_explorer_and_leak_target_gating() {
     let with_cap = CapabilityFlags::SUSPEND_RESUME;
+    let shell_cap = CapabilityFlags::SHELL_RESTART;
     let no_cap = CapabilityFlags::empty();
 
     assert!(can_suspend_or_resume_process(
         4242,
-        "notepad.exe",
         ProcessStatusFlags::empty(),
         with_cap
     ));
     assert!(!can_suspend_or_resume_process(
         4242,
-        "notepad.exe",
         ProcessStatusFlags::empty(),
         no_cap
     ));
     assert!(!can_suspend_or_resume_process(
         0,
-        "System Idle Process",
         ProcessStatusFlags::SYSTEM_IDLE,
         with_cap
     ));
     assert!(!can_suspend_or_resume_process(
         std::process::id(),
-        "loom-app.exe",
-        ProcessStatusFlags::empty(),
-        with_cap
-    ));
-    assert!(!can_suspend_or_resume_process(
-        512,
-        "DWM.EXE",
         ProcessStatusFlags::empty(),
         with_cap
     ));
     assert!(!can_suspend_or_resume_process(
         600,
-        "csrss.exe",
         ProcessStatusFlags::CRITICAL,
         with_cap
     ));
+    assert!(!can_suspend_or_resume_process(
+        601,
+        ProcessStatusFlags::PROTECTED,
+        with_cap
+    ));
 
-    assert!(is_explorer_image("explorer.exe"));
-    assert!(is_explorer_image("EXPLORER.EXE"));
-    assert!(!is_explorer_image("iexplore.exe"));
+    assert!(can_restart_desktop_shell(
+        ProcessStatusFlags::DESKTOP_SHELL,
+        shell_cap
+    ));
+    assert!(!can_restart_desktop_shell(
+        ProcessStatusFlags::DESKTOP_SHELL,
+        with_cap
+    ));
+    assert!(!can_restart_desktop_shell(
+        ProcessStatusFlags::empty(),
+        shell_cap
+    ));
 
     assert_eq!(
         leak_ignore_target(Some(r" C:\Apps\leak.exe "), "leak.exe"),

@@ -94,7 +94,9 @@ impl PlatformBackend for WindowsBackend {
         .union(CapabilityFlags::ELEVATED_PROCESS_NET)
         .union(CapabilityFlags::ELEVATED_PROCESS_DISK)
         .union(CapabilityFlags::TASK_MANAGER_REPLACEMENT)
-        .union(CapabilityFlags::ADMIN_STARTUP);
+        .union(CapabilityFlags::ADMIN_STARTUP)
+        .union(CapabilityFlags::SHELL_RESTART)
+        .union(CapabilityFlags::WEBVIEW2_GROUPING);
 
     fn boost_self_priority() {
         fast_sampler::boost_self_priority();
@@ -126,6 +128,10 @@ impl PlatformBackend for WindowsBackend {
 
     fn system_accent_color() -> Option<(u8, u8, u8)> {
         window::system_accent_color()
+    }
+
+    fn default_minidump_extension() -> &'static str {
+        "DMP"
     }
 
     fn initialize() -> Result<Self, PalError> {

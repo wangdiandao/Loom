@@ -84,6 +84,11 @@ pub trait PlatformBackend: Send + Sync + 'static {
         None
     }
 
+    /// Returns the preferred filename extension (without leading dot) for process memory dumps.
+    fn default_minidump_extension() -> &'static str {
+        "dmp"
+    }
+
     /// Initializes the platform backend and any lightweight static hardware caches.
     fn initialize() -> Result<Self, PalError>
     where

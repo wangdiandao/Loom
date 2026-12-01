@@ -9,7 +9,7 @@ use loom_engine::EngineCoordinator;
 use loom_pal::{NativeBackend, PlatformBackend};
 use loom_types::{
     CpuCoreKind, CpuStaticInfo, GpuAdapterSlice, GpuEngineSlice, HistoryRing, LanguagePreference,
-    MonitorDomain, PerformanceSlice,
+    MonitorDomain, PerformanceSlice, PlatformKind,
 };
 use loom_ui_kit::{LoomSemanticColors, compute_core_grid_layout};
 
@@ -315,6 +315,7 @@ fn performance_view_copy_summary_writes_clipboard_and_renders_hybrid_and_d3_gpu(
             for count in [1usize, 3, 4, 8] {
                 let _gpu_el = gpu::render_gpu_detail(
                     &hybrid_perf.gpus[0],
+                    PlatformKind::Windows,
                     count.min(hybrid_perf.gpus[0].engines.len()),
                     hybrid_perf.gpus[0].engines.len().min(MAX_GPU_ENGINE_PANES),
                     [0; MAX_GPU_ENGINE_PANES],
@@ -429,6 +430,7 @@ fn gpu_engine_count_dropdown_syncs_caps_and_relocalizes(cx: &mut TestAppContext)
             );
             drop(gpu::render_gpu_detail(
                 &perf.gpus[0],
+                PlatformKind::Windows,
                 1,
                 MAX_GPU_ENGINE_PANES,
                 view.synced_gpu_engine_indices,
@@ -448,6 +450,7 @@ fn gpu_engine_count_dropdown_syncs_caps_and_relocalizes(cx: &mut TestAppContext)
             );
             drop(gpu::render_gpu_detail(
                 &perf.gpus[0],
+                PlatformKind::Windows,
                 8,
                 MAX_GPU_ENGINE_PANES,
                 view.synced_gpu_engine_indices,

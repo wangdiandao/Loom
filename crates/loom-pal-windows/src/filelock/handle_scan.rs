@@ -29,7 +29,7 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::handle::{OwnedHandle, map_win32_error, os_str_to_wide_null};
 
-use super::{normalize_final_path, path_matches_target};
+use super::{is_windows_explorer_lock_holder, normalize_final_path, path_matches_target};
 
 /// NT `SYSTEM_INFORMATION_CLASS::SystemExtendedHandleInformation` (`64`).
 const SYSTEM_EXTENDED_HANDLE_INFORMATION_CLASS: i32 = 64;
@@ -201,12 +201,14 @@ pub(super) fn scan_file_locks_via_handles(
 
         if matched {
             let app_name = query_process_display_name(proc_handle.as_raw(), pid);
+            let is_desktop_shell = is_windows_explorer_lock_holder("Process", &app_name);
             holders.push(FileLockHolder {
                 pid,
                 app_name: Arc::from(app_name),
                 service_name: None,
                 app_type: Arc::from("Process"),
                 restartable: false,
+                is_desktop_shell,
             });
         }
     }

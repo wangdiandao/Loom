@@ -6,7 +6,7 @@ use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString, Styled as _,
     div,
 };
-use loom_types::DiskDeviceSlice;
+use loom_types::{DiskDeviceSlice, PlatformKind};
 use loom_ui_kit::{
     LoomSemanticColors, format_bytes, format_latency_us, format_permille, format_rate_bytes_per_sec,
 };
@@ -23,6 +23,7 @@ use crate::i18n;
 /// Renders the physical Disk (`Disk 0..N`) detail pane.
 pub(crate) fn render_disk_detail(
     disk: &DiskDeviceSlice,
+    platform_kind: PlatformKind,
     chart_style: ChartRenderStyle,
     cache: &mut PerformanceSeriesCache,
     colors: &LoomSemanticColors,
@@ -118,11 +119,19 @@ pub(crate) fn render_disk_detail(
         ),
     ];
 
-    let right_specs = vec![
-        SpecRow::new(i18n::tr("perf.disk_capacity"), capacity_str),
-        SpecRow::new(i18n::tr("perf.disk_drive_letters"), drive_letters_str),
-        SpecRow::new(i18n::tr("perf.disk_type"), media_label),
-    ];
+    let mut right_specs = vec![SpecRow::new(i18n::tr("perf.disk_capacity"), capacity_str)];
+    if platform_kind == PlatformKind::Windows {
+        right_specs.push(SpecRow::new(
+            i18n::tr("perf.disk_drive_letters"),
+            drive_letters_str,
+        ));
+    } else if !disk.drive_letters.trim().is_empty() {
+        right_specs.push(SpecRow::new(
+            i18n::tr("perf.disk_volumes"),
+            drive_letters_str,
+        ));
+    }
+    right_specs.push(SpecRow::new(i18n::tr("perf.disk_type"), media_label));
 
     let weak_ctx = cx.entity().downgrade();
     v_flex()

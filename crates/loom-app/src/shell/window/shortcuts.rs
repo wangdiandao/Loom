@@ -52,19 +52,19 @@ impl AppShell {
 
         let mods = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
-        let ctrl_only = mods.control && !mods.alt && !mods.shift && !mods.platform;
+        let primary_only = (mods.control ^ mods.platform) && !mods.alt && !mods.shift;
         let no_mods = !mods.control && !mods.alt && !mods.shift && !mods.platform;
         let input_focused = window.has_focused_input(cx);
 
-        // `Ctrl+F`: focus search box from anywhere in the main shell.
-        if ctrl_only && key.eq_ignore_ascii_case("f") {
+        // `Ctrl+F` / `Cmd+F`: focus search box from anywhere in the main shell.
+        if primary_only && key.eq_ignore_ascii_case("f") {
             self.focus_search_input(window, cx);
             cx.stop_propagation();
             return;
         }
 
-        // `Ctrl+1`..`Ctrl+8`: switch directly to the 8 navigation routes.
-        if ctrl_only && let Some(target_route) = route_for_ctrl_digit(key) {
+        // `Ctrl+1`..`Ctrl+8` / `Cmd+1`..`Cmd+8`: switch directly to the 8 navigation routes.
+        if primary_only && let Some(target_route) = route_for_ctrl_digit(key) {
             self.navigate_to(target_route, None, None, window, cx);
             cx.stop_propagation();
             return;

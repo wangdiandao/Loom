@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use loom_types::{LeakKind, LeakWarning, ProcessCategory, ProcessKey, ProcessStatusFlags};
 
-use crate::slow_lane::normalize_exe_path_key;
+use crate::slow_lane::{is_windows_style_path, normalize_exe_path_key};
 use crate::tree::FastBuildHasher;
 
 /// Default sampling interval between leak-analyzer evaluation passes (`30 s`).
@@ -19,7 +19,7 @@ pub const DEFAULT_LEAK_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// Default sustained observation window before monotonic/orphan leak heuristics trigger (`10 min`).
 pub const DEFAULT_LEAK_SUSTAIN_WINDOW: Duration = Duration::from_secs(600);
 
-/// Immediate critical handle-count threshold (excluding PID 0 / PID 4 / kernel processes).
+/// Immediate critical handle-count threshold (excluding idle and kernel processes).
 pub const CRITICAL_HANDLE_THRESHOLD: u32 = 100_000;
 
 /// Minimum handle count required before monotonic percentage growth triggers a handle leak.
@@ -190,7 +190,6 @@ impl LeakDetector {
         for sample in samples {
             self.live_keys_scratch.insert(sample.key);
             let is_kernel_or_system_core = sample.key.pid == 0
-                || sample.key.pid == 4
                 || sample
                     .status
                     .intersects(ProcessStatusFlags::KERNEL | ProcessStatusFlags::SYSTEM_IDLE);
@@ -381,8 +380,11 @@ fn evaluate_children_leak(
     })
 }
 
-/// Returns `true` if `image_name` or `exe_path` matches any entry in `ignored_paths`
-/// (case-insensitive normalized path or image filename match).
+/// Returns `true` if `image_name` or `exe_path` matches any entry in `ignored_paths`.
+///
+/// Windows paths (`C:\...`, `\\...`) match case-insensitively with normalized separators;
+/// POSIX paths (`/...`) match case-sensitively so distinct executables such as `/usr/bin/App`
+/// and `/usr/bin/app` are never conflated.
 pub fn is_leak_path_ignored(
     image_name: &str,
     exe_path: Option<&str>,
@@ -392,23 +394,40 @@ pub fn is_leak_path_ignored(
         return false;
     }
     let norm_exe = exe_path.map(normalize_exe_path_key);
+    let posix_exe = exe_path
+        .map(str::trim)
+        .is_some_and(|p| p.starts_with('/') && !is_windows_style_path(p));
+
     for raw in ignored_paths {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if image_name.eq_ignore_ascii_case(trimmed) {
-            return true;
+        let has_path_sep = trimmed.contains('/') || trimmed.contains('\\');
+        if !has_path_sep {
+            let name_matches = if posix_exe {
+                image_name == trimmed
+            } else {
+                image_name.eq_ignore_ascii_case(trimmed)
+            };
+            if name_matches {
+                return true;
+            }
         }
         if let Some(ref exe) = norm_exe {
             let norm_ignored = normalize_exe_path_key(trimmed);
             if exe.as_ref() == norm_ignored.as_ref() {
                 return true;
             }
-            if let Some(basename) = exe.rsplit(['\\', '/']).next()
-                && basename.eq_ignore_ascii_case(trimmed)
-            {
-                return true;
+            if !has_path_sep && let Some(basename) = exe.rsplit(['\\', '/']).next() {
+                let base_matches = if posix_exe {
+                    basename == trimmed
+                } else {
+                    basename.eq_ignore_ascii_case(trimmed)
+                };
+                if base_matches {
+                    return true;
+                }
             }
         }
     }
@@ -446,9 +465,11 @@ mod tests {
     fn critical_handle_threshold_triggers_immediately_except_kernel_pids() {
         let mut detector = LeakDetector::new();
         let t0 = Instant::now();
+        let mut kernel_proc = mk_input(4, "System", None, 150_000, 0, false, 0);
+        kernel_proc.status = ProcessStatusFlags::KERNEL;
         let samples = [
             mk_input(0, "System Idle Process", None, 150_000, 0, false, 0),
-            mk_input(4, "System", None, 150_000, 0, false, 0),
+            kernel_proc,
             mk_input(
                 100,
                 "leaker.exe",
@@ -510,6 +531,45 @@ mod tests {
                     Some(r"C:\Apps\leaker.exe"),
                     true,
                     &["c:/apps/leaker.exe".to_owned()]
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn non_kernel_pid_4_is_not_exempt_and_posix_paths_stay_case_sensitive() {
+        let mut detector = LeakDetector::new();
+        let t0 = Instant::now();
+        let samples = [mk_input(
+            4,
+            "App",
+            Some("/usr/bin/App"),
+            120_000,
+            0,
+            true,
+            0,
+        )];
+        assert!(detector.update_at(t0, &samples));
+        assert!(
+            detector
+                .warning_for(
+                    ProcessKey::new(4, 100),
+                    "App",
+                    Some("/usr/bin/App"),
+                    true,
+                    &["/usr/bin/app".to_owned(), "app".to_owned()],
+                )
+                .is_some(),
+            "unflagged PID 4 must not be treated as a Windows kernel process and POSIX ignore paths must be case-sensitive"
+        );
+        assert!(
+            detector
+                .warning_for(
+                    ProcessKey::new(4, 100),
+                    "App",
+                    Some("/usr/bin/App"),
+                    true,
+                    &["/usr/bin/App".to_owned()],
                 )
                 .is_none()
         );

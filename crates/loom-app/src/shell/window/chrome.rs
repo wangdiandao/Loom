@@ -16,7 +16,7 @@ use gpui_kit::{
     Anchor, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     SharedString, Styled as _, Window, div, img, prelude::FluentBuilder as _, px,
 };
-use loom_types::{CapabilityFlags, PlatformKind, RefreshSpeed};
+use loom_types::{CapabilityFlags, RefreshSpeed};
 
 use crate::bridge::UiCommands;
 use crate::i18n;
@@ -146,7 +146,7 @@ impl AppShell {
         &self,
         is_paused: bool,
         supports_file_locks: bool,
-        is_windows: bool,
+        supports_shell_restart: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let store_for_tools = self.store.clone();
@@ -224,7 +224,7 @@ impl AppShell {
                                     }),
                             );
 
-                        if is_windows {
+                        if supports_shell_restart {
                             menu = menu.separator().item(
                                 PopupMenuItem::new(i18n::tr("shell_hotkeys.menu_restart_explorer"))
                                     .icon(IconName::RotateCw)
@@ -253,7 +253,9 @@ impl AppShell {
         let snapshot = store_ref.snapshot().clone();
         let is_elevated = snapshot.is_elevated;
         let supports_file_locks = snapshot.capabilities.contains(CapabilityFlags::FILE_LOCKS);
-        let is_windows = snapshot.platform.kind == PlatformKind::Windows;
+        let supports_shell_restart = snapshot
+            .capabilities
+            .contains(CapabilityFlags::SHELL_RESTART);
 
         let (colors, fg, primary, accent_text, radius, mono_font) = {
             let theme = cx.theme();
@@ -272,7 +274,8 @@ impl AppShell {
         let store_pause_badge = self.store.clone();
         let brand_icon = self.brand_icon.clone();
         let search_help_popover = self.render_search_help_popover(mono_font, cx);
-        let tools_menu = self.render_tools_menu(is_paused, supports_file_locks, is_windows, cx);
+        let tools_menu =
+            self.render_tools_menu(is_paused, supports_file_locks, supports_shell_restart, cx);
 
         TitleBar::new().child(
             h_flex()

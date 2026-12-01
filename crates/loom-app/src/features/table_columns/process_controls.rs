@@ -2,29 +2,33 @@
 //! used across Processes and Details views.
 
 use gpui_kit::{App, Entity};
-use loom_engine::EngineCommand;
-use loom_types::{CapabilityFlags, ProcessKey, ProcessStatusFlags};
+use loom_engine::slow_lane::is_windows_style_path;
+use loom_engine::{EngineCommand, normalize_exe_path_key};
+use loom_types::{CapabilityFlags, PlatformKind, ProcessKey, ProcessStatusFlags};
 
 use crate::bridge::UiStore;
 
-/// Returns `true` when `image_name` refers to `explorer.exe` (case-insensitive).
+/// Returns `true` when this process represents the platform's restartable desktop shell
+/// and the active backend advertises [`CapabilityFlags::SHELL_RESTART`].
 #[inline]
-pub(crate) fn is_explorer_image(image_name: &str) -> bool {
-    image_name.trim().eq_ignore_ascii_case("explorer.exe")
+pub(crate) fn can_restart_desktop_shell(
+    status: ProcessStatusFlags,
+    capabilities: CapabilityFlags,
+) -> bool {
+    capabilities.contains(CapabilityFlags::SHELL_RESTART)
+        && status.contains(ProcessStatusFlags::DESKTOP_SHELL)
 }
 
 /// Returns `true` when a process can safely be suspended or resumed.
 #[inline]
 pub(crate) fn can_suspend_or_resume_process(
     pid: u32,
-    image_name: &str,
     status: ProcessStatusFlags,
     capabilities: CapabilityFlags,
 ) -> bool {
     capabilities.contains(CapabilityFlags::SUSPEND_RESUME)
         && pid != 0
         && pid != std::process::id()
-        && !image_name.trim().eq_ignore_ascii_case("dwm.exe")
         && !status.intersects(
             ProcessStatusFlags::SYSTEM_IDLE
                 | ProcessStatusFlags::KERNEL
@@ -71,14 +75,20 @@ pub(crate) fn dispatch_ignore_leak_path(store: &Entity<UiStore>, target: String,
         return;
     }
     store.update(cx, |s, cx| {
+        let is_windows = s.snapshot().platform.kind == PlatformKind::Windows;
+        let case_insensitive = is_windows || is_windows_style_path(&trimmed);
+        let target_norm = normalize_exe_path_key(&trimmed);
         let _ = s.dispatch_command(EngineCommand::IgnoreLeakPath(trimmed.clone()));
         let _ = s.update_settings(
             |cfg| {
-                if !cfg
-                    .leak_ignored_paths
-                    .iter()
-                    .any(|p| p.eq_ignore_ascii_case(&trimmed))
-                {
+                if !cfg.leak_ignored_paths.iter().any(|p| {
+                    let norm = normalize_exe_path_key(p);
+                    if case_insensitive {
+                        norm.eq_ignore_ascii_case(&target_norm)
+                    } else {
+                        norm.as_ref() == target_norm.as_ref()
+                    }
+                }) {
                     cfg.leak_ignored_paths.push(trimmed.clone());
                 }
             },

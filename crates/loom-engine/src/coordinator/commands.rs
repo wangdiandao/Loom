@@ -489,12 +489,18 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
             }
             EngineCommand::IgnoreLeakPath(path) => {
                 let trimmed = path.trim();
+                let target_norm = crate::slow_lane::normalize_exe_path_key(trimmed);
+                let case_insensitive = B::PLATFORM.kind == loom_types::PlatformKind::Windows
+                    || crate::slow_lane::is_windows_style_path(trimmed);
                 if !trimmed.is_empty()
-                    && !self
-                        .view_config
-                        .leak_ignored_paths
-                        .iter()
-                        .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+                    && !self.view_config.leak_ignored_paths.iter().any(|existing| {
+                        let existing_norm = crate::slow_lane::normalize_exe_path_key(existing);
+                        if case_insensitive {
+                            existing_norm.eq_ignore_ascii_case(&target_norm)
+                        } else {
+                            existing_norm.as_ref() == target_norm.as_ref()
+                        }
+                    })
                 {
                     self.view_config.leak_ignored_paths.push(trimmed.to_owned());
                     dirty.processes = true;

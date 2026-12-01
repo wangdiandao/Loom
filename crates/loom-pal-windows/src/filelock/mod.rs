@@ -73,6 +73,15 @@ fn merge_lock_holders(primary: &mut Vec<FileLockHolder>, extra: Vec<FileLockHold
     }
 }
 
+/// Returns `true` when a Restart Manager or kernel-handle lock holder identifies Windows Explorer.
+pub(super) fn is_windows_explorer_lock_holder(app_type: &str, app_name: &str) -> bool {
+    if app_type.eq_ignore_ascii_case("Explorer") {
+        return true;
+    }
+    let lower = app_name.to_ascii_lowercase();
+    lower.contains("explorer.exe") || lower.contains("windows explorer")
+}
+
 /// Normalizes a Win32 final path (stripping `\\?\` or `\\?\UNC\` prefixes and trailing backslashes)
 /// for case-insensitive comparison.
 fn normalize_final_path(raw: &str) -> String {

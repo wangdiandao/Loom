@@ -19,18 +19,6 @@ use crate::tree::{FastBuildHasher, ProcessTree};
 /// Maximum number of interned strings retained by the fast-lane interner.
 const MAX_INTERNED_STRINGS: usize = 4_096;
 
-/// Interactive Windows shell tools that remain visible even when
-/// `hide_windows_system_processes` is enabled.
-const INTERACTIVE_SHELL_EXEMPTIONS: &[&str] = &[
-    "explorer.exe",
-    "cmd.exe",
-    "conhost.exe",
-    "openconsole.exe",
-    "powershell.exe",
-    "pwsh.exe",
-    "wt.exe",
-];
-
 pub(super) type ProcSortSignature = (ProcessViewMode, ProcessSortColumn, SortDirection, String);
 pub(super) type DetailsSortSignature = (DetailsViewMode, DetailsSortColumn, SortDirection, String);
 
@@ -700,12 +688,9 @@ pub(super) fn process_display_name_ref<'a>(
 
 #[inline]
 pub(super) fn is_hidden_system_process(proc: &ComputedProcess, hide_system: bool) -> bool {
-    if !hide_system || proc.category != ProcessCategory::System {
-        return false;
-    }
-    !INTERACTIVE_SHELL_EXEMPTIONS
-        .iter()
-        .any(|exempt| proc.name.eq_ignore_ascii_case(exempt))
+    hide_system
+        && proc.category == ProcessCategory::System
+        && !proc.status.contains(ProcessStatusFlags::INTERACTIVE_SHELL)
 }
 
 #[inline]

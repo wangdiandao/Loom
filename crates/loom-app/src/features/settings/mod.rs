@@ -535,18 +535,16 @@ impl SettingsView {
             };
 
             if let Some(target_elevated) = switch_target {
-                let prepared = cx
+                let committed = cx
                     .background_executor()
                     .spawn(async move {
-                        loom_pal::admin::prepare_privilege_switch(
+                        bootstrap::prepare_and_commit_privilege_switch(
                             Route::Settings.as_str(),
                             target_elevated,
                         )
                     })
                     .await;
-                if let Ok(switch) = prepared
-                    && switch.commit().is_ok()
-                {
+                if committed {
                     let _ = cx.update(|_window, cx| {
                         bootstrap::quit_for_privilege_switch(cx);
                     });
@@ -765,7 +763,12 @@ impl Render for SettingsView {
                     )
                     .child(render_general_section(self, &palette))
                     .child(render_performance_section(self, &palette))
-                    .child(render_diagnostics_section(&settings, &palette, cx))
+                    .child(render_diagnostics_section(
+                        &settings,
+                        capabilities,
+                        &palette,
+                        cx,
+                    ))
                     .child(render_window_section(self, capabilities, &palette))
                     .child(render_appearance_section(self, &settings, &palette, cx))
                     .child(render_privileges_section(

@@ -16,6 +16,8 @@ use windows_sys::core::BOOL;
 
 use crate::handle::{OwnedModule, decode_wide_nul_nonempty, map_win32_error, os_str_to_wide_null};
 
+use super::is_windows_explorer_lock_holder;
+
 /// Length of `RM_SESSION_KEY` in UTF-16 code units excluding the null terminator (`CCH_RM_SESSION_KEY`).
 const CCH_RM_SESSION_KEY: usize = 32;
 /// `CCH_RM_MAX_APP_NAME` (`RestartManager.h`).
@@ -183,12 +185,15 @@ pub(super) fn find_locks_via_restart_manager(
         if !seen.insert((pid, app_name.clone(), service_name.clone())) {
             continue;
         }
+        let app_type_label = rm_app_type_label(info.application_type);
+        let is_desktop_shell = is_windows_explorer_lock_holder(app_type_label, &app_name);
         holders.push(FileLockHolder {
             pid,
             app_name: Arc::from(app_name),
             service_name: service_name.map(Arc::<str>::from),
-            app_type: Arc::from(rm_app_type_label(info.application_type)),
+            app_type: Arc::from(app_type_label),
             restartable: info.b_restartable != 0,
+            is_desktop_shell,
         });
     }
 

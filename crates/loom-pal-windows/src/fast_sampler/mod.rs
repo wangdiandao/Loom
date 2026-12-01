@@ -509,6 +509,11 @@ impl FastSystemSampler for WindowsFastSampler {
                 }
             }
 
+            // Stamp platform-specific semantic status flags (critical compositor, restartable
+            // desktop shell, and interactive shell exemptions) so upper layers never hardcode
+            // Windows image names.
+            status |= windows_image_status_flags(scratch.str_slice(name_offset, name_len));
+
             // Classify process and copy primary window title if present (single hash lookup).
             let (category, window_title_offset, window_title_len) = if pid != 0
                 && pid != 4
@@ -840,6 +845,33 @@ fn is_windows_system_process(pid: u32, session_id: u32, image_name: &str) -> boo
         .any(|known| image_name.eq_ignore_ascii_case(known))
 }
 
+/// Stamps Windows-specific semantic [`ProcessStatusFlags`] from an executable image name so
+/// platform-independent engine and UI crates never hardcode Windows `.exe` names.
+fn windows_image_status_flags(image_name: &str) -> ProcessStatusFlags {
+    let trimmed = image_name.trim();
+    if trimmed.eq_ignore_ascii_case("dwm.exe") {
+        return ProcessStatusFlags::CRITICAL;
+    }
+    if trimmed.eq_ignore_ascii_case("explorer.exe") {
+        return ProcessStatusFlags::DESKTOP_SHELL | ProcessStatusFlags::INTERACTIVE_SHELL;
+    }
+    const INTERACTIVE_SHELLS: &[&str] = &[
+        "cmd.exe",
+        "conhost.exe",
+        "openconsole.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "wt.exe",
+    ];
+    if INTERACTIVE_SHELLS
+        .iter()
+        .any(|shell| trimmed.eq_ignore_ascii_case(shell))
+    {
+        return ProcessStatusFlags::INTERACTIVE_SHELL;
+    }
+    ProcessStatusFlags::empty()
+}
+
 #[cfg(test)]
 mod suspended_tests {
     use super::*;
@@ -864,5 +896,32 @@ mod suspended_tests {
                 "wait_reason {wait_reason} must not be classified as suspended"
             );
         }
+    }
+
+    #[test]
+    fn windows_image_status_flags_marks_dwm_explorer_and_shells() {
+        assert_eq!(
+            windows_image_status_flags("DWM.EXE"),
+            ProcessStatusFlags::CRITICAL
+        );
+        assert_eq!(
+            windows_image_status_flags("explorer.exe"),
+            ProcessStatusFlags::DESKTOP_SHELL | ProcessStatusFlags::INTERACTIVE_SHELL
+        );
+        for shell in [
+            "cmd.exe",
+            "conhost.exe",
+            "openconsole.exe",
+            "powershell.exe",
+            "pwsh.exe",
+            "wt.exe",
+        ] {
+            assert_eq!(
+                windows_image_status_flags(shell),
+                ProcessStatusFlags::INTERACTIVE_SHELL,
+                "{shell} should carry INTERACTIVE_SHELL"
+            );
+        }
+        assert!(windows_image_status_flags("notepad.exe").is_empty());
     }
 }

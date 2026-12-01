@@ -11,7 +11,10 @@ use super::handle_scan::{
     scan_file_locks_via_handles,
 };
 use super::restart_manager::{RmProcessInfo, RmUniqueProcess};
-use super::{find_file_locks, merge_lock_holders, normalize_final_path, path_matches_target};
+use super::{
+    find_file_locks, is_windows_explorer_lock_holder, merge_lock_holders, normalize_final_path,
+    path_matches_target,
+};
 
 #[test]
 fn abi_rm_process_info_and_extended_handle_layouts_match_windows_sdk() {
@@ -87,6 +90,7 @@ fn path_normalization_matching_and_holder_merge_rules() {
         service_name: Some(Arc::from("svc")),
         app_type: Arc::from("Service"),
         restartable: true,
+        is_desktop_shell: false,
     }];
     merge_lock_holders(
         &mut primary,
@@ -97,6 +101,7 @@ fn path_normalization_matching_and_holder_merge_rules() {
                 service_name: None,
                 app_type: Arc::from("Process"),
                 restartable: false,
+                is_desktop_shell: false,
             },
             FileLockHolder {
                 pid: 200,
@@ -104,12 +109,24 @@ fn path_normalization_matching_and_holder_merge_rules() {
                 service_name: None,
                 app_type: Arc::from("Process"),
                 restartable: false,
+                is_desktop_shell: false,
             },
         ],
     );
     assert_eq!(primary.len(), 2);
     assert_eq!(primary[0].app_name.as_ref(), "RichApp");
     assert_eq!(primary[1].pid, 200);
+
+    assert!(is_windows_explorer_lock_holder("Explorer", "File Explorer"));
+    assert!(is_windows_explorer_lock_holder("Process", "explorer.exe"));
+    assert!(is_windows_explorer_lock_holder(
+        "MainWindow",
+        "Windows Explorer"
+    ));
+    assert!(!is_windows_explorer_lock_holder(
+        "MainWindow",
+        "notepad.exe"
+    ));
 }
 
 #[test]

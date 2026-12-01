@@ -139,12 +139,15 @@ pub(super) fn render_performance_section(
     ))
 }
 
-/// 2. Processes & Diagnostics section: WebView2 host grouping, leak warnings, system process hiding.
+/// 2. Processes & Diagnostics section: WebView2 host grouping (when supported),
+///    leak warnings, and system process hiding.
 pub(super) fn render_diagnostics_section(
     settings: &AppSettings,
+    capabilities: CapabilityFlags,
     palette: &SettingsThemePalette,
     cx: &mut Context<SettingsView>,
 ) -> Div {
+    let supports_webview2 = capabilities.contains(CapabilityFlags::WEBVIEW2_GROUPING);
     let wv2_label = i18n::tr("settings.settings_diag_webview2_grouping");
     let leak_label = i18n::tr("settings.settings_diag_leak_warnings");
     let hide_sys_label = i18n::tr("settings.settings_diag_hide_system");
@@ -154,21 +157,23 @@ pub(super) fn render_diagnostics_section(
         IconName::Settings2,
         palette,
     )
-    .child(setting_row(
-        wv2_label.clone(),
-        palette,
-        false,
-        Switch::new("setting-webview2-host-grouping")
-            .checked(settings.webview2_host_grouping)
-            .accessibility_label(wv2_label)
-            .on_change(cx.listener(|view, checked, _, cx| {
-                view.set_webview2_host_grouping(*checked, cx);
-            })),
-    ))
+    .when(supports_webview2, |section| {
+        section.child(setting_row(
+            wv2_label.clone(),
+            palette,
+            false,
+            Switch::new("setting-webview2-host-grouping")
+                .checked(settings.webview2_host_grouping)
+                .accessibility_label(wv2_label)
+                .on_change(cx.listener(|view, checked, _, cx| {
+                    view.set_webview2_host_grouping(*checked, cx);
+                })),
+        ))
+    })
     .child(setting_row(
         leak_label.clone(),
         palette,
-        true,
+        supports_webview2,
         Switch::new("setting-show-leak-warnings")
             .checked(settings.show_leak_warnings)
             .accessibility_label(leak_label)

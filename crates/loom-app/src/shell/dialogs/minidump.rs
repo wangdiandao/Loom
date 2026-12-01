@@ -23,7 +23,8 @@ use crate::bootstrap;
 use crate::bridge::{UiCommands, UiStore};
 use crate::i18n;
 
-/// Computes the default memory dump file path (`%TEMP%\<sanitized_stem>_<pid>.DMP`).
+/// Computes the default memory dump file path (`<temp_dir>/<sanitized_stem>_<pid>.<ext>`),
+/// using the active platform backend's preferred dump extension.
 fn default_minidump_path(name: &str, pid: u32) -> PathBuf {
     let raw_stem = Path::new(name.trim())
         .file_stem()
@@ -41,7 +42,8 @@ fn default_minidump_path(name: &str, pid: u32) -> PathBuf {
         .collect();
     let stem = sanitized.trim_matches(|c| c == '.' || c == '_');
     let final_stem = if stem.is_empty() { "process" } else { stem };
-    std::env::temp_dir().join(format!("{final_stem}_{pid}.DMP"))
+    let ext = loom_pal::default_minidump_extension();
+    std::env::temp_dir().join(format!("{final_stem}_{pid}.{ext}"))
 }
 
 enum MiniDumpState {
@@ -429,29 +431,30 @@ mod tests {
 
     #[test]
     fn default_minidump_path_sanitizes_name_and_targets_temp_dir() {
+        let ext = loom_pal::default_minidump_extension();
         let p1 = default_minidump_path("notepad.exe", 1234);
         assert_eq!(
             p1.file_name().and_then(|n| n.to_str()),
-            Some("notepad_1234.DMP")
+            Some(format!("notepad_1234.{ext}").as_str())
         );
         assert_eq!(p1.parent(), Some(std::env::temp_dir().as_path()));
 
         let p2 = default_minidump_path("My App / v2:test.exe", 99);
         assert_eq!(
             p2.file_name().and_then(|n| n.to_str()),
-            Some("v2_test_99.DMP")
+            Some(format!("v2_test_99.{ext}").as_str())
         );
 
         let p2b = default_minidump_path("My App:v2*.exe", 99);
         assert_eq!(
             p2b.file_name().and_then(|n| n.to_str()),
-            Some("My_App_v2_99.DMP")
+            Some(format!("My_App_v2_99.{ext}").as_str())
         );
 
         let p3 = default_minidump_path("   ", 7);
         assert_eq!(
             p3.file_name().and_then(|n| n.to_str()),
-            Some("process_7.DMP")
+            Some(format!("process_7.{ext}").as_str())
         );
     }
 }

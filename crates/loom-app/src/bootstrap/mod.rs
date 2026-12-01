@@ -710,6 +710,15 @@ fn handle_window_closed(cx: &mut App, closed_id: gpui_kit::WindowId) {
     }
 }
 
+/// Prepares and commits a platform privilege-switch broker handoff (blocking, run off the UI thread).
+///
+/// Returns `true` when the replacement broker is armed and waiting for this instance to exit.
+pub(crate) fn prepare_and_commit_privilege_switch(restore_route: &str, elevated: bool) -> bool {
+    loom_pal::admin::prepare_privilege_switch(restore_route, elevated)
+        .and_then(loom_pal::admin::PreparedSwitch::commit)
+        .is_ok()
+}
+
 /// Exits the current Loom instance cleanly so a prepared privilege-switch broker can take over.
 pub(crate) fn quit_for_privilege_switch(cx: &mut App) {
     quit_application(cx);

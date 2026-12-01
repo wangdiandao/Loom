@@ -4421,6 +4421,7 @@ name = "loom-app"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "directories",
  "gpui-kit",
  "loom-config",
  "loom-engine",

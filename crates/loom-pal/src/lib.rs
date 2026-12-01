@@ -23,6 +23,12 @@ pub type NativeBackend = loom_pal_macos::MacosBackend;
 #[cfg(target_os = "linux")]
 pub type NativeBackend = loom_pal_linux::LinuxBackend;
 
+/// Returns the platform's preferred filename extension (without leading dot) for memory dumps.
+#[inline]
+pub fn default_minidump_extension() -> &'static str {
+    NativeBackend::default_minidump_extension()
+}
+
 /// Cross-platform static facade for host application window operations.
 ///
 /// Delegates directly to [`NativeBackend`] without introducing `#[cfg(target_os)]`

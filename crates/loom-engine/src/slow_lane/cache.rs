@@ -13,15 +13,23 @@ use crate::webview2::{extract_webview2_host_exe, is_webview2_image};
 /// Maximum number of path-deduplicated static assets retained in Level-2 cache.
 const MAX_ASSET_CACHE_ENTRIES: usize = 4_096;
 
+/// Returns `true` when `path` uses Windows drive-letter (`C:\...`), extended (`\\?\...`),
+/// or UNC (`\\server\share`) syntax.
+#[inline]
+pub fn is_windows_style_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let bytes = stripped.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || stripped.starts_with(r"\\")
+}
+
 /// Normalizes an executable path into a deduplication key for the Level-2 asset cache.
 pub fn normalize_exe_path_key(path: &str) -> Arc<str> {
     let trimmed = path.trim();
     let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
-    let bytes = stripped.as_bytes();
-    let is_windows_style = (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-        || stripped.starts_with(r"\\");
 
-    if is_windows_style {
+    if is_windows_style_path(stripped) {
         let mut normalized = String::with_capacity(stripped.len());
         for ch in stripped.chars() {
             if ch == '/' {
@@ -52,8 +60,10 @@ pub struct CachedProcessMeta {
 }
 
 impl CachedProcessMeta {
-    fn from_meta(meta: Arc<ProcessColdMeta>) -> Self {
-        let webview2_host_exe = precompute_webview2_host_exe(&meta);
+    fn from_meta(meta: Arc<ProcessColdMeta>, enable_webview2: bool) -> Self {
+        let webview2_host_exe = enable_webview2
+            .then(|| precompute_webview2_host_exe(&meta))
+            .flatten();
         let user_name_short = meta.user_name.as_ref().and_then(strip_user_domain_prefix);
         Self {
             meta,
@@ -127,19 +137,38 @@ fn strip_user_domain_prefix(raw: &Arc<str>) -> Option<Arc<str>> {
 /// - **Level 1**: `ProcessKey -> CachedProcessMeta` (evicts exited processes on tick).
 /// - **Level 2**: `normalized_path -> Arc<ExeStaticAsset>` (persists across process instances
 ///   so dozens of instances of the same executable share a single `Arc<ExeStaticAsset>`).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ColdMetaCache {
     proc_meta: HashMap<ProcessKey, CachedProcessSlot, FastBuildHasher>,
     exe_assets: HashMap<Arc<str>, Arc<ExeStaticAsset>, FastBuildHasher>,
     eco_overrides: HashMap<ProcessKey, bool, FastBuildHasher>,
     uac_overrides: HashMap<ProcessKey, UacVirtualization, FastBuildHasher>,
+    webview2_attribution_enabled: bool,
     version: u64,
 }
 
+impl Default for ColdMetaCache {
+    fn default() -> Self {
+        Self::with_webview2_attribution(true)
+    }
+}
+
 impl ColdMetaCache {
-    /// Creates an empty two-level cold metadata cache.
+    /// Creates an empty two-level cold metadata cache with WebView2 host attribution enabled.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty two-level cold metadata cache with explicit WebView2 attribution gating.
+    pub fn with_webview2_attribution(webview2_attribution_enabled: bool) -> Self {
+        Self {
+            proc_meta: HashMap::with_hasher(FastBuildHasher),
+            exe_assets: HashMap::with_hasher(FastBuildHasher),
+            eco_overrides: HashMap::with_hasher(FastBuildHasher),
+            uac_overrides: HashMap::with_hasher(FastBuildHasher),
+            webview2_attribution_enabled,
+            version: 0,
+        }
     }
 
     /// Monotonic revision incremented whenever Level-1 process metadata or overrides change.
@@ -299,7 +328,7 @@ impl ColdMetaCache {
         if let Some(overridden_uac) = self.uac_overrides.remove(&proc_key) {
             meta.uac_virtualization = overridden_uac;
         }
-        let entry = CachedProcessMeta::from_meta(Arc::new(meta));
+        let entry = CachedProcessMeta::from_meta(Arc::new(meta), self.webview2_attribution_enabled);
         self.proc_meta.insert(
             proc_key,
             CachedProcessSlot {

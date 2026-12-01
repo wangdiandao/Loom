@@ -11,7 +11,7 @@ mod cache;
 mod circuit_breaker;
 mod pool;
 
-pub use cache::{CachedProcessMeta, ColdMetaCache, normalize_exe_path_key};
+pub use cache::{CachedProcessMeta, ColdMetaCache, is_windows_style_path, normalize_exe_path_key};
 pub use circuit_breaker::CircuitBreaker;
 pub(crate) use pool::{
     MgmtDomainRefresh, SlowLanePool, SlowMgmtOp, SlowPriorityJob, SlowProbeJob, SlowResult,
@@ -223,5 +223,24 @@ mod tests {
         cache.set_uac_virtualization(k_wv1, true);
         assert_eq!(cache.webview2_host_exe(k_wv1), Some("Teams.exe"));
         assert_eq!(cache.user_name_short(k_wv1), Some("Alice"));
+
+        // When WebView2 attribution is disabled (non-Windows backends), host parsing is skipped.
+        let mut non_win_cache = ColdMetaCache::with_webview2_attribution(false);
+        non_win_cache.insert_process(ProcessColdMeta {
+            key: k_wv1,
+            exe_path: Some(Arc::from(r"C:\Program Files\WebView2\msedgewebview2.exe")),
+            command_line: Some(Arc::from(
+                r#"msedgewebview2.exe --type=renderer --webview-exe-name=Teams.exe"#,
+            )),
+            user_name: Some(Arc::from("alice")),
+            arch: ProcessArch::X64,
+            uac_virtualization: UacVirtualization::Unknown,
+            efficiency_mode: false,
+            is_elevated: false,
+            app_group_id: None,
+            asset: None,
+        });
+        assert_eq!(non_win_cache.webview2_host_exe(k_wv1), None);
+        assert_eq!(non_win_cache.user_name_short(k_wv1), Some("alice"));
     }
 }
