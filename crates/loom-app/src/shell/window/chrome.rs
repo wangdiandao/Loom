@@ -252,20 +252,17 @@ impl AppShell {
         let is_paused = store_ref.settings().refresh_speed == RefreshSpeed::Paused;
         let is_temp_frozen = store_ref.is_temp_frozen();
         let snapshot = store_ref.snapshot().clone();
-        let is_elevated = snapshot.is_elevated;
         let supports_file_locks = snapshot.capabilities.contains(CapabilityFlags::FILE_LOCKS);
         let supports_shell_restart = snapshot
             .capabilities
             .contains(CapabilityFlags::SHELL_RESTART);
 
-        let (colors, fg, primary, accent_text, radius, mono_font) = {
+        let (colors, fg, radius, mono_font) = {
             let theme = cx.theme();
             let colors = self.semantic_colors.get_copy(theme);
             (
                 colors,
                 theme.foreground,
-                theme.primary,
-                theme.list_highlight_foreground,
                 theme.radius,
                 theme.mono_font_family.clone(),
             )
@@ -399,22 +396,7 @@ impl AppShell {
                                 .font_semibold()
                                 .text_color(fg)
                                 .child(i18n::tr("app.title")),
-                        )
-                        .when(is_elevated, |this| {
-                            this.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(radius)
-                                    .bg(primary.opacity(0.16))
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(accent_text)
-                                    .child(i18n::tr("app.admin_badge")),
-                            )
-                        }),
+                        ),
                 )
                 .child(
                     h_flex()
