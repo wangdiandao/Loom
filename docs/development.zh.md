@@ -7,7 +7,7 @@
 ## 贡献流程与分支命名
 
 - Issue 提议、性能预算与评审要求见[贡献指南](../CONTRIBUTING.zh.md)。
-- 从最新 `main` 创建分支，使用小写英文与连字符 `<类型>/<简短主题>`（如 `feat/pal-windows-ntproc`、`fix/tree-kill-order`、`docs/architecture-update`），并在 PR 说明中关联对应 Issue。
+- 从最新 `main` 创建分支，使用小写英文与连字符 `<类型>/<简短主题>`（如 `feat/pal-windows-d3dkmt`、`fix/tree-kill-order`、`docs/release-policy`），并在 PR 说明中关联对应 Issue。
 - 前缀按改动目的选用：`feat/`、`fix/`、`docs/`、`test/`、`refactor/`、`ci/`、`chore/`、`release/`。
 
 <a id="workspace-and-module-organization"></a>
@@ -17,7 +17,7 @@
 Loom 通过 10-Crate Workspace 约束编译期单向依赖 DAG，完整拓扑见[系统架构](architecture.zh.md#workspace-module-layout-and-dependency-dag)：
 
 - **领域模型与配置底座（`crates/loom-{types,config}`）**：纯数据结构与快速（目标 `< 1 ms`）本地配置持久化，无 OS API 与 UI 依赖。
-- **静态平台抽象与各端实现（`crates/loom-{pal-api,pal-windows,pal-macos,pal-linux,pal}`）**：`loom-pal-api` 定义编译期单态化 Trait 与复用缓冲契约；各平台独立 Crate 按职责子模块隔离具体系统调用（如 `loom-pal-windows/src/{fast_sampler,slow_prober,operator,startup,filelock,perf/{disk,gpu},taskmgr,admin}/`）；`loom-pal` 通过 `#[cfg(target_os)]` 静态导出 `NativeBackend`。
+- **静态平台抽象与各端实现（`crates/loom-{pal-api,pal-windows,pal-macos,pal-linux,pal}`）**：`loom-pal-api` 定义编译期单态化 Trait 与复用缓冲契约；`loom-pal-windows` 按职责子模块隔离 Windows 系统调用（`fast_sampler/`、`slow_prober/`、`operator/`、`startup/`、`filelock/`、`perf/{disk,gpu}/`、`taskmgr/`、`admin/`）；`loom-pal-linux` 与 `loom-pal-macos` 保留编译期占位桩以持续验证跨平台静态边界；`loom-pal` 通过 `#[cfg(target_os)]` 静态导出 `NativeBackend`。
 - **无头采样与业务引擎（`crates/loom-engine`）**：按 `coordinator/`、`projection/`、`slow_lane/` 等子模块承载快慢双通道调度、60 点定长量化时序环、防复用进程树、结构化查询、预排序视图投影与 `MonitorLease` 租约管理，**禁止引入 GPUI 或多线程 Tokio 依赖**。
 - **组合式 UI 底座与桌面主程序（`crates/loom-{ui-kit,app}`）**：`loom-ui-kit` 按 `theme/`、`format/`、`heatmap`、`sparkline`、`logic` 等模块基于 `gpui-kit` 封装复合控件；`loom-app` 采用 **Bootstrap + Shell + 垂直功能切片** 结构（`bootstrap/`、`shell/{window,dialogs}/` 与 `features/{table_columns,processes,performance,app_history,startup,users,details,services,settings}/`）。
 
@@ -45,11 +45,11 @@ Loom 通过 10-Crate Workspace 约束编译期单向依赖 DAG，完整拓扑见
 按验证目标选择最低有效测试层级：
 
 | 层级 | 机制与位置 | 覆盖范围 |
-| --- | --- | --- |
+| :--- | :--- | :--- |
 | 纯逻辑单元测试 | `crates/` 下的普通 `#[test]` | `loom-config` 序列化与迁移、定长量化 `HistoryRing`、防 PID 复用进程树构建、SMBIOS 原始字节流解析、热力图分档与单位格式化。 |
-| 无头引擎与故障注入集成测试 | `crates/loom-engine/tests/` | 基于 `MockBackend` 端到端验证 250ms 首帧差分、`MonitorLease` 按需启停、自底向上进程树终止顺序，以及模拟慢盘 5s 超时注入下快通道 `< 2 ms` 非阻塞执行。 |
+| 无头引擎与故障注入集成测试 | `crates/loom-engine/tests/` | 基于 `MockBackend` 端到端验证 250ms 首帧差分、`MonitorLease` 按需启停、自底向上进程树终止顺序，以及模拟慢盘超时注入下快通道 `< 2 ms` 非阻塞执行。 |
 | 无头 UI 集成测试 | 基于 `gpui-kit` 测试支撑的 `#[gpui::test]` | 8 个功能切片挂载渲染、`UiStore` 分域 `Revision` 增量刷新、`ProcessKey` 选中防漂移、跨页导航跳转与中英双语切换。 |
-| 桌面真机与冒烟验证 | `agent-desktop` 自动化交互 + 本机实测 | 使用 `agent-desktop` 验证真实窗口布局、无障碍快照、搜索过滤与右键菜单交互；实测冷启动耗时（`< 50 ms`）、100% CPU 负载抢占唤醒、最小化 `0% GPU` 休眠与按需 UAC 提权流程。 |
+| 桌面真机与冒烟验证 | `agent-desktop` 自动化交互 + 本机实测 | 使用 `agent-desktop` 验证真实窗口布局、无障碍快照、搜索过滤与右键菜单交互；实测冷启动耗时（`< 50 ms`）、100% CPU 负载抢占唤醒、托盘 `0% GPU` 休眠与按需 UAC 提权流程。 |
 
 测试编写约定：
 
@@ -70,13 +70,12 @@ Loom 通过 10-Crate Workspace 约束编译期单向依赖 DAG，完整拓扑见
 
 ## 开发环境
 
-安装 [Rustup](https://rustup.rs/) 并与 `rust-toolchain.toml`（于 `0.0.1` 初始化）中锁定的工具链版本保持一致。
+安装 [Rustup](https://rustup.rs/) 并使用 Rust `1.100.0` 及以上版本（与 `rust-toolchain.toml` 和 `Cargo.toml` 中的 `rust-version = "1.100.0"` 保持一致）。
 
-| 平台 | 构建依赖 |
-| --- | --- |
-| Windows 11 x64 / ARM64（当前主力目标） | Visual Studio Build Tools（「使用 C++ 的桌面开发」工作负载，含 MSVC 与 Windows 11 SDK）。 |
-| Linux（Ubuntu 24.04 x64，`0.2.0` 目标） | 标准 Rust/C 工具链、GPUI 所需的 Wayland/X11 与 Vulkan 开发头文件、`dbus` 开发库。 |
-| macOS（Apple Silicon / x64，`0.3.0` 目标） | Xcode 命令行工具。 |
+| 环境 | 构建依赖 |
+| :--- | :--- |
+| Windows 10/11 x64（当前支持目标） | Visual Studio Build Tools（「使用 C++ 的桌面开发」工作负载，含 MSVC 与 Windows 11 SDK）。可选：安装 [NSIS](https://nsis.sourceforge.io/)（`makensis.exe`）用于本地构建 Windows `.exe` 安装程序。 |
+| Linux（无头 PAL/引擎 CI 校验） | 标准 Rust/C 工具链，用于编译与测试平台无关 Crate（`loom-types`、`loom-config`、`loom-pal-api`、`loom-pal-linux`、`loom-pal-macos`、`loom-pal`、`loom-engine`）及 `.github/scripts/release.py`。 |
 
 在并行 Git worktree 中开发时，将 `CARGO_TARGET_DIR` 指向主检出的 `target` 目录以复用增量构建缓存。
 
@@ -84,7 +83,7 @@ Loom 通过 10-Crate Workspace 约束编译期单向依赖 DAG，完整拓扑见
 
 ## 本地检查
 
-提交或更新 PR 前，按改动范围运行检查（Rust Workspace 于 `0.0.1` 初始化后启用）：
+提交或更新 PR 前，按改动范围运行检查：
 
 ```powershell
 git diff --check origin/main
@@ -92,6 +91,7 @@ cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 $env:RUSTDOCFLAGS = '-D warnings'; cargo doc --locked --workspace --no-deps --all-features
 cargo test --locked --workspace --all-features
+python -m unittest discover -s .github/scripts -p "test_*.py" -v
 ```
 
 后端与引擎迭代期间的定向无头测试：

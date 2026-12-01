@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Packages Loom for Windows into a Portable ZIP archive, an optional WiX MSI installer,
+    Packages Loom for Windows into a Portable ZIP archive, an NSIS setup executable,
     and a SHA256SUMS.txt manifest, with conditional Authenticode code signing.
 
 .DESCRIPTION
@@ -21,7 +21,8 @@ param(
 
     [string]$OutputDir = '',
 
-    [switch]$SkipMsi,
+    [Alias('SkipNsis')]
+    [switch]$SkipInstaller,
 
     [string]$TimestampUrl = 'http://timestamp.digicert.com'
 )
@@ -46,6 +47,24 @@ function Resolve-SignToolPath {
     }
 
     throw "Authenticode signing is enabled, but 'signtool.exe' was not found in PATH or Windows 10 SDK."
+}
+
+function Resolve-MakeNsisPath {
+    $cmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
+    if ($cmd) {
+        return $cmd.Source
+    }
+
+    foreach ($candidate in @(
+        (Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'),
+        (Join-Path $env:ProgramFiles 'NSIS\makensis.exe')
+    )) {
+        if (-not [string]::IsNullOrWhiteSpace($candidate) -and (Test-Path -LiteralPath $candidate)) {
+            return $candidate
+        }
+    }
+
+    return $null
 }
 
 function Invoke-AuthenticodeSign {
@@ -99,7 +118,8 @@ $normalizedVersion = $Version.Trim().TrimStart('v', 'V')
 if ($normalizedVersion -notmatch '^\d+\.\d+\.\d+([\-+][0-9A-Za-z.\-]+)?$') {
     throw "Invalid semantic version '$Version'. Expected format like '0.1.0' or '0.1.0-rc.1'."
 }
-$msiVersion = ($normalizedVersion -split '[\-+]')[0]
+$coreVersion = ($normalizedVersion -split '[\-+]')[0]
+$viVersion = "$coreVersion.0"
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 
@@ -126,9 +146,10 @@ $resolvedOutputDir = (Resolve-Path -LiteralPath $OutputDir).Path
 $licensePath = Join-Path $repoRoot 'LICENSE'
 $readmePath = Join-Path $repoRoot 'README.md'
 $changelogPath = Join-Path $repoRoot 'CHANGELOG.md'
-$wxsPath = Join-Path $PSScriptRoot 'wix\main.wxs'
+$iconPath = Join-Path $repoRoot 'assets\loom.ico'
+$nsiPath = Join-Path $PSScriptRoot 'nsis\installer.nsi'
 
-foreach ($requiredFile in @($licensePath, $readmePath, $changelogPath)) {
+foreach ($requiredFile in @($licensePath, $readmePath, $changelogPath, $iconPath)) {
     if (-not (Test-Path -LiteralPath $requiredFile)) {
         throw "Required repository file not found: '$requiredFile'."
     }
@@ -198,34 +219,38 @@ try {
     Compress-Archive -Path (Join-Path $stagingDir '*') -DestinationPath $zipPath -CompressionLevel Optimal -Force
     $emittedArtifacts.Add($zipPath)
 
-    # 2. WiX MSI installer
-    if ($SkipMsi) {
-        Write-Host "[package-release] Skipping MSI build (-SkipMsi specified)."
+    # 2. NSIS setup installer (.exe)
+    if ($SkipInstaller) {
+        Write-Host "[package-release] Skipping NSIS installer build (-SkipInstaller specified)."
     }
     else {
-        $wixCmd = Get-Command wix -ErrorAction SilentlyContinue
-        if (-not $wixCmd) {
-            Write-Warning "[package-release] WiX CLI ('wix') not found in PATH; skipping MSI build. Install with 'dotnet tool install --global wix' or pass -SkipMsi."
+        $makensisPath = Resolve-MakeNsisPath
+        if (-not $makensisPath) {
+            Write-Warning "[package-release] NSIS compiler ('makensis.exe') not found in PATH or Program Files; skipping installer build. Install NSIS (e.g. 'winget install NSIS.NSIS' or 'choco install nsis') or pass -SkipInstaller."
         }
         else {
-            if (-not (Test-Path -LiteralPath $wxsPath)) {
-                throw "WiX source file not found at '$wxsPath'."
+            if (-not (Test-Path -LiteralPath $nsiPath)) {
+                throw "NSIS installer script not found at '$nsiPath'."
             }
-            $msiName = "loom-$normalizedVersion-windows-$Arch.msi"
-            $msiPath = Join-Path $resolvedOutputDir $msiName
-            if (Test-Path -LiteralPath $msiPath) {
-                Remove-Item -LiteralPath $msiPath -Force
+            $setupName = "loom-$normalizedVersion-windows-$Arch-setup.exe"
+            $setupPath = Join-Path $resolvedOutputDir $setupName
+            if (Test-Path -LiteralPath $setupPath) {
+                Remove-Item -LiteralPath $setupPath -Force
             }
 
-            Write-Host "[package-release] Building WiX MSI ($msiVersion, $Arch): $msiName"
-            & $wixCmd.Source build $wxsPath `
-                -arch $Arch `
-                -d "Version=$msiVersion" `
-                -d "BinaryPath=$stagedExe" `
-                -d "LicensePath=$licensePath" `
-                -o $msiPath
+            Write-Host "[package-release] Building NSIS installer ($normalizedVersion, $Arch): $setupName"
+            & $makensisPath `
+                /V3 `
+                "/DVERSION=$normalizedVersion" `
+                "/DVI_VERSION=$viVersion" `
+                "/DARCH=$Arch" `
+                "/DBINARY_PATH=$stagedExe" `
+                "/DICON_PATH=$iconPath" `
+                "/DLICENSE_PATH=$licensePath" `
+                "/DOUTPUT_PATH=$setupPath" `
+                $nsiPath
             if ($LASTEXITCODE -ne 0) {
-                throw "wix build failed with exit code $LASTEXITCODE."
+                throw "makensis.exe failed with exit code $LASTEXITCODE."
             }
 
             if ($signingEnabled) {
@@ -234,9 +259,9 @@ try {
                     -CertPath $certPath `
                     -CertPassword $certPassword `
                     -TimestampServer $TimestampUrl `
-                    -TargetPath $msiPath
+                    -TargetPath $setupPath
             }
-            $emittedArtifacts.Add($msiPath)
+            $emittedArtifacts.Add($setupPath)
         }
     }
 

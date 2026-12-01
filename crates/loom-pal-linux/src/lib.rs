@@ -1,6 +1,6 @@
-//! Linux Platform Abstraction Layer (PAL) backend skeleton for Loom.
+//! Reserved Linux Platform Abstraction Layer (PAL) backend stub for Loom.
 //!
-//! Planned for milestone `0.2.0` (`procfs` / `sysfs` / `netlink` / `drm` / `systemd`).
+//! Preserves compile-time verification of the cross-platform static PAL contract.
 
 #![warn(missing_docs)]
 
@@ -18,7 +18,7 @@ use loom_types::{
     Timestamp100Ns, TreeKillReport, UserSessionRecord, WaitChainNode,
 };
 
-/// Compile-time placeholder backend for Linux (`0.2.0`).
+/// Compile-time placeholder backend for Linux.
 #[derive(Debug, Default)]
 pub struct LinuxBackend {
     service_mgr: LinuxStub,
@@ -89,7 +89,9 @@ impl FastSystemSampler for LinuxStub {
         scratch: &mut ProcessSampleScratch<Self::Ext>,
     ) -> Result<Timestamp100Ns, PalError> {
         scratch.clear();
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn sample_performance(
@@ -97,107 +99,153 @@ impl FastSystemSampler for LinuxStub {
         scratch: &mut PerfSampleScratch,
     ) -> Result<Timestamp100Ns, PalError> {
         scratch.clear();
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 }
 
 impl SlowMetadataProber for LinuxStub {
     fn probe_process(&self, _key: ProcessKey) -> Result<ProcessColdMeta, PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn probe_exe_asset(&self, _exe_path: &str) -> Result<ExeStaticAsset, PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 }
 
 impl ServiceManager for LinuxStub {
     fn list_services(&self) -> Result<Vec<ServiceRecord>, PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn start_service(&self, _name: &str) -> Result<(), PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn stop_service(&self, _name: &str) -> Result<(), PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn restart_service(&self, _name: &str) -> Result<(), PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn open_services_console(&self) -> Result<(), PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 }
 
 impl StartupManager for LinuxStub {
     fn list_startup_entries(&self) -> Result<(Option<u64>, Vec<StartupEntry>), PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn set_startup_enabled(&self, _id: &str, _enabled: bool) -> Result<(), PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 }
 
 impl SessionManager for LinuxStub {
     fn list_sessions(&self) -> Result<Vec<UserSessionRecord>, PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn disconnect_session(&self, _session_id: u32) -> Result<(), PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 }
 
 impl AppHistoryReader for LinuxStub {
     fn read_history(&self) -> Result<(Option<u64>, Vec<AppHistoryRecord>), PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn clear_history(&self) -> Result<(), PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 }
 
 impl SystemOperator for LinuxStub {
     fn run_new_task(&self, _req: &RunTaskRequest) -> Result<Option<u32>, PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn terminate_process(&self, _key: ProcessKey) -> Result<(), PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn terminate_process_tree(&self, _targets: &[ProcessKey]) -> Result<TreeKillReport, PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn set_efficiency_mode(&self, _key: ProcessKey, _enabled: bool) -> Result<(), PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn set_priority(&self, _key: ProcessKey, _priority: ProcessPriority) -> Result<(), PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn get_affinity(&self, _key: ProcessKey) -> Result<CpuAffinityMask, PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn set_affinity(&self, _key: ProcessKey, _mask: &CpuAffinityMask) -> Result<(), PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn set_uac_virtualization(&self, _key: ProcessKey, _enabled: bool) -> Result<(), PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn analyze_wait_chain(&self, _key: ProcessKey) -> Result<Vec<WaitChainNode>, PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn write_minidump(
@@ -206,27 +254,39 @@ impl SystemOperator for LinuxStub {
         _dest: &Path,
         _cancel: &AtomicBool,
     ) -> Result<(), PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn relaunch_self_elevated(&self, _restore_route: &str) -> Result<(), PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn open_file_location(&self, _path: &Path) -> Result<(), PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn show_file_properties(&self, _path: &Path) -> Result<(), PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn search_online(&self, _query: &str) -> Result<(), PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn browse_executable(&self) -> Result<Option<PathBuf>, PalError> {
-        Err(PalError::Unsupported("linux backend planned for 0.2.0"))
+        Err(PalError::Unsupported(
+            "linux backend is not yet implemented",
+        ))
     }
 
     fn is_elevated(&self) -> bool {

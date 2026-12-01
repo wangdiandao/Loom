@@ -4,17 +4,17 @@ English | [中文](CONTRIBUTING.zh.md)
 
 ## Issues and pull requests
 
-- Search existing issues and PRs before opening a new one. Bug reports should include a minimal reproduction, operating system and build number, CPU/GPU hardware summary, privilege state (standard user vs. administrator), and expected vs. observed behavior. Feature proposals should describe the concrete monitoring or troubleshooting workflow and explain how it fits within Loom's scope and resource budgets in [Product design and feature audit](docs/design.md).
+- Search existing issues and PRs before opening a new one. Bug reports should include a minimal reproduction, operating system and build number, CPU/GPU hardware summary, privilege state (standard user vs. administrator), and expected vs. observed behavior. Feature proposals should describe the concrete monitoring or troubleshooting workflow and explain how it fits within Loom's scope and resource budgets in [Product design and specifications](docs/design.md).
 - Branch from the latest `main` using `<type>/<short-topic>` (for example `feat/pal-windows-d3dkmt`, `fix/process-tree-pid-reuse`, `docs/release-policy`). Keep each PR focused on a single problem and link the corresponding issue. See [branch naming conventions](docs/development.md#contribution-workflow-and-branch-naming).
 
 ## Scope, performance, and architecture compliance
 
-- Feature additions, backend samplers, and UI changes must follow [Product design and feature audit](docs/design.md) and [System architecture](docs/architecture.md):
+- Feature additions, backend samplers, and UI changes must follow [Product design and specifications](docs/design.md) and [System architecture](docs/architecture.md):
   - Do not add `gpui`, `gpui-kit`, or multi-thread `tokio` dependencies to `loom-engine`, `loom-pal*`, `loom-config`, or `loom-types`.
   - Keep compile-time static dispatch across platform crates (`loom-pal-api` → `loom-pal-{windows,macos,linux}` → `loom-pal`); avoid `dyn Trait` vtables or per-tick heap allocations on hot sampling paths.
   - Follow the Windows anti-hang constraints in `loom-pal-windows`: no WMI, no PDH, no cross-process `GetWindowTextW` or blocking `SendMessageW`, no `ReadProcessMemory` PEB scraping, and slow-I/O bulkhead isolation with circuit-breaker timeouts.
   - Keep `loom-app` organized as independent vertical feature slices (`shell` + `features/*`) composed from `gpui-kit` (`gpui-component`) controls, without custom `Canvas` or raw shader drawing, root-level global state structs, or monolithic modal enums.
-- Proposals to re-introduce items marked as `Drop` in [the feature audit](docs/design.md#part-1-complete-feature-audit-and-triage) require an issue explaining why they belong in Loom without regressing startup latency (`< 50 ms` target) or steady-state CPU/RAM budgets.
+- Proposals to introduce items listed under [explicit non-goals](docs/design.md#explicit-non-goals) require an issue explaining why they belong in Loom without regressing startup latency (`< 50 ms` target) or steady-state CPU/RAM budgets.
 
 ## PR review and merge
 

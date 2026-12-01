@@ -1,6 +1,6 @@
 [package]
 name = "loom-pal-macos"
-description = "macOS Platform Abstraction Layer backend skeleton for Loom (planned for 0.3.0)"
+description = "Reserved macOS Platform Abstraction Layer backend stub for Loom"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
