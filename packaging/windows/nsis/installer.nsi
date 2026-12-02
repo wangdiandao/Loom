@@ -279,4 +279,6 @@ Section "Uninstall"
   DeleteRegKey HKLM "${REG_UNINSTALL_KEY}"
   DeleteRegKey HKLM "${REG_APP_KEY}"
   DeleteRegKey /ifempty HKLM "Software\Loom"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Loom"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "Loom"
 SectionEnd

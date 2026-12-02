@@ -466,6 +466,7 @@ fn windows_backend_advertises_platform_capabilities_and_kernel_process_flags() {
             | CapabilityFlags::FILE_LOCKS
             | CapabilityFlags::PROCESS_SOCKETS
             | CapabilityFlags::ELEVATED_PROCESS_NET
+            | CapabilityFlags::LAUNCH_AT_STARTUP
     ));
 
     // Own-process window host helpers must safely no-op in a headless test binary.

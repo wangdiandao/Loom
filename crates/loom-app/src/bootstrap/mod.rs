@@ -375,7 +375,7 @@ fn spawn_activation_event_loop(signal: ActivationWakeSignal, cx: &mut App) {
                 let is_taskmgr_handshake = loom_pal::taskmgr::queue_handshake_args(&args);
                 if is_taskmgr_handshake {
                     complete_taskmgr_handshakes(true, cx);
-                } else {
+                } else if !LaunchArgs::parse_from(&args).start_in_tray {
                     show_or_reopen_main_window(cx);
                 }
             });

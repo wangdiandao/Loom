@@ -15,6 +15,7 @@
 
 pub mod admin;
 pub mod app_history;
+pub mod autostart;
 pub mod circuit_breaker;
 pub mod crash;
 pub mod diagnostics;
@@ -97,7 +98,8 @@ impl PlatformBackend for WindowsBackend {
         .union(CapabilityFlags::TASK_MANAGER_REPLACEMENT)
         .union(CapabilityFlags::ADMIN_STARTUP)
         .union(CapabilityFlags::SHELL_RESTART)
-        .union(CapabilityFlags::WEBVIEW2_GROUPING);
+        .union(CapabilityFlags::WEBVIEW2_GROUPING)
+        .union(CapabilityFlags::LAUNCH_AT_STARTUP);
 
     fn boost_self_priority() {
         fast_sampler::boost_self_priority();

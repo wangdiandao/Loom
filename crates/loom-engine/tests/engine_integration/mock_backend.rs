@@ -21,14 +21,14 @@ use loom_types::{
     AppHistoryRecord, AppHistorySortColumn, CapabilityFlags, CpuAffinityMask, CpuCoreKind,
     CpuStaticInfo, DetailsSortColumn, DetailsViewMode, DiskDeviceSample, DiskMediaType,
     ExeIconRgba, ExeStaticAsset, FileLockHolder, GpuAdapterSample, GpuEngineSample,
-    HardwareStaticInfo, HistoryRing, LeakKind, MemoryHardwareInfo, MonitorDomain, NetAdapterSample,
-    NetConnectionType, PlatformProfile, ProcessArch, ProcessCategory, ProcessColdMeta,
-    ProcessHotSample, ProcessKey, ProcessPriority, ProcessRowKind, ProcessSocketRecord,
-    ProcessSortColumn, ProcessStatusFlags, ProcessViewMode, RefreshSpeed, RunTaskRequest,
-    ServiceRecord, ServiceState, ServicesSortColumn, SocketProtocol, SortDirection, StartupEntry,
-    StartupImpact, StartupSortColumn, SystemPerfSample, Timestamp100Ns, TreeKillItem,
-    TreeKillReport, UacVirtualization, UserSessionRecord, UserSessionState, UsersRowProjection,
-    UsersSortColumn, WaitChainNode,
+    HardwareStaticInfo, HistoryRing, LaunchAtStartupStatus, LeakKind, MemoryHardwareInfo,
+    MonitorDomain, NetAdapterSample, NetConnectionType, PlatformProfile, ProcessArch,
+    ProcessCategory, ProcessColdMeta, ProcessHotSample, ProcessKey, ProcessPriority,
+    ProcessRowKind, ProcessSocketRecord, ProcessSortColumn, ProcessStatusFlags, ProcessViewMode,
+    RefreshSpeed, RunTaskRequest, ServiceRecord, ServiceState, ServicesSortColumn, SocketProtocol,
+    SortDirection, StartupEntry, StartupImpact, StartupSortColumn, SystemPerfSample,
+    Timestamp100Ns, TreeKillItem, TreeKillReport, UacVirtualization, UserSessionRecord,
+    UserSessionState, UsersRowProjection, UsersSortColumn, WaitChainNode,
 };
 use parking_lot::Mutex;
 
@@ -141,6 +141,7 @@ pub(crate) struct MockState {
     pub(crate) wait_chain_nodes: Mutex<Vec<WaitChainNode>>,
     pub(crate) minidump_sleep: Duration,
     pub(crate) is_elevated: AtomicBool,
+    pub(crate) launch_at_startup: Mutex<LaunchAtStartupStatus>,
     pub(crate) mgmt: MockMgmtState,
 }
 
@@ -194,6 +195,13 @@ impl MockState {
             wait_chain_nodes: Mutex::new(Vec::new()),
             minidump_sleep: Duration::ZERO,
             is_elevated: AtomicBool::new(false),
+            launch_at_startup: Mutex::new(LaunchAtStartupStatus {
+                supported: true,
+                enabled: false,
+                ready: false,
+                disabled_by_system: false,
+                error: None,
+            }),
             mgmt: MockMgmtState::default(),
         }
     }
@@ -782,6 +790,18 @@ impl SystemOperator for MockOperator {
     }
     fn find_file_locks(&self, _path: &Path) -> Result<Vec<FileLockHolder>, PalError> {
         Ok(self.state.file_locks_result.lock().clone())
+    }
+    fn launch_at_startup_status(&self) -> Result<LaunchAtStartupStatus, PalError> {
+        Ok(self.state.launch_at_startup.lock().clone())
+    }
+    fn set_launch_at_startup(&self, enabled: bool) -> Result<LaunchAtStartupStatus, PalError> {
+        let mut status = self.state.launch_at_startup.lock();
+        status.supported = true;
+        status.enabled = enabled;
+        status.ready = enabled;
+        status.disabled_by_system = false;
+        status.error = None;
+        Ok(status.clone())
     }
     fn relaunch_self_elevated(&self, _restore_route: &str) -> Result<(), PalError> {
         Ok(())

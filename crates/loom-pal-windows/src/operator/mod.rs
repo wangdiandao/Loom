@@ -123,6 +123,17 @@ impl SystemOperator for WindowsSystemOperator {
         crate::admin::set_enabled(enabled)
     }
 
+    fn launch_at_startup_status(&self) -> Result<loom_types::LaunchAtStartupStatus, PalError> {
+        crate::autostart::status()
+    }
+
+    fn set_launch_at_startup(
+        &self,
+        enabled: bool,
+    ) -> Result<loom_types::LaunchAtStartupStatus, PalError> {
+        crate::autostart::set_enabled(enabled)
+    }
+
     fn relaunch_self_elevated(&self, restore_route: &str) -> Result<(), PalError> {
         shell::relaunch_self_elevated(restore_route)
     }

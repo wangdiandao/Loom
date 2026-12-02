@@ -5,9 +5,9 @@ use gpui_kit::SharedString;
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::select::SelectItem;
 use loom_types::{
-    AdminStartupStatus, BackgroundPerfSampling, LanguagePreference, PerformanceChartMode,
-    RefreshSpeed, StartupPage, TaskManagerReplacementState, TaskManagerReplacementStatus,
-    ThemePreference,
+    AdminStartupStatus, BackgroundPerfSampling, LanguagePreference, LaunchAtStartupStatus,
+    PerformanceChartMode, RefreshSpeed, StartupPage, TaskManagerReplacementState,
+    TaskManagerReplacementStatus, ThemePreference,
 };
 
 use crate::i18n;
@@ -217,6 +217,57 @@ pub(super) enum StatusTone {
     Muted,
     Warning,
     Danger,
+}
+
+/// Pure presentation state derived for the silent launch-at-startup setting row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LaunchAtStartupPresentation {
+    pub(super) checked: bool,
+    pub(super) needs_repair: bool,
+    pub(super) switch_disabled: bool,
+    pub(super) description: Option<String>,
+    pub(super) tone: StatusTone,
+    pub(super) badge_label: Option<String>,
+}
+
+impl LaunchAtStartupPresentation {
+    pub(super) fn from_status(status: Option<&LaunchAtStartupStatus>, busy: bool) -> Self {
+        let checked = status.is_some_and(|s| s.enabled);
+        let needs_repair = status.is_some_and(|s| s.enabled && !s.ready);
+        let switch_disabled = busy
+            || match status {
+                None => true,
+                Some(s) if s.enabled => false,
+                Some(s) => !s.supported,
+            };
+
+        let (description, tone, badge_label) = match status {
+            Some(s) if s.enabled && !s.ready => (
+                Some(i18n::tr("settings.launch_at_startup_repair_desc")),
+                StatusTone::Warning,
+                Some(i18n::tr("settings.launch_at_startup_badge_repair")),
+            ),
+            Some(s) if s.disabled_by_system => (
+                Some(i18n::tr("settings.launch_at_startup_system_disabled_desc")),
+                StatusTone::Muted,
+                None,
+            ),
+            _ => (
+                Some(i18n::tr("settings.launch_at_startup_desc")),
+                StatusTone::Muted,
+                None,
+            ),
+        };
+
+        Self {
+            checked,
+            needs_repair,
+            switch_disabled,
+            description,
+            tone,
+            badge_label,
+        }
+    }
 }
 
 /// Pure presentation state derived for the persistent Administrator startup setting row.
