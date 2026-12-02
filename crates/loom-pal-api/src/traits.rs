@@ -5,10 +5,10 @@ use std::sync::atomic::AtomicBool;
 
 use loom_types::{
     AdminStartupStatus, AppHistoryRecord, CapabilityFlags, CpuAffinityMask, DiskDeviceSample,
-    ExeStaticAsset, FileLockHolder, HardwareStaticInfo, PlatformProfile, ProcessColdMeta,
-    ProcessKey, ProcessPriority, ProcessSocketRecord, RunTaskRequest, ServiceRecord, StartupEntry,
-    TaskManagerReplacementState, TaskManagerReplacementStatus, Timestamp100Ns, TreeKillReport,
-    UserSessionRecord, WaitChainNode,
+    ExeStaticAsset, FileLockHolder, HardwareStaticInfo, LaunchAtStartupStatus, PlatformProfile,
+    ProcessColdMeta, ProcessKey, ProcessPriority, ProcessSocketRecord, RunTaskRequest,
+    ServiceRecord, StartupEntry, TaskManagerReplacementState, TaskManagerReplacementStatus,
+    Timestamp100Ns, TreeKillReport, UserSessionRecord, WaitChainNode,
 };
 
 use crate::{PalError, PerfSampleScratch, ProcessSampleScratch};
@@ -360,6 +360,18 @@ pub trait SystemOperator: Send + Sync {
     fn set_admin_startup(&self, _enabled: bool) -> Result<AdminStartupStatus, PalError> {
         Err(PalError::Unsupported(
             "persistent administrator startup is not supported on this platform",
+        ))
+    }
+
+    /// Queries the current read-only status of launching Loom silently at OS sign-in.
+    fn launch_at_startup_status(&self) -> Result<LaunchAtStartupStatus, PalError> {
+        Ok(LaunchAtStartupStatus::default())
+    }
+
+    /// Enables or disables launching Loom silently in the background at OS sign-in.
+    fn set_launch_at_startup(&self, _enabled: bool) -> Result<LaunchAtStartupStatus, PalError> {
+        Err(PalError::Unsupported(
+            "launch at startup is not supported on this platform",
         ))
     }
 

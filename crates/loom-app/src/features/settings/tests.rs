@@ -9,7 +9,7 @@ use loom_engine::EngineCoordinator;
 use loom_pal::{NativeBackend, PlatformBackend};
 use loom_types::{
     AccentColorPreference, AdminStartupStatus, BackgroundPerfSampling, InstallKind,
-    PerformanceChartMode, PreparedUpdate, TaskManagerReplacementState,
+    LaunchAtStartupStatus, PerformanceChartMode, PreparedUpdate, TaskManagerReplacementState,
     TaskManagerReplacementStatus, ThemePreference, UpdateDownloadProgress, UpdateInfo, UpdateState,
 };
 use loom_ui_kit::hsla_to_rgb_u8;
@@ -18,7 +18,8 @@ use crate::bridge::{UiCommands, UiStore, UpdateController};
 
 use super::SettingsView;
 use super::options::{
-    AdminStartupPresentation, StatusTone, TaskMgrReplacementPresentation, parse_custom_accent_hex,
+    AdminStartupPresentation, LaunchAtStartupPresentation, StatusTone,
+    TaskMgrReplacementPresentation, parse_custom_accent_hex,
 };
 
 #[test]
@@ -44,6 +45,76 @@ fn custom_accent_hex_validation_accepts_valid_and_rejects_malformed() {
 #[test]
 fn admin_startup_and_taskmgr_presentations_handle_all_status_variants() {
     let _locale_guard = crate::i18n::locale_test_lock();
+    // Launch at startup presentation variants: loading, disabled, ready, system-disabled, repair, busy.
+    let auto_loading = LaunchAtStartupPresentation::from_status(None, false);
+    assert!(!auto_loading.checked);
+    assert!(!auto_loading.needs_repair);
+    assert!(auto_loading.switch_disabled);
+    assert!(auto_loading.description.is_some());
+    assert!(auto_loading.badge_label.is_none());
+
+    let auto_ready = LaunchAtStartupPresentation::from_status(
+        Some(&LaunchAtStartupStatus {
+            supported: true,
+            enabled: true,
+            ready: true,
+            disabled_by_system: false,
+            error: None,
+        }),
+        false,
+    );
+    assert!(auto_ready.checked);
+    assert!(!auto_ready.needs_repair);
+    assert!(!auto_ready.switch_disabled);
+    assert_eq!(auto_ready.tone, StatusTone::Muted);
+    assert!(auto_ready.badge_label.is_none());
+
+    let auto_sys_disabled = LaunchAtStartupPresentation::from_status(
+        Some(&LaunchAtStartupStatus {
+            supported: true,
+            enabled: false,
+            ready: false,
+            disabled_by_system: true,
+            error: None,
+        }),
+        false,
+    );
+    assert!(!auto_sys_disabled.checked);
+    assert!(!auto_sys_disabled.needs_repair);
+    assert!(!auto_sys_disabled.switch_disabled);
+    assert_eq!(
+        auto_sys_disabled.description.as_deref(),
+        Some(crate::i18n::tr("settings.launch_at_startup_system_disabled_desc").as_str())
+    );
+
+    let auto_repair = LaunchAtStartupPresentation::from_status(
+        Some(&LaunchAtStartupStatus {
+            supported: true,
+            enabled: true,
+            ready: false,
+            disabled_by_system: false,
+            error: None,
+        }),
+        false,
+    );
+    assert!(auto_repair.checked);
+    assert!(auto_repair.needs_repair);
+    assert!(!auto_repair.switch_disabled);
+    assert_eq!(auto_repair.tone, StatusTone::Warning);
+    assert!(auto_repair.badge_label.is_some());
+
+    let auto_busy = LaunchAtStartupPresentation::from_status(
+        Some(&LaunchAtStartupStatus {
+            supported: true,
+            enabled: true,
+            ready: true,
+            disabled_by_system: false,
+            error: None,
+        }),
+        true,
+    );
+    assert!(auto_busy.switch_disabled);
+
     // Loading (None) disables switches cleanly with no spurious badges.
     let admin_loading = AdminStartupPresentation::from_status(None, false);
     assert!(!admin_loading.checked);
@@ -202,11 +273,12 @@ fn settings_view_diagnostic_toggles_persist_and_reload_cleanly(cx: &mut TestAppC
     assert!(!reloaded.show_leak_warnings);
     assert!(reloaded.hide_windows_system_processes);
 
-    // On platforms advertising TASK_MANAGER_REPLACEMENT / ADMIN_STARTUP (Windows),
+    // On platforms advertising TASK_MANAGER_REPLACEMENT / ADMIN_STARTUP / LAUNCH_AT_STARTUP (Windows),
     // SettingsView must query read-only status asynchronously on mount without panicking.
     let caps = NativeBackend::CAPABILITIES;
     if caps.contains(loom_types::CapabilityFlags::TASK_MANAGER_REPLACEMENT)
         || caps.contains(loom_types::CapabilityFlags::ADMIN_STARTUP)
+        || caps.contains(loom_types::CapabilityFlags::LAUNCH_AT_STARTUP)
     {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
@@ -217,11 +289,20 @@ fn settings_view_diagnostic_toggles_persist_and_reload_cleanly(cx: &mut TestAppC
                     || v.taskmgr_status.is_some())
                     && (!caps.contains(loom_types::CapabilityFlags::ADMIN_STARTUP)
                         || v.admin_status.is_some())
+                    && (!caps.contains(loom_types::CapabilityFlags::LAUNCH_AT_STARTUP)
+                        || v.autostart_status.is_some())
             });
             if ready {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if caps.contains(loom_types::CapabilityFlags::LAUNCH_AT_STARTUP) {
+            let status = vcx.update(|_, cx| settings_view.read(cx).autostart_status.clone());
+            assert!(
+                status.is_some(),
+                "SettingsView should resolve read-only LaunchAtStartupStatus on mount"
+            );
         }
         if caps.contains(loom_types::CapabilityFlags::TASK_MANAGER_REPLACEMENT) {
             let status = vcx.update(|_, cx| settings_view.read(cx).taskmgr_status.clone());

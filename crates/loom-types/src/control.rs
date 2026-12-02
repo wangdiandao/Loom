@@ -60,6 +60,8 @@ bitflags! {
         const SHELL_RESTART = 1 << 21;
         /// Supports attributing embedded WebView2 subprocesses under their host application.
         const WEBVIEW2_GROUPING = 1 << 22;
+        /// Supports registering Loom to launch silently in the background at OS sign-in.
+        const LAUNCH_AT_STARTUP = 1 << 23;
     }
 }
 
@@ -240,4 +242,20 @@ pub struct AdminStartupStatus {
     /// (e.g., portable copy in `Downloads`/`Desktop`), blocking enabling persistent elevation.
     #[serde(default)]
     pub unprotected_path: bool,
+}
+
+/// Read-only status snapshot for launching Loom silently in the background at OS sign-in.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchAtStartupStatus {
+    /// Whether the platform supports configuring silent launch at OS sign-in.
+    pub supported: bool,
+    /// Whether Loom is currently enabled to launch at OS sign-in.
+    pub enabled: bool,
+    /// Whether the registered startup entry points to the current executable with silent tray mode.
+    pub ready: bool,
+    /// `true` when a startup entry exists for Loom but was disabled externally in OS startup settings.
+    #[serde(default)]
+    pub disabled_by_system: bool,
+    /// Optional diagnostic detail when querying or validating the startup entry failed.
+    pub error: Option<String>,
 }

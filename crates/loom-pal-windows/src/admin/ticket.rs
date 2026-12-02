@@ -61,6 +61,8 @@ struct Request {
     restore_route: Option<String>,
     #[serde(default)]
     task_manager: Option<TaskMgrHandshake>,
+    #[serde(default)]
+    start_in_tray: bool,
 }
 
 impl Request {
@@ -96,6 +98,10 @@ impl Request {
             return Err("invalid restore-route value".into());
         }
 
+        let start_in_tray = args
+            .iter()
+            .any(|arg| arg == "--start-in-tray" || arg == "--minimized");
+
         let created = launch::process_create_time(unsafe { GetCurrentProcess() })?;
         Ok(Self {
             nonce: generate_nonce(),
@@ -103,6 +109,7 @@ impl Request {
             created,
             restore_route,
             task_manager,
+            start_in_tray,
         })
     }
 
@@ -157,6 +164,9 @@ impl Request {
         }
         args.push(STARTED_FLAG.to_owned());
         args.push(self.nonce.clone());
+        if self.start_in_tray {
+            args.push("--start-in-tray".to_owned());
+        }
         if let Some(ref route) = self.restore_route {
             args.push(format!("--restore-route={route}"));
         }
@@ -623,6 +633,24 @@ mod tests {
             &"a".repeat(MAX_TICKET_LEN + 2),
         ] {
             assert!(Request::decode(invalid).is_err(), "should reject {invalid}");
+        }
+    }
+
+    #[test]
+    fn ticket_preserves_start_in_tray_and_minimized_flags() {
+        for flag in ["--start-in-tray", "--minimized"] {
+            let args = vec!["loom-app.exe".to_owned(), flag.to_owned()];
+            let req = Request::from_args(&args).expect("build silent request");
+            assert!(req.start_in_tray);
+            let encoded = req.encode().expect("encode silent request");
+            let decoded = Request::decode(&encoded).expect("decode silent request");
+            assert!(decoded.start_in_tray);
+            assert!(
+                decoded
+                    .child_args(true)
+                    .iter()
+                    .any(|arg| arg == "--start-in-tray")
+            );
         }
     }
 

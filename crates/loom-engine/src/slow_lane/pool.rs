@@ -44,6 +44,8 @@ pub(crate) enum SlowShellOp {
     OpenNativeTaskManager,
     QueryAdminStartup,
     SetAdminStartup(bool),
+    QueryLaunchAtStartup,
+    SetLaunchAtStartup(bool),
 }
 
 /// Blocking system management operations (Services, Startup, Users, App History)
@@ -419,6 +421,18 @@ fn execute_shell_op<O: SystemOperator>(operator: &O, op: SlowShellOp) -> Command
             None,
             operator.set_admin_startup(enabled),
             CommandSuccess::AdminStartupStatus,
+        ),
+        SlowShellOp::QueryLaunchAtStartup => shell_event(
+            CommandKind::QueryLaunchAtStartup,
+            None,
+            operator.launch_at_startup_status(),
+            CommandSuccess::LaunchAtStartupStatus,
+        ),
+        SlowShellOp::SetLaunchAtStartup(enabled) => shell_event(
+            CommandKind::SetLaunchAtStartup,
+            None,
+            operator.set_launch_at_startup(enabled),
+            CommandSuccess::LaunchAtStartupStatus,
         ),
     }
 }

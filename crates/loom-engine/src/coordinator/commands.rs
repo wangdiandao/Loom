@@ -471,6 +471,17 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                     reply,
                 );
             }
+            EngineCommand::QueryLaunchAtStartup => {
+                self.dispatch_slow_shell_op(kind, None, SlowShellOp::QueryLaunchAtStartup, reply);
+            }
+            EngineCommand::SetLaunchAtStartup(enabled) => {
+                self.dispatch_slow_shell_op(
+                    kind,
+                    None,
+                    SlowShellOp::SetLaunchAtStartup(enabled),
+                    reply,
+                );
+            }
             EngineCommand::SetWebView2HostGrouping(enabled) => {
                 if self.view_config.webview2_host_grouping != enabled {
                     self.view_config.webview2_host_grouping = enabled;

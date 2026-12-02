@@ -27,7 +27,7 @@ use gpui_kit::{
 use loom_engine::{CommandOutcome, CommandSuccess, EngineCommand};
 use loom_types::{
     AccentColorPreference, AdminStartupStatus, BackgroundPerfSampling, CapabilityFlags,
-    LanguagePreference, PerformanceChartMode, RefreshSpeed, StartupPage,
+    LanguagePreference, LaunchAtStartupStatus, PerformanceChartMode, RefreshSpeed, StartupPage,
     TaskManagerReplacementState, TaskManagerReplacementStatus, ThemePreference,
 };
 use loom_ui_kit::{hsla_to_rgb_u8, rgb_to_hsla};
@@ -75,6 +75,9 @@ pub(crate) struct SettingsView {
     admin_status: Option<AdminStartupStatus>,
     admin_busy: bool,
     _admin_task: Option<Task<()>>,
+    autostart_status: Option<LaunchAtStartupStatus>,
+    autostart_busy: bool,
+    _autostart_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -348,9 +351,15 @@ impl SettingsView {
             admin_status: None,
             admin_busy: false,
             _admin_task: None,
+            autostart_status: None,
+            autostart_busy: false,
+            _autostart_task: None,
             _subscriptions: subscriptions,
         };
         let caps = view.store.read(cx).snapshot().capabilities;
+        if caps.contains(CapabilityFlags::LAUNCH_AT_STARTUP) {
+            view.refresh_launch_at_startup_status(window, cx);
+        }
         if caps.contains(CapabilityFlags::TASK_MANAGER_REPLACEMENT) {
             view.refresh_task_manager_status(window, cx);
         }
@@ -386,6 +395,86 @@ impl SettingsView {
         let next_y = (current.y + px(delta_y)).clamp(-max_y, px(0.));
         self.scroll_handle.set_offset(point(current.x, next_y));
         cx.notify();
+    }
+
+    /// Queries the read-only silent launch-at-startup status once on the slow lane.
+    pub(crate) fn refresh_launch_at_startup_status(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(rx) = UiCommands::query_launch_at_startup_async(&self.store, cx) else {
+            return;
+        };
+        self._autostart_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            let reply = cx
+                .background_executor()
+                .spawn(async move { rx.recv().ok() })
+                .await;
+            let _ = weak.update_in(cx, |this, _window, cx| {
+                this.autostart_busy = false;
+                if let Some(event) = reply
+                    && let CommandOutcome::Ok(CommandSuccess::LaunchAtStartupStatus(status)) =
+                        event.outcome
+                {
+                    this.autostart_status = Some(status);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Enables or disables silent background launch at OS sign-in on the slow lane.
+    pub(crate) fn set_launch_at_startup(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.autostart_busy {
+            return;
+        }
+        let Ok(rx) = UiCommands::set_launch_at_startup_async(&self.store, enabled, cx) else {
+            return;
+        };
+        self.autostart_busy = true;
+        cx.notify();
+
+        self._autostart_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            let reply = cx
+                .background_executor()
+                .spawn(async move { rx.recv().ok() })
+                .await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.autostart_busy = false;
+                if let Some(event) = reply {
+                    match event.outcome {
+                        CommandOutcome::Ok(CommandSuccess::LaunchAtStartupStatus(status)) => {
+                            let msg = if status.enabled {
+                                i18n::tr("settings.launch_at_startup_enabled_toast")
+                            } else {
+                                i18n::tr("settings.launch_at_startup_disabled_toast")
+                            };
+                            this.autostart_status = Some(status);
+                            window.push_notification(Notification::success(msg), cx);
+                        }
+                        CommandOutcome::Err(err) => {
+                            let msg = rust_i18n::t!(
+                                "settings.launch_at_startup_error_toast",
+                                error = err.to_string().as_str()
+                            )
+                            .into_owned();
+                            window.push_notification(Notification::error(msg), cx);
+                            this.refresh_launch_at_startup_status(window, cx);
+                        }
+                        CommandOutcome::Ok(_) => {}
+                    }
+                } else {
+                    this.refresh_launch_at_startup_status(window, cx);
+                }
+                cx.notify();
+            });
+        }));
     }
 
     /// Queries the read-only OS Task Manager replacement status once on the slow lane.
@@ -826,7 +915,7 @@ impl Render for SettingsView {
                                     .text_color(palette.fg)
                                     .child(i18n::tr("settings.title")),
                             )
-                            .child(render_general_section(self, &palette))
+                            .child(render_general_section(self, capabilities, &palette, cx))
                             .child(render_performance_section(self, &palette))
                             .child(render_diagnostics_section(
                                 &settings,

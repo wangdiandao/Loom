@@ -4,6 +4,10 @@ See [versioning and releases](docs/release.md) for the versioning policy and rel
 
 ## Unreleased
 
+### Added
+
+- **Launch at startup (silent background tray)**: Added a **Launch at startup** toggle under **Settings -> General** that registers a per-user Windows `HKCU\...\Run` entry (`--start-in-tray`) without requiring UAC so Loom starts silently in the system tray at Windows sign-in. Respects Windows `StartupApproved` disabled state, detects stale executable paths for one-click repair, preserves `--start-in-tray` across persistent administrator startup handoffs and duplicate single-instance launches, and cleans up the entry on NSIS uninstall.
+
 ## 0.1.1 - 2026-12-01
 
 Changes since [v0.1.0](https://github.com/wangdiandao/Loom/releases/tag/v0.1.0).

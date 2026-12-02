@@ -764,6 +764,27 @@ impl UiCommands {
             .dispatch_command_with_reply(EngineCommand::SetAdminStartup(enabled))
     }
 
+    /// Queries the current read-only silent launch-at-startup status on the slow lane.
+    pub(crate) fn query_launch_at_startup_async(
+        store: &Entity<UiStore>,
+        cx: &App,
+    ) -> Result<Receiver<CommandEvent>, EngineCommandError> {
+        store
+            .read(cx)
+            .dispatch_command_with_reply(EngineCommand::QueryLaunchAtStartup)
+    }
+
+    /// Enables or disables silent launch at OS sign-in on the slow lane.
+    pub(crate) fn set_launch_at_startup_async(
+        store: &Entity<UiStore>,
+        enabled: bool,
+        cx: &App,
+    ) -> Result<Receiver<CommandEvent>, EngineCommandError> {
+        store
+            .read(cx)
+            .dispatch_command_with_reply(EngineCommand::SetLaunchAtStartup(enabled))
+    }
+
     /// Enables or disables automatic startup update checks and persists the preference.
     pub(crate) fn set_auto_check_updates(store: &Entity<UiStore>, enabled: bool, cx: &mut App) {
         if store.read(cx).settings().auto_check_updates == enabled {

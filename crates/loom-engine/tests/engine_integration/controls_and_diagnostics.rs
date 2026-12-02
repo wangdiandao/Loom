@@ -977,3 +977,54 @@ fn details_working_set_delta_tracks_signed_growth_shrink_and_sorting() {
 
     coord.shutdown();
 }
+
+#[test]
+fn launch_at_startup_query_and_toggle_round_trip_on_slow_lane() {
+    let state = MockState::new(vec![MockProcSpec::new(101, 10, 0, "app.exe")]);
+    let backend = MockBackend::from_state(Arc::clone(&state));
+    let settings = AppSettings {
+        refresh_speed: RefreshSpeed::Paused,
+        ..AppSettings::default()
+    };
+    let coord = EngineCoordinator::with_config(backend, settings, EngineConfig::default()).unwrap();
+
+    let ev0 = coord
+        .send_command_with_reply(EngineCommand::QueryLaunchAtStartup)
+        .unwrap()
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(ev0.kind, CommandKind::QueryLaunchAtStartup);
+    match ev0.outcome {
+        loom_engine::CommandOutcome::Ok(CommandSuccess::LaunchAtStartupStatus(status)) => {
+            assert!(status.supported && !status.enabled && !status.ready);
+        }
+        other => panic!("unexpected query outcome: {other:?}"),
+    }
+
+    let ev1 = coord
+        .send_command_with_reply(EngineCommand::SetLaunchAtStartup(true))
+        .unwrap()
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(ev1.kind, CommandKind::SetLaunchAtStartup);
+    match ev1.outcome {
+        loom_engine::CommandOutcome::Ok(CommandSuccess::LaunchAtStartupStatus(status)) => {
+            assert!(status.supported && status.enabled && status.ready);
+        }
+        other => panic!("unexpected enable outcome: {other:?}"),
+    }
+
+    let ev2 = coord
+        .send_command_with_reply(EngineCommand::SetLaunchAtStartup(false))
+        .unwrap()
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    match ev2.outcome {
+        loom_engine::CommandOutcome::Ok(CommandSuccess::LaunchAtStartupStatus(status)) => {
+            assert!(status.supported && !status.enabled && !status.ready);
+        }
+        other => panic!("unexpected disable outcome: {other:?}"),
+    }
+
+    coord.shutdown();
+}

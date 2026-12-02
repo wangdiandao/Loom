@@ -16,9 +16,9 @@ pub mod time;
 pub mod update;
 
 pub use control::{
-    AdminStartupStatus, CapabilityFlags, FileLockHolder, ProcessSocketRecord, RunTaskRequest,
-    SocketProtocol, TaskManagerReplacementState, TaskManagerReplacementStatus, TreeKillItem,
-    TreeKillReport, WaitChainNode,
+    AdminStartupStatus, CapabilityFlags, FileLockHolder, LaunchAtStartupStatus,
+    ProcessSocketRecord, RunTaskRequest, SocketProtocol, TaskManagerReplacementState,
+    TaskManagerReplacementStatus, TreeKillItem, TreeKillReport, WaitChainNode,
 };
 pub use history::{HistoryRing, HistoryRingIter, ThroughputRing, ThroughputRingIter};
 pub use performance::{

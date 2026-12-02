@@ -8,10 +8,10 @@ use crossbeam_channel::Sender;
 use loom_pal_api::PalError;
 use loom_types::{
     AdminStartupStatus, AppHistorySortColumn, BackgroundPerfSampling, CpuAffinityMask,
-    DetailsSortColumn, DetailsViewMode, FileLockHolder, ProcessKey, ProcessPriority,
-    ProcessSortColumn, ProcessViewMode, RefreshSpeed, RunTaskRequest, ServicesSortColumn,
-    SortDirection, StartupSortColumn, TaskManagerReplacementStatus, TreeKillReport,
-    UsersSortColumn, WaitChainNode,
+    DetailsSortColumn, DetailsViewMode, FileLockHolder, LaunchAtStartupStatus, ProcessKey,
+    ProcessPriority, ProcessSortColumn, ProcessViewMode, RefreshSpeed, RunTaskRequest,
+    ServicesSortColumn, SortDirection, StartupSortColumn, TaskManagerReplacementStatus,
+    TreeKillReport, UsersSortColumn, WaitChainNode,
 };
 use parking_lot::Mutex;
 use thiserror::Error;
@@ -201,6 +201,10 @@ pub enum EngineCommand {
     QueryAdminStartup,
     /// Enables or disables persistent administrator startup on the slow lane.
     SetAdminStartup(bool),
+    /// Queries the read-only status of silent launch at OS sign-in on the slow lane.
+    QueryLaunchAtStartup,
+    /// Enables or disables silent launch at OS sign-in on the slow lane.
+    SetLaunchAtStartup(bool),
     /// Requests a clean shutdown of the engine coordinator threads.
     Shutdown,
 }
@@ -322,6 +326,10 @@ pub enum CommandKind {
     QueryAdminStartup,
     /// [`EngineCommand::SetAdminStartup`]
     SetAdminStartup,
+    /// [`EngineCommand::QueryLaunchAtStartup`]
+    QueryLaunchAtStartup,
+    /// [`EngineCommand::SetLaunchAtStartup`]
+    SetLaunchAtStartup,
     /// [`EngineCommand::Shutdown`]
     Shutdown,
 }
@@ -388,6 +396,8 @@ impl EngineCommand {
             Self::OpenNativeTaskManager => CommandKind::OpenNativeTaskManager,
             Self::QueryAdminStartup => CommandKind::QueryAdminStartup,
             Self::SetAdminStartup(_) => CommandKind::SetAdminStartup,
+            Self::QueryLaunchAtStartup => CommandKind::QueryLaunchAtStartup,
+            Self::SetLaunchAtStartup(_) => CommandKind::SetLaunchAtStartup,
             Self::Shutdown => CommandKind::Shutdown,
         }
     }
@@ -421,6 +431,9 @@ pub enum CommandSuccess {
     /// [`EngineCommand::QueryAdminStartup`] or [`EngineCommand::SetAdminStartup`]
     /// returned the verified persistent administrator startup status.
     AdminStartupStatus(AdminStartupStatus),
+    /// [`EngineCommand::QueryLaunchAtStartup`] or [`EngineCommand::SetLaunchAtStartup`]
+    /// returned the verified silent launch-at-startup status.
+    LaunchAtStartupStatus(LaunchAtStartupStatus),
 }
 
 /// Structured outcome of executing an [`EngineCommand`].
