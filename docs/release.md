@@ -6,7 +6,7 @@ English | [中文](release.zh.md)
 
 ## Version policy
 
-The latest release is `0.1.1`. All workspace crates (`loom-types`, `loom-config`, `loom-pal-api`, `loom-pal-windows`, `loom-pal-macos`, `loom-pal-linux`, `loom-pal`, `loom-engine`, `loom-ui-kit`, and `loom-app`) share a single version in the root `[workspace.package]` and pin internal workspace dependencies to that exact version.
+The latest release is `0.1.2`. All workspace crates (`loom-types`, `loom-config`, `loom-pal-api`, `loom-pal-windows`, `loom-pal-macos`, `loom-pal-linux`, `loom-pal`, `loom-engine`, `loom-ui-kit`, and `loom-app`) share a single version in the root `[workspace.package]` and pin internal workspace dependencies to that exact version.
 
 Compatibility covers `loom-config` (`CONFIG_CONTRACT_VERSION = "1.0"`, `CURRENT_SCHEMA_VERSION = 1`), `loom-pal-api` (`PAL_API_CONTRACT_VERSION = 1`), and documented Windows installer and CLI behavior:
 
@@ -45,7 +45,7 @@ Local packaging via `packaging/windows/package-release.ps1`:
 
 ```powershell
 cargo build --locked --release -p loom-app
-./packaging/windows/package-release.ps1 -Version 0.1.1 -Arch x64
+./packaging/windows/package-release.ps1 -Version 0.1.2 -Arch x64
 ```
 
 Pass `-SkipInstaller` if `makensis.exe` is not installed and only the portable ZIP is needed. Conditional Authenticode signing runs automatically when `WINDOWS_SIGN_PFX_BASE64` + `WINDOWS_SIGN_PFX_PASSWORD` (mapped to `LOOM_SIGN_PFX_BASE64` / `LOOM_SIGN_PFX_PASSWORD`, or locally via `LOOM_SIGN_CERT_PATH`) are configured; when unset, signing is skipped cleanly and any temporary `.pfx` file is zeroed and deleted in a `finally` block.

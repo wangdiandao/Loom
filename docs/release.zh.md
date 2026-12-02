@@ -6,7 +6,7 @@
 
 ## 版本策略
 
-当前最新版本为 `0.1.1`。Workspace 内全部内部 Crate（`loom-types`、`loom-config`、`loom-pal-api`、`loom-pal-windows`、`loom-pal-macos`、`loom-pal-linux`、`loom-pal`、`loom-engine`、`loom-ui-kit` 与 `loom-app`）统一共享根清单 `[workspace.package]` 的语义化版本号，并将内部 Workspace 依赖精确锁定到同一版本。
+当前最新版本为 `0.1.2`。Workspace 内全部内部 Crate（`loom-types`、`loom-config`、`loom-pal-api`、`loom-pal-windows`、`loom-pal-macos`、`loom-pal-linux`、`loom-pal`、`loom-engine`、`loom-ui-kit` 与 `loom-app`）统一共享根清单 `[workspace.package]` 的语义化版本号，并将内部 Workspace 依赖精确锁定到同一版本。
 
 兼容性承诺覆盖 `loom-config`（`CONFIG_CONTRACT_VERSION = "1.0"`、`CURRENT_SCHEMA_VERSION = 1`）、`loom-pal-api`（`PAL_API_CONTRACT_VERSION = 1`）以及已文档化的 Windows 安装程序与命令行行为：
 
@@ -45,7 +45,7 @@
 
 ```powershell
 cargo build --locked --release -p loom-app
-./packaging/windows/package-release.ps1 -Version 0.1.1 -Arch x64
+./packaging/windows/package-release.ps1 -Version 0.1.2 -Arch x64
 ```
 
 若本机未安装 `makensis.exe` 且仅需便携 ZIP，可传入 `-SkipInstaller`。当配置 `WINDOWS_SIGN_PFX_BASE64` 与 `WINDOWS_SIGN_PFX_PASSWORD` Secret（映射为 `LOOM_SIGN_PFX_BASE64` / `LOOM_SIGN_PFX_PASSWORD`，本地亦可用 `LOOM_SIGN_CERT_PATH`）时自动执行 Authenticode 签名；未配置时安全跳过，且任何临时解码的 `.pfx` 文件都会在 `finally` 块中覆写归零并删除。
