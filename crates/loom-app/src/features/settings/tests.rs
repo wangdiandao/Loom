@@ -50,7 +50,7 @@ fn admin_startup_and_taskmgr_presentations_handle_all_status_variants() {
     assert!(!auto_loading.checked);
     assert!(!auto_loading.needs_repair);
     assert!(auto_loading.switch_disabled);
-    assert!(auto_loading.description.is_some());
+    assert!(auto_loading.description.is_none());
     assert!(auto_loading.badge_label.is_none());
 
     let auto_ready = LaunchAtStartupPresentation::from_status(
@@ -66,6 +66,7 @@ fn admin_startup_and_taskmgr_presentations_handle_all_status_variants() {
     assert!(auto_ready.checked);
     assert!(!auto_ready.needs_repair);
     assert!(!auto_ready.switch_disabled);
+    assert!(auto_ready.description.is_none());
     assert_eq!(auto_ready.tone, StatusTone::Muted);
     assert!(auto_ready.badge_label.is_none());
 

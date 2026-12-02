@@ -192,7 +192,6 @@ settings:
   section_privileges: "权限与配置存储"
   startup_page_label: "默认启动页"
   launch_at_startup_label: "开机自动启动"
-  launch_at_startup_desc: "登录 Windows 时自动在后台静默启动至系统托盘。"
   launch_at_startup_system_disabled_desc: "已在系统启动应用设置中被禁用，重新开启即可恢复开机静默启动。"
   launch_at_startup_repair_desc: "启动项指向其他路径或未启用静默启动，请点击修复更新。"
   launch_at_startup_badge_repair: "需修复"

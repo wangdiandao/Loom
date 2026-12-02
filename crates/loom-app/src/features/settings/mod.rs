@@ -915,7 +915,7 @@ impl Render for SettingsView {
                                     .text_color(palette.fg)
                                     .child(i18n::tr("settings.title")),
                             )
-                            .child(render_general_section(self, capabilities, &palette, cx))
+                            .child(render_general_section(self, &palette))
                             .child(render_performance_section(self, &palette))
                             .child(render_diagnostics_section(
                                 &settings,

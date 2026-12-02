@@ -252,11 +252,7 @@ impl LaunchAtStartupPresentation {
                 StatusTone::Muted,
                 None,
             ),
-            _ => (
-                Some(i18n::tr("settings.launch_at_startup_desc")),
-                StatusTone::Muted,
-                None,
-            ),
+            _ => (None, StatusTone::Muted, None),
         };
 
         Self {

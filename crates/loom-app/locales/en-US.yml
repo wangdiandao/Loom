@@ -192,7 +192,6 @@ settings:
   section_privileges: "Privileges & storage"
   startup_page_label: "Default start page"
   launch_at_startup_label: "Launch at startup"
-  launch_at_startup_desc: "Start silently in the background system tray when you sign in to Windows."
   launch_at_startup_system_disabled_desc: "Disabled in Windows Startup apps; toggle on to re-enable silent background startup."
   launch_at_startup_repair_desc: "The startup entry points to a different path or lacks silent tray mode; repair to update."
   launch_at_startup_badge_repair: "Needs repair"

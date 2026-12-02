@@ -4,6 +4,10 @@ See [versioning and releases](docs/release.md) for the versioning policy and rel
 
 ## Unreleased
 
+### Changed
+
+- Moved the **Launch at startup** toggle into **Settings -> Privileges & Storage** (alongside **Run as administrator** and **Replace Windows Task Manager**) and removed its default subtitle line for a cleaner row layout matching sibling controls.
+
 ## 0.1.2 - 2026-12-02
 
 Changes since [v0.1.1](https://github.com/wangdiandao/Loom/releases/tag/v0.1.1).

@@ -79,22 +79,9 @@ impl SettingsThemePalette {
     }
 }
 
-/// 1. General section: default start page and silent launch at OS startup.
-pub(super) fn render_general_section(
-    view: &SettingsView,
-    capabilities: CapabilityFlags,
-    palette: &SettingsThemePalette,
-    cx: &mut Context<SettingsView>,
-) -> Div {
+/// 1. General section: default start page.
+pub(super) fn render_general_section(view: &SettingsView, palette: &SettingsThemePalette) -> Div {
     let startup_label = i18n::tr("settings.startup_page_label");
-    let supports_launch_at_startup = capabilities.contains(CapabilityFlags::LAUNCH_AT_STARTUP);
-    let autostart_pres = LaunchAtStartupPresentation::from_status(
-        view.autostart_status.as_ref(),
-        view.autostart_busy,
-    );
-    let (autostart_badge_bg, autostart_desc_color) = palette.tone_colors(autostart_pres.tone);
-    let autostart_label = i18n::tr("settings.launch_at_startup_label");
-    let autostart_busy = view.autostart_busy;
 
     settings_section(
         i18n::tr("settings.section_general"),
@@ -111,47 +98,6 @@ pub(super) fn render_general_section(
                 .accessibility_label(startup_label),
         ),
     ))
-    .when(supports_launch_at_startup, |section| {
-        section.child(setting_row_with_description(
-            autostart_label.clone(),
-            autostart_pres.description,
-            autostart_desc_color,
-            palette,
-            true,
-            h_flex()
-                .items_center()
-                .gap_2()
-                .when_some(autostart_pres.badge_label, |this, label| {
-                    this.child(status_badge(
-                        label,
-                        autostart_badge_bg,
-                        autostart_desc_color,
-                        palette.radius,
-                    ))
-                })
-                .when(autostart_pres.needs_repair, |this| {
-                    this.child(
-                        Button::new("settings-repair-launch-at-startup")
-                            .small()
-                            .outline()
-                            .disabled(autostart_busy)
-                            .label(i18n::tr("settings.launch_at_startup_repair_btn"))
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.set_launch_at_startup(true, window, cx);
-                            })),
-                    )
-                })
-                .child(
-                    Switch::new("setting-launch-at-startup")
-                        .checked(autostart_pres.checked)
-                        .disabled(autostart_pres.switch_disabled)
-                        .accessibility_label(autostart_label.clone())
-                        .on_change(cx.listener(|view, checked, window, cx| {
-                            view.set_launch_at_startup(*checked, window, cx);
-                        })),
-                ),
-        ))
-    })
 }
 
 /// 2. Performance section: real-time update speed, background tray performance sampling cadence,
@@ -470,8 +416,8 @@ fn render_accent_preset_swatches(
         )
 }
 
-/// Privileges & Storage section: privilege badge, admin startup task, IFEO Task Manager
-/// replacement, native fallback launcher, and config file path.
+/// Privileges & Storage section: privilege badge, admin startup task, silent launch at startup,
+/// IFEO Task Manager replacement, native fallback launcher, and config file path.
 pub(super) fn render_privileges_section(
     view: &SettingsView,
     is_elevated: bool,
@@ -482,6 +428,7 @@ pub(super) fn render_privileges_section(
 ) -> Div {
     let supports_elevation_relaunch = capabilities.contains(CapabilityFlags::ELEVATION_RELAUNCH);
     let supports_admin_startup = capabilities.contains(CapabilityFlags::ADMIN_STARTUP);
+    let supports_launch_at_startup = capabilities.contains(CapabilityFlags::LAUNCH_AT_STARTUP);
     let supports_taskmgr_replacement =
         capabilities.contains(CapabilityFlags::TASK_MANAGER_REPLACEMENT);
 
@@ -499,6 +446,14 @@ pub(super) fn render_privileges_section(
     let (admin_badge_bg, admin_desc_color) = palette.tone_colors(admin_pres.tone);
     let admin_startup_label = i18n::tr("settings.admin_startup_label");
     let admin_busy = view.admin_busy;
+
+    let autostart_pres = LaunchAtStartupPresentation::from_status(
+        view.autostart_status.as_ref(),
+        view.autostart_busy,
+    );
+    let (autostart_badge_bg, autostart_desc_color) = palette.tone_colors(autostart_pres.tone);
+    let autostart_label = i18n::tr("settings.launch_at_startup_label");
+    let autostart_busy = view.autostart_busy;
 
     let taskmgr_pres = TaskMgrReplacementPresentation::from_status(
         view.taskmgr_status.as_ref(),
@@ -584,6 +539,47 @@ pub(super) fn render_privileges_section(
                         .accessibility_label(admin_startup_label.clone())
                         .on_change(cx.listener(|view, checked, window, cx| {
                             view.set_admin_startup(*checked, window, cx);
+                        })),
+                ),
+        ))
+    })
+    .when(supports_launch_at_startup, |section| {
+        section.child(setting_row_with_description(
+            autostart_label.clone(),
+            autostart_pres.description,
+            autostart_desc_color,
+            palette,
+            true,
+            h_flex()
+                .items_center()
+                .gap_2()
+                .when_some(autostart_pres.badge_label, |this, label| {
+                    this.child(status_badge(
+                        label,
+                        autostart_badge_bg,
+                        autostart_desc_color,
+                        palette.radius,
+                    ))
+                })
+                .when(autostart_pres.needs_repair, |this| {
+                    this.child(
+                        Button::new("settings-repair-launch-at-startup")
+                            .small()
+                            .outline()
+                            .disabled(autostart_busy)
+                            .label(i18n::tr("settings.launch_at_startup_repair_btn"))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.set_launch_at_startup(true, window, cx);
+                            })),
+                    )
+                })
+                .child(
+                    Switch::new("setting-launch-at-startup")
+                        .checked(autostart_pres.checked)
+                        .disabled(autostart_pres.switch_disabled)
+                        .accessibility_label(autostart_label.clone())
+                        .on_change(cx.listener(|view, checked, window, cx| {
+                            view.set_launch_at_startup(*checked, window, cx);
                         })),
                 ),
         ))
