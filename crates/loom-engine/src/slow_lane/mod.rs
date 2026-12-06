@@ -43,6 +43,56 @@ mod tests {
     }
 
     #[test]
+    fn circuit_breaker_note_remote_open_does_not_extend_active_cooldown() {
+        let mut cb = CircuitBreaker::new(Duration::from_millis(300), Duration::from_secs(60));
+        let t0 = Instant::now();
+
+        // Mirroring a remote open when closed opens the breaker for at most `cooldown`.
+        cb.note_remote_open("C:", Duration::from_secs(120), t0);
+        assert!(cb.is_open("C:", t0 + Duration::from_secs(59)));
+        assert!(!cb.is_open("C:", t0 + Duration::from_secs(61)));
+
+        // Calling note_remote_open again while already open must NOT push out the deadline.
+        cb.note_remote_open("E:", Duration::from_secs(20), t0);
+        cb.note_remote_open("E:", Duration::from_secs(60), t0 + Duration::from_secs(15));
+        assert!(cb.is_open("E:", t0 + Duration::from_secs(19)));
+        assert!(!cb.is_open("E:", t0 + Duration::from_secs(21)));
+    }
+
+    #[test]
+    fn cold_meta_cache_reports_missing_asset_until_backfilled() {
+        let mut cache = ColdMetaCache::new();
+        let key = ProcessKey::new(42, 999);
+        let meta = ProcessColdMeta {
+            key,
+            exe_path: Some(Arc::from(r"C:\Tools\demo.exe")),
+            command_line: None,
+            user_name: None,
+            arch: ProcessArch::X64,
+            uac_virtualization: UacVirtualization::Unknown,
+            efficiency_mode: false,
+            is_elevated: false,
+            app_group_id: None,
+            asset: None,
+        };
+        let (_, cache_key) = cache.insert_process(meta).expect("should need asset probe");
+        assert_eq!(
+            cache.missing_asset_for_process(key).map(|(_, k)| k),
+            Some(Arc::clone(&cache_key))
+        );
+
+        let asset = ExeStaticAsset {
+            normalized_path: Arc::from(r"C:\Tools\demo.exe"),
+            publisher: Some(Arc::from("Demo Corp")),
+            file_description: Some(Arc::from("Demo Tool")),
+            icon: None,
+            is_network_path: false,
+        };
+        assert!(cache.insert_asset(cache_key, asset));
+        assert!(cache.missing_asset_for_process(key).is_none());
+    }
+
+    #[test]
     fn target_key_extracts_drive_and_unc_share() {
         assert_eq!(
             CircuitBreaker::target_key_for_path(r"d:\Games\App\foo.exe"),

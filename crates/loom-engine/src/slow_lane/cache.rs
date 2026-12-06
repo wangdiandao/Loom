@@ -279,6 +279,22 @@ impl ColdMetaCache {
         self.exe_assets.get(cache_key)
     }
 
+    /// Returns `(exe_path, cache_key)` when `key` is present in Level 1 with a known
+    /// executable path whose Level-2 static asset has not yet been populated.
+    #[inline]
+    pub fn missing_asset_for_process(&self, key: ProcessKey) -> Option<(Arc<str>, Arc<str>)> {
+        let slot = self.proc_meta.get(&key)?;
+        if slot.entry.meta.asset.is_some() {
+            return None;
+        }
+        let exe_path = slot.entry.meta.exe_path.as_ref()?;
+        let cache_key = slot.exe_path_key.as_ref()?;
+        if self.exe_assets.contains_key(cache_key) {
+            return None;
+        }
+        Some((Arc::clone(exe_path), Arc::clone(cache_key)))
+    }
+
     /// Returns the number of cached Level-1 per-process entries.
     #[inline]
     pub fn proc_cache_len(&self) -> usize {

@@ -1,7 +1,7 @@
 //! Slow-lane result draining, cold-metadata coalescing, and on-demand domain updates.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use loom_pal_api::{PalError, PlatformBackend};
@@ -128,6 +128,7 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                         if let Some((exe_path, cache_key)) = self.cold_cache.insert_process(meta) {
                             let target_key = CircuitBreaker::target_key_for_path(&exe_path);
                             if !self.pending_paths.contains(&cache_key)
+                                && !self.failed_paths.contains_key(&cache_key)
                                 && !self.circuit_breaker.is_open(&target_key, now)
                                 && self
                                     .slow_pool
@@ -174,11 +175,22 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                             *cold_updated = true;
                         }
                     }
+                    Err(PalError::CircuitOpen { retry_after_ms, .. }) => {
+                        self.circuit_breaker.note_remote_open(
+                            &target_key,
+                            Duration::from_millis(retry_after_ms),
+                            now,
+                        );
+                    }
                     Err(err) => {
-                        let timed_out =
-                            matches!(err, PalError::TimedOut(_) | PalError::CircuitOpen { .. });
-                        self.circuit_breaker
-                            .record_probe(&target_key, elapsed, timed_out, now);
+                        let timed_out = matches!(err, PalError::TimedOut(_));
+                        let tripped =
+                            self.circuit_breaker
+                                .record_probe(&target_key, elapsed, timed_out, now);
+                        if !tripped {
+                            self.failed_paths
+                                .insert(cache_key, now + FAILED_PROBE_RETRY_COOLDOWN);
+                        }
                     }
                 }
             }

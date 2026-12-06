@@ -47,11 +47,14 @@ pub(super) struct FastLaneRunner<B: PlatformBackend> {
     pub(super) pending_paths: HashSet<Arc<str>, FastBuildHasher>,
     pub(super) pending_domains: [bool; MonitorDomain::COUNT],
     pub(super) failed_procs: HashMap<ProcessKey, Instant, FastBuildHasher>,
+    pub(super) failed_paths: HashMap<Arc<str>, Instant, FastBuildHasher>,
     pub(super) process_scratch: ProcessSampleScratch<B::ProcessExt>,
     pub(super) perf_scratch: PerfSampleScratch,
     pub(super) live_keys_scratch: HashSet<ProcessKey, FastBuildHasher>,
     /// Reusable prioritized probe candidate scratch `(category_rank, private_ws_bytes, key)`.
     pub(super) probe_candidates_scratch: Vec<(u8, u64, ProcessKey)>,
+    /// Reusable prioritized missing-asset backfill scratch `(category_rank, private_ws_bytes, exe_path, cache_key)`.
+    pub(super) asset_candidates_scratch: Vec<(u8, u64, Arc<str>, Arc<str>)>,
     pub(super) logical_cpu_count: u32,
     pub(super) refresh_speed: RefreshSpeed,
     pub(super) background_perf_sampling: BackgroundPerfSampling,
@@ -253,6 +256,8 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
 
         self.failed_procs.clear();
         self.failed_procs.shrink_to_fit();
+        self.failed_paths.clear();
+        self.failed_paths.shrink_to_fit();
         self.pending_procs.clear();
         self.pending_procs.shrink_to_fit();
         self.pending_paths.clear();
@@ -261,6 +266,8 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
         self.live_keys_scratch.shrink_to_fit();
         self.probe_candidates_scratch.clear();
         self.probe_candidates_scratch.shrink_to_fit();
+        self.asset_candidates_scratch.clear();
+        self.asset_candidates_scratch.shrink_to_fit();
 
         self.process_scratch.shrink_dormant();
         self.perf_scratch.shrink_dormant();
@@ -612,6 +619,7 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
             .retain(|k| self.live_keys_scratch.contains(k));
         self.failed_procs
             .retain(|k, retry_at| self.live_keys_scratch.contains(k) && *retry_at > now);
+        self.failed_paths.retain(|_, retry_at| *retry_at > now);
         self.view_config
             .process_expanded
             .retain(|k| self.live_keys_scratch.contains(k));
@@ -620,19 +628,63 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
             .retain(|k| self.live_keys_scratch.contains(k));
 
         self.probe_candidates_scratch.clear();
+        self.asset_candidates_scratch.clear();
         for (key, category, private_ws_bytes) in self.projection.live_probe_candidates() {
+            let (tier, weight) = if category == ProcessCategory::App {
+                (0u8, private_ws_bytes)
+            } else {
+                (1u8, 0u64)
+            };
+            if let Some((exe_path, cache_key)) = self.cold_cache.missing_asset_for_process(key) {
+                if !self.pending_paths.contains(&cache_key)
+                    && !self.failed_paths.contains_key(&cache_key)
+                {
+                    self.asset_candidates_scratch
+                        .push((tier, weight, exe_path, cache_key));
+                }
+                continue;
+            }
             if self.cold_cache.get_process(key).is_some()
                 || self.pending_procs.contains(&key)
                 || self.failed_procs.contains_key(&key)
             {
                 continue;
             }
-            let (tier, weight) = if category == ProcessCategory::App {
-                (0u8, private_ws_bytes)
-            } else {
-                (1u8, 0u64)
-            };
             self.probe_candidates_scratch.push((tier, weight, key));
+        }
+
+        // Backfill missing Level-2 executable assets (icons, publisher, file description) first
+        // so paths dropped under initial queue pressure or bypassed during circuit-breaker
+        // cooldown recover automatically, with foreground `App` rows prioritized first.
+        self.asset_candidates_scratch
+            .sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+
+        let mut probe_queue_full = false;
+        for (_, _, exe_path, cache_key) in self.asset_candidates_scratch.drain(..) {
+            if self.pending_paths.contains(&cache_key) {
+                continue;
+            }
+            let target_key = CircuitBreaker::target_key_for_path(&exe_path);
+            if self.circuit_breaker.is_open(&target_key, now) {
+                continue;
+            }
+            if self
+                .slow_pool
+                .try_enqueue_probe(SlowProbeJob::ProbeExeAsset {
+                    exe_path,
+                    cache_key: Arc::clone(&cache_key),
+                })
+            {
+                self.pending_paths.insert(cache_key);
+            } else {
+                // Bounded slow queue is full; remaining assets and processes retry on later ticks.
+                probe_queue_full = true;
+                break;
+            }
+        }
+
+        if probe_queue_full {
+            return;
         }
 
         // Prioritize foreground `App` processes (descending by private working set) so visible

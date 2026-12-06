@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use loom_types::ExeIconRgba;
 use parking_lot::Mutex;
@@ -84,6 +85,16 @@ impl Drop for DcGuard {
 /// `SHGFI_USEFILEATTRIBUTES` so Windows resolves the generic extension icon from memory
 /// without touching the network share.
 pub(crate) fn extract_icon_rgba(exe_path: &str, memory_only: bool) -> Option<ExeIconRgba> {
+    extract_icon_rgba_with_lock_wait(exe_path, memory_only).0
+}
+
+/// Variant of [`extract_icon_rgba`] that also reports cumulative time spent waiting to acquire
+/// [`SHELL_ICON_LOCK`] so callers can exclude cross-worker mutex contention from per-probe
+/// circuit-breaker latency budgets.
+pub(crate) fn extract_icon_rgba_with_lock_wait(
+    exe_path: &str,
+    memory_only: bool,
+) -> (Option<ExeIconRgba>, Duration) {
     let target_dim = target_icon_dim();
     let wide_path = if memory_only {
         // Extension-only hint (e.g. ".exe") avoids any path resolution against remote shares.
@@ -97,19 +108,24 @@ pub(crate) fn extract_icon_rgba(exe_path: &str, memory_only: bool) -> Option<Exe
         to_wide_null(exe_path)
     };
 
-    let small_icon = fetch_shell_icon(&wide_path, memory_only, true);
+    let mut lock_wait = Duration::ZERO;
+    let small_icon = fetch_shell_icon(&wide_path, memory_only, true, &mut lock_wait);
     if let Some((src_w, src_h, rgba)) = small_icon {
         let target_usize = usize::from(target_dim);
         if src_w == target_usize && src_h == target_usize {
-            return Some(ExeIconRgba {
-                width: target_dim,
-                height: target_dim,
-                rgba: Arc::from(rgba),
-            });
+            return (
+                Some(ExeIconRgba {
+                    width: target_dim,
+                    height: target_dim,
+                    rgba: Arc::from(rgba),
+                }),
+                lock_wait,
+            );
         }
         // Avoid upscaling a smaller small-icon bitmap when a crisp large icon is available.
         if (src_w < target_usize || src_h < target_usize)
-            && let Some((lg_w, lg_h, lg_rgba)) = fetch_shell_icon(&wide_path, memory_only, false)
+            && let Some((lg_w, lg_h, lg_rgba)) =
+                fetch_shell_icon(&wide_path, memory_only, false, &mut lock_wait)
             && lg_w >= target_usize
             && lg_h >= target_usize
         {
@@ -118,41 +134,55 @@ pub(crate) fn extract_icon_rgba(exe_path: &str, memory_only: bool) -> Option<Exe
             } else {
                 resample_rgba_premultiplied(&lg_rgba, lg_w, lg_h, target_usize, target_usize)
             };
-            return Some(ExeIconRgba {
-                width: target_dim,
-                height: target_dim,
-                rgba: Arc::from(final_rgba),
-            });
+            return (
+                Some(ExeIconRgba {
+                    width: target_dim,
+                    height: target_dim,
+                    rgba: Arc::from(final_rgba),
+                }),
+                lock_wait,
+            );
         }
 
         let final_rgba =
             resample_rgba_premultiplied(&rgba, src_w, src_h, target_usize, target_usize);
-        return Some(ExeIconRgba {
-            width: target_dim,
-            height: target_dim,
-            rgba: Arc::from(final_rgba),
-        });
+        return (
+            Some(ExeIconRgba {
+                width: target_dim,
+                height: target_dim,
+                rgba: Arc::from(final_rgba),
+            }),
+            lock_wait,
+        );
     }
 
     // Fallback to large icon if small icon query failed.
-    let (lg_w, lg_h, lg_rgba) = fetch_shell_icon(&wide_path, memory_only, false)?;
+    let Some((lg_w, lg_h, lg_rgba)) =
+        fetch_shell_icon(&wide_path, memory_only, false, &mut lock_wait)
+    else {
+        return (None, lock_wait);
+    };
     let target_usize = usize::from(target_dim);
     let final_rgba = if lg_w == target_usize && lg_h == target_usize {
         lg_rgba
     } else {
         resample_rgba_premultiplied(&lg_rgba, lg_w, lg_h, target_usize, target_usize)
     };
-    Some(ExeIconRgba {
-        width: target_dim,
-        height: target_dim,
-        rgba: Arc::from(final_rgba),
-    })
+    (
+        Some(ExeIconRgba {
+            width: target_dim,
+            height: target_dim,
+            rgba: Arc::from(final_rgba),
+        }),
+        lock_wait,
+    )
 }
 
 fn fetch_shell_icon(
     wide_path: &[u16],
     memory_only: bool,
     small: bool,
+    lock_wait: &mut Duration,
 ) -> Option<(usize, usize, Vec<u8>)> {
     // SAFETY: `SHFILEINFOW` is POD.
     let mut shfi: SHFILEINFOW = unsafe { zeroed() };
@@ -170,7 +200,9 @@ fn fetch_shell_icon(
     };
 
     let res = {
+        let wait_start = Instant::now();
         let _guard = SHELL_ICON_LOCK.lock();
+        *lock_wait = lock_wait.saturating_add(wait_start.elapsed());
         // SAFETY: `wide_path` is null-terminated and `shfi` has valid size.
         unsafe {
             SHGetFileInfoW(
