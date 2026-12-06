@@ -117,6 +117,7 @@ pub(crate) struct MockState {
     pub(crate) listening_ports: Mutex<Vec<ProcessSocketRecord>>,
     pub(crate) probe_proc_calls: AtomicUsize,
     pub(crate) probe_asset_calls: AtomicUsize,
+    pub(crate) first_asset_proc_calls: AtomicUsize,
     pub(crate) probe_asset_slow_calls: AtomicUsize,
     pub(crate) probe_hw_calls: AtomicUsize,
     pub(crate) probe_disk_calls: AtomicUsize,
@@ -171,6 +172,7 @@ impl MockState {
             listening_ports: Mutex::new(Vec::new()),
             probe_proc_calls: AtomicUsize::new(0),
             probe_asset_calls: AtomicUsize::new(0),
+            first_asset_proc_calls: AtomicUsize::new(0),
             probe_asset_slow_calls: AtomicUsize::new(0),
             probe_hw_calls: AtomicUsize::new(0),
             probe_disk_calls: AtomicUsize::new(0),
@@ -450,7 +452,13 @@ impl SlowMetadataProber for MockSlowProber {
     }
 
     fn probe_exe_asset(&self, exe_path: &str) -> Result<ExeStaticAsset, PalError> {
-        self.state.probe_asset_calls.fetch_add(1, Ordering::AcqRel);
+        let prev_assets = self.state.probe_asset_calls.fetch_add(1, Ordering::AcqRel);
+        if prev_assets == 0 {
+            let proc_count = self.state.probe_proc_calls.load(Ordering::Acquire);
+            self.state
+                .first_asset_proc_calls
+                .store(proc_count, Ordering::Release);
+        }
         if let Some(ref prefix) = self.state.exe_asset_slow_prefix
             && exe_path.starts_with(prefix.as_str())
         {

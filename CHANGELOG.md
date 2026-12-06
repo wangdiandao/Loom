@@ -4,6 +4,14 @@ See [versioning and releases](docs/release.md) for the versioning policy and rel
 
 ## Unreleased
 
+### Improved
+
+- Dramatically accelerated startup process icon loading across the engine, Windows PAL, and UI:
+  - Split slow-lane executable asset probes (`ProbeExeAsset`) onto a dedicated higher-priority channel ahead of queued background `ProbeProcess` jobs, eliminating startup head-of-line blocking for visible foreground applications.
+  - Added a direct DPI-matched `PrivateExtractIconsW` fast path for local PE executables, replaced per-call `SHELL_ICON_LOCK` serialization with one-time Shell System Image List warmup, and skipped redundant small-icon queries on high-DPI displays in `loom-pal-windows`.
+  - Added a crash-safe, zlib-compressed bounded disk LRU cache (`%LOCALAPPDATA%\Loom\cache\exe_assets_v1.bin`) validated by `(file_size, mtime)` and display icon DPI so warm restarts resolve previously seen local executable icons and version info in microseconds.
+  - Raised `IconRenderCache::MAX_ICON_UPLOADS_PER_FRAME` from `6` to `16` so a full first-screen viewport lights up within 1–2 frames while preserving scroll frame-time budgeting.
+
 ## 0.1.4 - 2026-12-06
 
 Changes since [v0.1.3](https://github.com/wangdiandao/Loom/releases/tag/v0.1.3).

@@ -12,6 +12,7 @@
 //!   with zero online CRL/OCSP network traffic, and GDI icon bitmaps are released via RAII
 //!   guards to prevent handle leaks.
 
+mod asset_cache;
 mod icon;
 mod pe_arch;
 mod pe_version;
@@ -21,6 +22,7 @@ mod tests;
 mod wts_users;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -46,6 +48,7 @@ use crate::handle::{ensure_debug_privilege_enabled, open_verified_process};
 use crate::perf::cpu::probe_hardware_static_info as probe_win_hardware_static_info;
 use crate::perf::disk::DiskPerformanceProber;
 
+use self::asset_cache::{AssetDiskCache, file_stamp_for_path};
 pub(crate) use self::icon::{
     extract_icon_rgba, extract_icon_rgba_with_lock_wait, generic_exe_icon_rgba,
     resample_rgba_premultiplied,
@@ -119,21 +122,30 @@ pub(crate) fn ensure_com_initialized() {
 ///
 /// Wraps a `300 ms` [`CircuitBreaker`] (`60 s` cooldown), a per-drive `GetDriveTypeW`
 /// cache for network-drive bypass, a local PE architecture/CHPE inspection cache,
+/// a persistent bounded disk LRU cache for local executable icons and version info,
 /// and a binary-SID -> account-name cache.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct WindowsSlowProber {
     circuit_breaker: CircuitBreaker,
     drive_type_cache: RwLock<HashMap<u8, u32>>,
     pub(super) sid_cache: RwLock<HashMap<Vec<u8>, Arc<str>>>,
     wts_user_cache: WtsProcessUserCache,
     pe_arch_cache: RwLock<HashMap<String, Option<PeImageArchInfo>>>,
+    asset_disk_cache: AssetDiskCache,
     disk_prober: DiskPerformanceProber,
 }
 
+impl Default for WindowsSlowProber {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl WindowsSlowProber {
-    /// Creates a new Windows slow-lane prober with default `300 ms` / `60 s` circuit breaker.
+    /// Creates a new Windows slow-lane prober with default `300 ms` / `60 s` circuit breaker
+    /// and persistent local icon cache under `%LOCALAPPDATA%\Loom\cache\exe_assets_v1.bin`.
     pub fn new() -> Self {
-        Self::default()
+        Self::with_circuit_breaker(CircuitBreaker::default())
     }
 
     /// Creates a prober with an explicitly configured [`CircuitBreaker`].
@@ -144,6 +156,24 @@ impl WindowsSlowProber {
             sid_cache: RwLock::new(HashMap::new()),
             wts_user_cache: WtsProcessUserCache::default(),
             pe_arch_cache: RwLock::new(HashMap::new()),
+            asset_disk_cache: AssetDiskCache::open_default(target_icon_dim()),
+            disk_prober: DiskPerformanceProber::new(),
+        }
+    }
+
+    /// Creates a prober with an explicit circuit breaker and disk icon cache path
+    /// (`None` disables disk persistence, ideal for isolated tests).
+    pub fn with_asset_cache_path(
+        circuit_breaker: CircuitBreaker,
+        cache_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            circuit_breaker,
+            drive_type_cache: RwLock::new(HashMap::new()),
+            sid_cache: RwLock::new(HashMap::new()),
+            wts_user_cache: WtsProcessUserCache::default(),
+            pe_arch_cache: RwLock::new(HashMap::new()),
+            asset_disk_cache: AssetDiskCache::open_at(cache_path, target_icon_dim()),
             disk_prober: DiskPerformanceProber::new(),
         }
     }
@@ -487,6 +517,14 @@ impl SlowMetadataProber for WindowsSlowProber {
         }
 
         let start = Instant::now();
+        let file_stamp = file_stamp_for_path(trimmed);
+        if let Some(stamp) = file_stamp
+            && let Some(cached) = self.asset_disk_cache.lookup(trimmed, stamp)
+        {
+            self.circuit_breaker.record_success(&target);
+            return Ok(cached);
+        }
+
         ensure_com_initialized();
 
         let (publisher, file_description) = read_pe_version_info(trimmed);
@@ -508,13 +546,18 @@ impl SlowMetadataProber for WindowsSlowProber {
             self.circuit_breaker.record_success(&target);
         }
 
-        Ok(ExeStaticAsset {
+        let asset = ExeStaticAsset {
             normalized_path,
             publisher,
             file_description,
             icon,
             is_network_path: false,
-        })
+        };
+        if let Some(stamp) = file_stamp {
+            self.asset_disk_cache.insert(trimmed, stamp, &asset);
+        }
+
+        Ok(asset)
     }
 
     fn probe_hardware_static_info(&self) -> Result<HardwareStaticInfo, PalError> {

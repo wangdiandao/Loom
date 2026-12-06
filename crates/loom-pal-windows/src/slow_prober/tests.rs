@@ -692,3 +692,131 @@ fn slow_prober_supplies_generic_icon_and_localized_asset_for_kernel_processes() 
     assert!(sys_asset.file_description.is_none());
     assert!(sys_asset.icon.is_some());
 }
+
+#[test]
+fn private_extract_icons_extracts_local_exe_at_target_dim_and_none_for_missing() {
+    use super::icon::{fetch_private_extract_icon, is_pe_icon_container};
+
+    assert!(is_pe_icon_container(r"C:\Windows\explorer.exe"));
+    assert!(is_pe_icon_container(r"C:\Windows\System32\shell32.DLL"));
+    assert!(!is_pe_icon_container(r"C:\Users\Test\Desktop\App.lnk"));
+    assert!(!is_pe_icon_container(".exe"));
+
+    let dim = target_icon_dim();
+    for path in [
+        r"C:\Windows\explorer.exe",
+        r"C:\Windows\System32\notepad.exe",
+    ] {
+        let wide = to_wide_null(path);
+        let (w, h, rgba) = fetch_private_extract_icon(&wide, dim).unwrap_or_else(|| {
+            panic!("PrivateExtractIconsW should extract icon for {path} at dim={dim}")
+        });
+        assert_eq!(w, usize::from(dim));
+        assert_eq!(h, usize::from(dim));
+        assert_eq!(rgba.len(), w * h * 4);
+        assert!(
+            rgba.iter().any(|&b| b != 0),
+            "expected non-empty RGBA pixels for {path}"
+        );
+    }
+
+    let missing = to_wide_null(r"C:\Windows\System32\__loom_missing_private_icon__.exe");
+    assert!(fetch_private_extract_icon(&missing, dim).is_none());
+}
+
+#[test]
+fn asset_disk_cache_round_trips_validates_stamp_dpi_corruption_and_lru() {
+    use super::asset_cache::{AssetDiskCache, FileStamp, MAX_DISK_CACHE_ENTRIES};
+    use loom_types::{ExeIconRgba, ExeStaticAsset};
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("loom-asset-cache-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let cache_path = tmp_dir.join("exe_assets_v1.bin");
+
+    let icon_dim = 20u16;
+    let mk_asset = |path: &str, seed: u8| ExeStaticAsset {
+        normalized_path: std::sync::Arc::from(path),
+        publisher: Some(std::sync::Arc::from("Loom Test Publisher")),
+        file_description: Some(std::sync::Arc::from("Loom Test App")),
+        icon: Some(ExeIconRgba {
+            width: icon_dim,
+            height: icon_dim,
+            rgba: std::sync::Arc::from(vec![
+                seed;
+                usize::from(icon_dim) * usize::from(icon_dim) * 4
+            ]),
+        }),
+        is_network_path: false,
+    };
+
+    let stamp_a = FileStamp {
+        file_size: 42_000,
+        mtime_secs: 1_700_000_000,
+        mtime_nanos: 123_456_789,
+    };
+    let stamp_a_changed = FileStamp {
+        file_size: 42_001,
+        ..stamp_a
+    };
+
+    // 1. Insert and persist on drop.
+    {
+        let cache = AssetDiskCache::open_at(Some(cache_path.clone()), icon_dim);
+        cache.insert(
+            r"C:\Apps\Demo.exe",
+            stamp_a,
+            &mk_asset(r"C:\Apps\Demo.exe", 0xAB),
+        );
+        assert_eq!(cache.len(), 1);
+    }
+    assert!(
+        cache_path.exists(),
+        "cache file should be persisted on drop"
+    );
+
+    // 2. Reopen at matching DPI: case-insensitive hit for matching stamp, miss for changed stamp.
+    {
+        let reopened = AssetDiskCache::open_at(Some(cache_path.clone()), icon_dim);
+        let hit = reopened
+            .lookup(r"c:/apps/demo.exe", stamp_a)
+            .expect("persisted asset should hit after reopen");
+        assert_eq!(hit.publisher.as_deref(), Some("Loom Test Publisher"));
+        assert_eq!(hit.file_description.as_deref(), Some("Loom Test App"));
+        assert_eq!(hit.icon.as_ref().map(|i| i.width), Some(icon_dim));
+        assert!(
+            reopened
+                .lookup(r"C:\Apps\Demo.exe", stamp_a_changed)
+                .is_none()
+        );
+    }
+
+    // 3. Reopen at a different DPI: stale-DPI cache is cleanly discarded.
+    {
+        let wrong_dpi = AssetDiskCache::open_at(Some(cache_path.clone()), 24);
+        assert_eq!(wrong_dpi.len(), 0);
+    }
+
+    // 4. Corrupted cache file recovers cleanly without panicking.
+    std::fs::write(&cache_path, b"not-valid-zlib-data").expect("write corrupted cache");
+    {
+        let recovered = AssetDiskCache::open_at(Some(cache_path.clone()), icon_dim);
+        assert_eq!(recovered.len(), 0);
+    }
+
+    // 5. LRU cap enforcement.
+    {
+        let bounded = AssetDiskCache::open_at(None, icon_dim);
+        for i in 0..(MAX_DISK_CACHE_ENTRIES + 10) {
+            let p = format!(r"C:\Apps\App{i}.exe");
+            bounded.insert(&p, stamp_a, &mk_asset(&p, (i % 251) as u8 + 1));
+        }
+        assert_eq!(bounded.len(), MAX_DISK_CACHE_ENTRIES);
+        // Oldest entries were evicted; newest entries remain.
+        assert!(bounded.lookup(r"C:\Apps\App0.exe", stamp_a).is_none());
+        let newest = format!(r"C:\Apps\App{}.exe", MAX_DISK_CACHE_ENTRIES + 9);
+        assert!(bounded.lookup(&newest, stamp_a).is_some());
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
