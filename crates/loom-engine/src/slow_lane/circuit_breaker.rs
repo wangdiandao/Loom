@@ -69,6 +69,21 @@ impl CircuitBreaker {
         }
     }
 
+    /// Mirrors an already-open PAL circuit breaker for `target` without extending an
+    /// existing local cooldown window when draining queued `PalError::CircuitOpen` rejections.
+    pub fn note_remote_open(&mut self, target: &str, retry_after: Duration, now: Instant) {
+        if let Some(&existing) = self.tripped.get(target)
+            && existing > now
+        {
+            return;
+        }
+        let bounded = retry_after.min(self.cooldown);
+        if bounded.is_zero() {
+            return;
+        }
+        self.tripped.insert(target.to_owned(), now + bounded);
+    }
+
     /// Derives a coarse volume/share target key from an executable path so one
     /// stalled drive or UNC share trips the breaker for all binaries on that volume.
     pub fn target_key_for_path(path: &str) -> String {

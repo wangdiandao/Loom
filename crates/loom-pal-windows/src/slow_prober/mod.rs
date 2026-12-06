@@ -45,7 +45,9 @@ use crate::handle::{ensure_debug_privilege_enabled, open_verified_process};
 use crate::perf::cpu::probe_hardware_static_info as probe_win_hardware_static_info;
 use crate::perf::disk::DiskPerformanceProber;
 
-pub(crate) use self::icon::{extract_icon_rgba, resample_rgba_premultiplied};
+pub(crate) use self::icon::{
+    extract_icon_rgba, extract_icon_rgba_with_lock_wait, resample_rgba_premultiplied,
+};
 use self::pe_arch::{PeImageArchInfo, inspect_pe_arch_from_path};
 pub(crate) use self::pe_version::{read_pe_version_info, read_pe_version_info_full};
 use self::process_meta::{
@@ -311,9 +313,9 @@ impl SlowMetadataProber for WindowsSlowProber {
         ensure_com_initialized();
 
         let (publisher, file_description) = read_pe_version_info(trimmed);
-        let icon = extract_icon_rgba(trimmed, false);
+        let (icon, lock_wait) = extract_icon_rgba_with_lock_wait(trimmed, false);
 
-        let elapsed = start.elapsed();
+        let elapsed = start.elapsed().saturating_sub(lock_wait);
         if self
             .circuit_breaker
             .record_failure_or_timeout(&target, elapsed)

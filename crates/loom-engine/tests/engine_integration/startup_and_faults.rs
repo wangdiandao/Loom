@@ -580,3 +580,139 @@ fn startup_tick0_defers_per_process_gpu_and_prioritizes_app_slow_probes() {
 
     coord.shutdown();
 }
+
+#[test]
+fn slow_lane_backfills_exe_assets_even_when_initial_probe_queue_is_saturated() {
+    // 64 distinct executables against a tiny 16-slot slow probe queue guarantees that
+    // `ProbeProcess` jobs saturate the queue on early ticks and `ProbeExeAsset` enqueues
+    // from `apply_slow_result` hit a full channel. Subsequent ticks must automatically
+    // backfill every missing Level-2 asset (icon + publisher).
+    let procs: Vec<MockProcSpec> = (1..=64u32)
+        .map(|i| {
+            let mut p = MockProcSpec::new(
+                2_000 + i,
+                10_000 + u64::from(i),
+                0,
+                &format!("distinct_{i}.exe"),
+            );
+            p.category = if i <= 8 {
+                ProcessCategory::App
+            } else {
+                ProcessCategory::Background
+            };
+            p.exe_path = Some(format!(r"C:\Apps\distinct_{i}.exe"));
+            p.private_mem_bytes = u64::from(16 + i) * 1024 * 1024;
+            p
+        })
+        .collect();
+
+    let state = MockState::new(procs);
+    let backend = MockBackend::from_state(Arc::clone(&state));
+    let settings = AppSettings {
+        refresh_speed: RefreshSpeed::Paused,
+        ..AppSettings::default()
+    };
+    let config = EngineConfig {
+        slow_workers: 2,
+        slow_queue_capacity: 16,
+        cold_meta_coalesce_window: Duration::ZERO,
+        ..EngineConfig::default()
+    };
+    let coord = EngineCoordinator::with_config(backend, settings, config).unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            let snap = coord.snapshot();
+            let populated = snap
+                .processes
+                .rows
+                .iter()
+                .filter(|r| {
+                    r.kind == ProcessRowKind::Process
+                        && r.publisher.as_deref() == Some("Mock Publisher")
+                        && r.icon.is_some()
+                })
+                .count();
+            if populated < 64 {
+                let _ = coord.send_command(EngineCommand::ForceRefresh);
+                false
+            } else {
+                true
+            }
+        }),
+        "all 64 distinct processes must recover their icons and publishers even under queue saturation"
+    );
+
+    assert_eq!(state.probe_asset_calls.load(Ordering::Acquire), 64);
+    coord.shutdown();
+}
+
+#[test]
+fn slow_lane_recovers_bypassed_exe_assets_after_circuit_breaker_cooldown() {
+    let mut slow_trigger = MockProcSpec::new(3_000, 30_000, 0, "slow_0.exe");
+    slow_trigger.category = ProcessCategory::App;
+    slow_trigger.exe_path = Some(r"Z:\slow_0.exe".to_owned());
+    slow_trigger.private_mem_bytes = 256 * 1024 * 1024;
+
+    let mut procs = vec![slow_trigger];
+    for i in 1..=5u32 {
+        let mut p = MockProcSpec::new(
+            3_000 + i,
+            30_000 + u64::from(i),
+            0,
+            &format!("fast_{i}.exe"),
+        );
+        p.category = ProcessCategory::Background;
+        p.exe_path = Some(format!(r"Z:\fast_{i}.exe"));
+        p.private_mem_bytes = 16 * 1024 * 1024;
+        procs.push(p);
+    }
+
+    let mut state = Arc::try_unwrap(MockState::new(procs)).ok().unwrap();
+    // Only `Z:\slow_0.exe` sleeps past the 40ms breaker timeout, tripping `Z:` for 120ms.
+    state.exe_asset_slow_prefix = Some(r"Z:\slow_0.exe".to_owned());
+    state.exe_asset_sleep = Duration::from_millis(65);
+    let state = Arc::new(state);
+
+    let backend = MockBackend::from_state(Arc::clone(&state));
+    let settings = AppSettings {
+        refresh_speed: RefreshSpeed::Paused,
+        ..AppSettings::default()
+    };
+    let config = EngineConfig {
+        slow_workers: 1,
+        slow_probe_timeout: Duration::from_millis(40),
+        slow_circuit_cooldown: Duration::from_millis(120),
+        cold_meta_coalesce_window: Duration::ZERO,
+        ..EngineConfig::default()
+    };
+    let coord = EngineCoordinator::with_config(backend, settings, config).unwrap();
+
+    // After the 120ms circuit-breaker cooldown elapses, subsequent ticks must automatically
+    // backfill all 5 `Z:\fast_1..5.exe` assets that were bypassed while `Z:` was open.
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            let snap = coord.snapshot();
+            let populated = snap
+                .processes
+                .rows
+                .iter()
+                .filter(|r| {
+                    r.kind == ProcessRowKind::Process
+                        && r.publisher.as_deref() == Some("Mock Publisher")
+                        && r.icon.is_some()
+                })
+                .count();
+            if populated < 6 {
+                let _ = coord.send_command(EngineCommand::ForceRefresh);
+                false
+            } else {
+                true
+            }
+        }),
+        "all Z: executables bypassed during circuit-breaker cooldown must backfill after cooldown expires"
+    );
+
+    assert_eq!(state.probe_asset_calls.load(Ordering::Acquire), 6);
+    coord.shutdown();
+}
