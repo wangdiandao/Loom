@@ -4,9 +4,20 @@ See [versioning and releases](docs/release.md) for the versioning policy and rel
 
 ## Unreleased
 
+## 0.1.4 - 2026-12-06
+
+Changes since [v0.1.3](https://github.com/wangdiandao/Loom/releases/tag/v0.1.3).
+
 ### Improved
 
 - Added Windows-native fallback icons (in-memory generic `.exe` icon via `SHGetFileInfoW`) and OS-locale display names (`系统空闲进程` / `内存压缩` on Simplified Chinese Windows, `系統閒置處理程序` / `記憶體壓縮` on Traditional Chinese Windows) for Windows kernel/minimal pseudo-processes (`System Idle Process`, `Memory Compression`, `System`, `Registry`) and inaccessible elevated processes inside `loom-pal-windows`.
+- Bounded `WindowsServiceManager::list_services` indirect display-name string resolution to an end-to-end time and per-call cap so service enumeration stays responsive under heavy system load.
+
+### Contributors
+
+- [@wangdiandao](https://github.com/wangdiandao)
+
+**Full Changelog** [`v0.1.3...v0.1.4`](https://github.com/wangdiandao/Loom/compare/v0.1.3...v0.1.4)
 
 ## 0.1.3 - 2026-12-06
 
