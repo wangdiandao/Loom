@@ -583,3 +583,112 @@ fn extract_icon_ex_fallback_returns_rgba_for_local_exe_and_none_for_missing() {
     assert!(fetch_extract_icon_ex(&missing, true).is_none());
     assert!(fetch_extract_icon_ex(&missing, false).is_none());
 }
+
+#[test]
+fn kernel_process_classification_and_localization_match_windows_conventions() {
+    assert_eq!(
+        classify_kernel_process(0, None),
+        Some(KernelProcessKind::SystemIdle)
+    );
+    assert_eq!(
+        classify_kernel_process(4, None),
+        Some(KernelProcessKind::System)
+    );
+    assert_eq!(
+        classify_kernel_process(256, Some("Memory Compression")),
+        Some(KernelProcessKind::MemoryCompression)
+    );
+    assert_eq!(
+        classify_kernel_process(256, Some("MemCompression")),
+        Some(KernelProcessKind::MemoryCompression)
+    );
+    assert_eq!(
+        classify_kernel_process(128, Some("Registry")),
+        Some(KernelProcessKind::OtherKernel)
+    );
+    assert_eq!(classify_kernel_process(1234, Some("notepad.exe")), None);
+
+    // Simplified Chinese (zh-CN = 0x0804, zh-SG = 0x1004)
+    assert_eq!(
+        localized_kernel_process_name_for_lang(KernelProcessKind::SystemIdle, 0x0804),
+        Some("系统空闲进程")
+    );
+    assert_eq!(
+        localized_kernel_process_name_for_lang(KernelProcessKind::MemoryCompression, 0x0804),
+        Some("内存压缩")
+    );
+    assert_eq!(
+        localized_kernel_process_name_for_lang(KernelProcessKind::System, 0x0804),
+        None
+    );
+
+    // Traditional Chinese (zh-TW = 0x0404, zh-HK = 0x0C04)
+    assert_eq!(
+        localized_kernel_process_name_for_lang(KernelProcessKind::SystemIdle, 0x0404),
+        Some("系統閒置處理程序")
+    );
+    assert_eq!(
+        localized_kernel_process_name_for_lang(KernelProcessKind::MemoryCompression, 0x0C04),
+        Some("記憶體壓縮")
+    );
+
+    // English / non-Chinese (en-US = 0x0409)
+    assert_eq!(
+        localized_kernel_process_name_for_lang(KernelProcessKind::SystemIdle, 0x0409),
+        Some("System Idle Process")
+    );
+    assert_eq!(
+        localized_kernel_process_name_for_lang(KernelProcessKind::MemoryCompression, 0x0409),
+        Some("Memory Compression")
+    );
+}
+
+#[test]
+fn slow_prober_supplies_generic_icon_and_localized_asset_for_kernel_processes() {
+    let prober = WindowsSlowProber::new();
+
+    let idle_meta = prober
+        .probe_process(ProcessKey::new(0, 0))
+        .expect("PID 0 System Idle Process should resolve synthetic kernel metadata");
+    assert_eq!(idle_meta.user_name.as_deref(), Some("SYSTEM"));
+    assert!(idle_meta.exe_path.is_none());
+    let idle_asset = idle_meta
+        .asset
+        .as_ref()
+        .expect("PID 0 should carry a synthetic ExeStaticAsset");
+    assert!(
+        idle_asset
+            .file_description
+            .as_deref()
+            .is_some_and(|d| !d.is_empty()),
+        "PID 0 should expose a localized display name"
+    );
+    let idle_icon = idle_asset
+        .icon
+        .as_ref()
+        .expect("PID 0 should carry the cached Windows generic .exe icon");
+    assert!(idle_icon.width > 0 && idle_icon.height > 0);
+    assert!(idle_icon.rgba.iter().any(|&b| b != 0));
+
+    let mut sampler = crate::WindowsFastSampler::new();
+    let mut scratch = loom_pal_api::ProcessSampleScratch::<()>::default();
+    loom_pal_api::FastSystemSampler::sample_processes(&mut sampler, &mut scratch)
+        .expect("sample_processes should enumerate PID 4 System");
+    let sys_key = scratch
+        .samples
+        .iter()
+        .find(|s| s.key.pid == 4)
+        .map(|s| s.key)
+        .unwrap_or_else(|| ProcessKey::new(4, 0));
+
+    let sys_meta = prober
+        .probe_process(sys_key)
+        .expect("PID 4 System should resolve synthetic kernel metadata");
+    assert!(sys_meta.exe_path.is_none());
+    let sys_asset = sys_meta
+        .asset
+        .as_ref()
+        .expect("PID 4 System should carry a synthetic ExeStaticAsset");
+    assert!(sys_asset.file_description.is_none());
+    assert!(sys_asset.icon.is_some());
+}
