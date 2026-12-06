@@ -42,12 +42,13 @@ const RESTART_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Poll interval while waiting for a stopping service during restart.
 const RESTART_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Soft wall-clock budget for `SHLoadIndirectString` resolution during a single
-/// `list_services` call so both cold and warm enumerations stay well below `50 ms`.
-const INDIRECT_STRING_CALL_BUDGET: Duration = Duration::from_millis(10);
+/// Soft end-to-end wall-clock budget (measured from `list_services` entry) for progressive
+/// `SHLoadIndirectString` resolution during a single call so both cold and warm enumerations
+/// stay well below `50 ms` even under shared-host I/O contention.
+const INDIRECT_STRING_CALL_BUDGET: Duration = Duration::from_millis(8);
 
 /// Maximum number of indirect resource strings resolved per `list_services` call.
-const MAX_INDIRECT_RESOLVES_PER_CALL: usize = 16;
+const MAX_INDIRECT_RESOLVES_PER_CALL: usize = 8;
 
 /// RAII owner of a Win32 `SC_HANDLE` closing via `CloseServiceHandle` on drop.
 struct ScHandle(SC_HANDLE);
@@ -150,6 +151,7 @@ impl WindowsServiceManager {
 
 impl ServiceManager for WindowsServiceManager {
     fn list_services(&self) -> Result<Vec<ServiceRecord>, PalError> {
+        let call_start = Instant::now();
         let scm = open_scm(SC_MANAGER_ENUMERATE_SERVICE)?;
         let raw_buf = enumerate_win32_services(&scm)?;
 
@@ -158,8 +160,10 @@ impl ServiceManager for WindowsServiceManager {
         }
 
         // Open `HKLM\SYSTEM\CurrentControlSet\Services` once for fast relative subkey reads.
+        // Anchor the indirect-string budget to `call_start` so slow SCM enumeration skips
+        // extra DLL resource loads on that tick instead of compounding tail latency.
         let services_root = open_services_registry_root();
-        let indirect_deadline = Instant::now() + INDIRECT_STRING_CALL_BUDGET;
+        let indirect_deadline = call_start + INDIRECT_STRING_CALL_BUDGET;
         let mut indirect_remaining = MAX_INDIRECT_RESOLVES_PER_CALL;
 
         let mut records = Vec::with_capacity(raw_buf.records_count);
