@@ -4,6 +4,10 @@ See [versioning and releases](docs/release.md) for the versioning policy and rel
 
 ## Unreleased
 
+### Improved
+
+- Added Windows-native fallback icons (in-memory generic `.exe` icon via `SHGetFileInfoW`) and OS-locale display names (`系统空闲进程` / `内存压缩` on Simplified Chinese Windows, `系統閒置處理程序` / `記憶體壓縮` on Traditional Chinese Windows) for Windows kernel/minimal pseudo-processes (`System Idle Process`, `Memory Compression`, `System`, `Registry`) and inaccessible elevated processes inside `loom-pal-windows`.
+
 ## 0.1.3 - 2026-12-06
 
 Changes since [v0.1.2](https://github.com/wangdiandao/Loom/releases/tag/v0.1.2).

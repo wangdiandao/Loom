@@ -32,6 +32,7 @@ use loom_types::{
 };
 use parking_lot::RwLock;
 use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
+use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
@@ -46,7 +47,8 @@ use crate::perf::cpu::probe_hardware_static_info as probe_win_hardware_static_in
 use crate::perf::disk::DiskPerformanceProber;
 
 pub(crate) use self::icon::{
-    extract_icon_rgba, extract_icon_rgba_with_lock_wait, resample_rgba_premultiplied,
+    extract_icon_rgba, extract_icon_rgba_with_lock_wait, generic_exe_icon_rgba,
+    resample_rgba_premultiplied,
 };
 use self::pe_arch::{PeImageArchInfo, inspect_pe_arch_from_path};
 pub(crate) use self::pe_version::{read_pe_version_info, read_pe_version_info_full};
@@ -222,9 +224,141 @@ impl WindowsSlowProber {
     }
 }
 
+/// Well-known Windows kernel / minimal pseudo-processes that have no on-disk `.exe` image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum KernelProcessKind {
+    SystemIdle,
+    System,
+    MemoryCompression,
+    OtherKernel,
+}
+
+/// Classifies a Windows process as a well-known kernel/minimal pseudo-process by PID or WTS name.
+pub(super) fn classify_kernel_process(
+    pid: u32,
+    process_name: Option<&str>,
+) -> Option<KernelProcessKind> {
+    if pid == 0 {
+        return Some(KernelProcessKind::SystemIdle);
+    }
+    if pid == 4 {
+        return Some(KernelProcessKind::System);
+    }
+    let name = process_name?.trim();
+    if name.eq_ignore_ascii_case("System") {
+        Some(KernelProcessKind::System)
+    } else if name.eq_ignore_ascii_case("Memory Compression")
+        || name.eq_ignore_ascii_case("MemCompression")
+    {
+        Some(KernelProcessKind::MemoryCompression)
+    } else if name.eq_ignore_ascii_case("Registry")
+        || name.eq_ignore_ascii_case("Secure System")
+        || name.eq_ignore_ascii_case("vmmem")
+    {
+        Some(KernelProcessKind::OtherKernel)
+    } else {
+        None
+    }
+}
+
+/// Returns the Windows-localized display description for a kernel pseudo-process given a Win32
+/// `LANGID` (from `GetUserDefaultUILanguage`), matching Windows Task Manager conventions.
+pub(super) fn localized_kernel_process_name_for_lang(
+    kind: KernelProcessKind,
+    lang_id: u16,
+) -> Option<&'static str> {
+    // Win32 primary language ID occupies the low 10 bits; sublanguage occupies bits 10..16.
+    const LANG_CHINESE: u16 = 0x04;
+    const SUBLANG_CHINESE_TRADITIONAL: u16 = 0x01;
+    const SUBLANG_CHINESE_HONGKONG: u16 = 0x03;
+    const SUBLANG_CHINESE_MACAU: u16 = 0x05;
+
+    let primary = lang_id & 0x03FF;
+    let sublang = lang_id >> 10;
+    let is_chinese = primary == LANG_CHINESE;
+    let is_traditional_zh = is_chinese
+        && matches!(
+            sublang,
+            SUBLANG_CHINESE_TRADITIONAL | SUBLANG_CHINESE_HONGKONG | SUBLANG_CHINESE_MACAU
+        );
+
+    match kind {
+        KernelProcessKind::SystemIdle => Some(if is_traditional_zh {
+            "系統閒置處理程序"
+        } else if is_chinese {
+            "系统空闲进程"
+        } else {
+            "System Idle Process"
+        }),
+        KernelProcessKind::MemoryCompression => Some(if is_traditional_zh {
+            "記憶體壓縮"
+        } else if is_chinese {
+            "内存压缩"
+        } else {
+            "Memory Compression"
+        }),
+        KernelProcessKind::System | KernelProcessKind::OtherKernel => None,
+    }
+}
+
+#[inline]
+fn windows_ui_lang_id() -> u16 {
+    // SAFETY: `GetUserDefaultUILanguage` is a pure read-only Win32 query returning a `LANGID`.
+    unsafe { GetUserDefaultUILanguage() }
+}
+
+/// Builds a synthetic [`ExeStaticAsset`] for a Windows kernel pseudo-process carrying its
+/// localized display name (when applicable) and the cached Windows generic `.exe` icon.
+fn kernel_process_asset(kind: KernelProcessKind) -> Arc<ExeStaticAsset> {
+    let normalized_path: Arc<str> = match kind {
+        KernelProcessKind::SystemIdle => Arc::from("<windows-kernel:system-idle>"),
+        KernelProcessKind::MemoryCompression => Arc::from("<windows-kernel:memory-compression>"),
+        KernelProcessKind::System | KernelProcessKind::OtherKernel => {
+            Arc::from("<windows-fallback:generic-exe>")
+        }
+    };
+    let file_description =
+        localized_kernel_process_name_for_lang(kind, windows_ui_lang_id()).map(Arc::<str>::from);
+    Arc::new(ExeStaticAsset {
+        normalized_path,
+        publisher: None,
+        file_description,
+        icon: generic_exe_icon_rgba(),
+        is_network_path: false,
+    })
+}
+
+/// Builds a shared fallback [`ExeStaticAsset`] carrying the Windows generic `.exe` icon for
+/// processes whose executable path cannot be queried (e.g., elevated/PPL processes when running
+/// non-elevated).
+fn generic_fallback_asset() -> Arc<ExeStaticAsset> {
+    Arc::new(ExeStaticAsset {
+        normalized_path: Arc::from("<windows-fallback:generic-exe>"),
+        publisher: None,
+        file_description: None,
+        icon: generic_exe_icon_rgba(),
+        is_network_path: false,
+    })
+}
+
 impl SlowMetadataProber for WindowsSlowProber {
     fn probe_process(&self, key: ProcessKey) -> Result<ProcessColdMeta, PalError> {
         ensure_debug_privilege_enabled();
+
+        if key.pid == 0 {
+            return Ok(ProcessColdMeta {
+                key,
+                exe_path: None,
+                command_line: None,
+                user_name: Some(Arc::from("SYSTEM")),
+                arch: ProcessArch::Unknown,
+                uac_virtualization: UacVirtualization::Unknown,
+                efficiency_mode: false,
+                is_elevated: true,
+                app_group_id: None,
+                asset: Some(kernel_process_asset(KernelProcessKind::SystemIdle)),
+            });
+        }
 
         match open_verified_process(key, PROCESS_QUERY_LIMITED_INFORMATION) {
             Ok(handle) => {
@@ -243,11 +377,30 @@ impl SlowMetadataProber for WindowsSlowProber {
                 // `csrss.exe`), `PROCESS_QUERY_LIMITED_INFORMATION` succeeds when elevated while
                 // `OpenProcessToken(TOKEN_QUERY)` is denied. Fall back to the cached WTS owner
                 // SID while `handle` is still open (guaranteeing `key.pid` has not been recycled).
-                if user_name.is_none() {
-                    user_name =
-                        self.wts_user_cache
-                            .lookup(key, &self.sid_cache, &self.circuit_breaker);
+                let mut wts_entry = None;
+                if user_name.is_none() || exe_path.is_none() {
+                    wts_entry = self.wts_user_cache.lookup_entry(
+                        key,
+                        &self.sid_cache,
+                        &self.circuit_breaker,
+                    );
+                    if user_name.is_none() {
+                        user_name = wts_entry.as_ref().and_then(|e| e.user_name.clone());
+                    }
                 }
+
+                let asset = if exe_path.is_none() {
+                    let kind = classify_kernel_process(
+                        key.pid,
+                        wts_entry.as_ref().and_then(|e| e.process_name.as_deref()),
+                    );
+                    Some(match kind {
+                        Some(k) => kernel_process_asset(k),
+                        None => generic_fallback_asset(),
+                    })
+                } else {
+                    None
+                };
 
                 Ok(ProcessColdMeta {
                     key,
@@ -259,17 +412,41 @@ impl SlowMetadataProber for WindowsSlowProber {
                     efficiency_mode,
                     is_elevated,
                     app_group_id,
-                    asset: None,
+                    asset,
                 })
             }
-            Err(PalError::ElevationRequired) if key.pid != 0 => {
-                // For kernel / ultra-protected processes (e.g. `System` PID 4, `Registry`,
-                // `MemCompression`) where even `PROCESS_QUERY_LIMITED_INFORMATION` is denied,
-                // report the owning account when WTS exposes its SID (elevated sessions).
-                let Some(user_name) =
+            Err(PalError::ElevationRequired) => {
+                // For kernel / minimal processes (`System` PID 4, `Memory Compression`, `Registry`,
+                // `Secure System`) or elevated/PPL processes when running non-elevated, consult
+                // the cached WTS snapshot for owning account + image name and supply a localized
+                // kernel display name and Windows generic `.exe` icon.
+                let wts_entry =
                     self.wts_user_cache
-                        .lookup(key, &self.sid_cache, &self.circuit_breaker)
-                else {
+                        .lookup_entry(key, &self.sid_cache, &self.circuit_breaker);
+                let kernel_kind = classify_kernel_process(
+                    key.pid,
+                    wts_entry.as_ref().and_then(|e| e.process_name.as_deref()),
+                );
+
+                if let Some(kind) = kernel_kind {
+                    let user_name = wts_entry
+                        .and_then(|e| e.user_name)
+                        .or_else(|| Some(Arc::from("SYSTEM")));
+                    return Ok(ProcessColdMeta {
+                        key,
+                        exe_path: None,
+                        command_line: None,
+                        user_name,
+                        arch: ProcessArch::Unknown,
+                        uac_virtualization: UacVirtualization::Unknown,
+                        efficiency_mode: false,
+                        is_elevated: true,
+                        app_group_id: None,
+                        asset: Some(kernel_process_asset(kind)),
+                    });
+                }
+
+                let Some(entry) = wts_entry else {
                     return Err(PalError::ElevationRequired);
                 };
 
@@ -277,13 +454,13 @@ impl SlowMetadataProber for WindowsSlowProber {
                     key,
                     exe_path: None,
                     command_line: None,
-                    user_name: Some(user_name),
+                    user_name: entry.user_name,
                     arch: ProcessArch::Unknown,
                     uac_virtualization: UacVirtualization::Unknown,
                     efficiency_mode: false,
                     is_elevated: false,
                     app_group_id: None,
-                    asset: None,
+                    asset: Some(generic_fallback_asset()),
                 })
             }
             Err(err) => Err(err),
@@ -314,6 +491,7 @@ impl SlowMetadataProber for WindowsSlowProber {
 
         let (publisher, file_description) = read_pe_version_info(trimmed);
         let (icon, lock_wait) = extract_icon_rgba_with_lock_wait(trimmed, false);
+        let icon = icon.or_else(generic_exe_icon_rgba);
 
         let elapsed = start.elapsed().saturating_sub(lock_wait);
         if self

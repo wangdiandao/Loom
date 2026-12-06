@@ -4,7 +4,7 @@
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use loom_types::ExeIconRgba;
@@ -22,7 +22,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICO
 
 use crate::handle::to_wide_null;
 
-use super::target_icon_dim;
+use super::{ensure_com_initialized, target_icon_dim};
 
 /// Process-global lock serializing `SHGetFileInfoW` calls across slow-lane worker threads.
 ///
@@ -73,6 +73,22 @@ impl Drop for DcGuard {
             }
         }
     }
+}
+
+/// Returns the cached Windows generic `.exe` icon extracted purely from Shell's in-memory
+/// System Image List (`SHGFI_USEFILEATTRIBUTES` on `".exe"`, zero disk or network I/O).
+///
+/// Used as the Windows fallback icon for kernel/pseudo processes (`System Idle Process`,
+/// `System`, `Memory Compression`, `Registry`), inaccessible elevated processes when running
+/// non-elevated, or executables whose file-specific icon lookup returns `None`.
+pub(crate) fn generic_exe_icon_rgba() -> Option<ExeIconRgba> {
+    static GENERIC_EXE_ICON: OnceLock<Option<ExeIconRgba>> = OnceLock::new();
+    GENERIC_EXE_ICON
+        .get_or_init(|| {
+            ensure_com_initialized();
+            extract_icon_rgba(".exe", true)
+        })
+        .clone()
 }
 
 /// Extracts an executable icon via `SHGetFileInfoW` matched to [`target_icon_dim()`].

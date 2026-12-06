@@ -49,21 +49,30 @@ impl Drop for WtsMemGuard {
     }
 }
 
+/// Cached per-PID metadata harvested from `WTSEnumerateProcessesW`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct WtsProcessEntry {
+    /// Resolved owning account name (`DOMAIN\User` or `User`), when visible to the caller.
+    pub(super) user_name: Option<Arc<str>>,
+    /// Process image name reported by `WTS_PROCESS_INFOW::pProcessName` (e.g. `Memory Compression`).
+    pub(super) process_name: Option<Arc<str>>,
+}
+
 /// Result of consulting [`WtsCacheState`] before issuing a Win32 WTS enumeration call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum CacheLookup {
     /// Answer is conclusive without refreshing WTS.
-    Resolved(Option<Arc<str>>),
+    Resolved(Option<WtsProcessEntry>),
     /// Cache is empty, expired, or predates the target process and may be refreshed.
     NeedsRefresh,
 }
 
-/// Pure in-memory snapshot state of PID -> owning account name from `WTSEnumerateProcessesW`.
+/// Pure in-memory snapshot state of PID -> WTS metadata from `WTSEnumerateProcessesW`.
 #[derive(Debug, Default)]
 pub(super) struct WtsCacheState {
     refreshed_at: Option<Instant>,
     snapshot_start_100ns: u64,
-    pid_to_user: HashMap<u32, Arc<str>>,
+    pid_to_entry: HashMap<u32, WtsProcessEntry>,
 }
 
 impl WtsCacheState {
@@ -78,29 +87,29 @@ impl WtsCacheState {
         }
         if key.create_time_100ns > self.snapshot_start_100ns {
             // The process was created after our last WTS snapshot: never return a potentially
-            // recycled PID's user from the older snapshot.
+            // recycled PID's metadata from the older snapshot.
             if age >= WTS_MIN_REFRESH_INTERVAL {
                 return CacheLookup::NeedsRefresh;
             }
             return CacheLookup::Resolved(None);
         }
-        CacheLookup::Resolved(self.pid_to_user.get(&key.pid).cloned())
+        CacheLookup::Resolved(self.pid_to_entry.get(&key.pid).cloned())
     }
 
-    /// Replaces the cached snapshot with a newly enumerated PID -> account map.
+    /// Replaces the cached snapshot with a newly enumerated PID -> WTS metadata map.
     pub(super) fn update(
         &mut self,
         refreshed_at: Instant,
         snapshot_start_100ns: u64,
-        pid_to_user: HashMap<u32, Arc<str>>,
+        pid_to_entry: HashMap<u32, WtsProcessEntry>,
     ) {
         self.refreshed_at = Some(refreshed_at);
         self.snapshot_start_100ns = snapshot_start_100ns;
-        self.pid_to_user = pid_to_user;
+        self.pid_to_entry = pid_to_entry;
     }
 }
 
-/// Thread-safe, circuit-broken cache of `WTSEnumerateProcessesW` process owner names.
+/// Thread-safe, circuit-broken cache of `WTSEnumerateProcessesW` process owner names and image names.
 #[derive(Debug, Default)]
 pub(super) struct WtsProcessUserCache {
     state: RwLock<WtsCacheState>,
@@ -110,26 +119,38 @@ pub(super) struct WtsProcessUserCache {
 impl WtsProcessUserCache {
     /// Resolves the owning account name for `key` from WTS, refreshing the cached snapshot at most
     /// once per TTL / min-refresh interval and respecting `circuit_breaker`.
+    #[cfg(test)]
     pub(super) fn lookup(
         &self,
         key: ProcessKey,
         sid_cache: &RwLock<HashMap<Vec<u8>, Arc<str>>>,
         circuit_breaker: &CircuitBreaker,
     ) -> Option<Arc<str>> {
+        self.lookup_entry(key, sid_cache, circuit_breaker)
+            .and_then(|entry| entry.user_name)
+    }
+
+    /// Resolves the full [`WtsProcessEntry`] (owner account + image name) for `key` from WTS.
+    pub(super) fn lookup_entry(
+        &self,
+        key: ProcessKey,
+        sid_cache: &RwLock<HashMap<Vec<u8>, Arc<str>>>,
+        circuit_breaker: &CircuitBreaker,
+    ) -> Option<WtsProcessEntry> {
         if key.pid == 0 {
             return None;
         }
 
         let now = Instant::now();
-        if let CacheLookup::Resolved(user) = self.state.read().lookup_cached(key, now) {
-            return user;
+        if let CacheLookup::Resolved(entry) = self.state.read().lookup_cached(key, now) {
+            return entry;
         }
 
         // Serialize refreshes across slow-lane workers so startup bursts only enumerate WTS once.
         let _gate = self.refresh_gate.lock();
         let now = Instant::now();
-        if let CacheLookup::Resolved(user) = self.state.read().lookup_cached(key, now) {
-            return user;
+        if let CacheLookup::Resolved(entry) = self.state.read().lookup_cached(key, now) {
+            return entry;
         }
 
         if circuit_breaker.check(WTS_CIRCUIT_TARGET).is_err() {
@@ -141,7 +162,7 @@ impl WtsProcessUserCache {
         // `key.pid` throughout the entire WTS snapshot.
         let snapshot_start_100ns = current_system_time_100ns();
         let start = Instant::now();
-        let pid_to_user = enumerate_wts_process_users(sid_cache).unwrap_or_default();
+        let pid_to_entry = enumerate_wts_processes(sid_cache).unwrap_or_default();
         let elapsed = start.elapsed();
 
         if circuit_breaker.record_failure_or_timeout(WTS_CIRCUIT_TARGET, elapsed) {
@@ -154,19 +175,42 @@ impl WtsProcessUserCache {
             circuit_breaker.record_success(WTS_CIRCUIT_TARGET);
         }
 
-        let resolved = pid_to_user.get(&key.pid).cloned();
+        let resolved = pid_to_entry.get(&key.pid).cloned();
         self.state
             .write()
-            .update(Instant::now(), snapshot_start_100ns, pid_to_user);
+            .update(Instant::now(), snapshot_start_100ns, pid_to_entry);
         resolved
     }
 }
 
-/// Enumerates all visible process owner SIDs via `WTSEnumerateProcessesW` and resolves each via
-/// the shared `sid_cache`.
-fn enumerate_wts_process_users(
+/// Decodes a NUL-terminated UTF-16 `PWSTR` pointer from `WTS_PROCESS_INFOW::pProcessName`.
+unsafe fn decode_wts_wide_name(ptr: *const u16) -> Option<Arc<str>> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    // Bounded scan to guard against malformed pointers; Windows image names are <= 260 UTF-16 units.
+    while len < 512 {
+        // SAFETY: `ptr` is a valid NUL-terminated UTF-16 string allocated by `WTSEnumerateProcessesW`.
+        if unsafe { *ptr.add(len) } == 0 {
+            break;
+        }
+        len += 1;
+    }
+    if len == 0 {
+        return None;
+    }
+    // SAFETY: `ptr` is readable for `len` UTF-16 code units.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let decoded = String::from_utf16_lossy(slice);
+    let trimmed = decoded.trim();
+    (!trimmed.is_empty()).then(|| Arc::from(trimmed))
+}
+
+/// Enumerates visible process owner SIDs and image names via `WTSEnumerateProcessesW`.
+fn enumerate_wts_processes(
     sid_cache: &RwLock<HashMap<Vec<u8>, Arc<str>>>,
-) -> Option<HashMap<u32, Arc<str>>> {
+) -> Option<HashMap<u32, WtsProcessEntry>> {
     let mut raw_procs: *mut WTS_PROCESS_INFOW = ptr::null_mut();
     let mut count: u32 = 0;
 
@@ -187,11 +231,24 @@ fn enumerate_wts_process_users(
     let entries = unsafe { std::slice::from_raw_parts(raw_procs, count as usize) };
     let mut map = HashMap::with_capacity(entries.len());
     for entry in entries {
-        if entry.ProcessId == 0 || entry.pUserSid.is_null() {
+        if entry.ProcessId == 0 {
             continue;
         }
-        if let Some(user_name) = resolve_sid(entry.pUserSid, sid_cache) {
-            map.insert(entry.ProcessId, user_name);
+        let user_name = if entry.pUserSid.is_null() {
+            None
+        } else {
+            resolve_sid(entry.pUserSid, sid_cache)
+        };
+        // SAFETY: `pProcessName` is either null or a valid NUL-terminated UTF-16 string.
+        let process_name = unsafe { decode_wts_wide_name(entry.pProcessName) };
+        if user_name.is_some() || process_name.is_some() {
+            map.insert(
+                entry.ProcessId,
+                WtsProcessEntry {
+                    user_name,
+                    process_name,
+                },
+            );
         }
     }
     Some(map)
@@ -213,13 +270,22 @@ mod tests {
         assert_eq!(state.lookup_cached(existing, t0), CacheLookup::NeedsRefresh);
 
         let mut map = HashMap::new();
-        map.insert(4242, Arc::<str>::from(r"NT AUTHORITY\LOCAL SERVICE"));
+        map.insert(
+            4242,
+            WtsProcessEntry {
+                user_name: Some(Arc::<str>::from(r"NT AUTHORITY\LOCAL SERVICE")),
+                process_name: Some(Arc::<str>::from("svchost.exe")),
+            },
+        );
         state.update(t0, 1_500, map);
 
         // Existing process created before snapshot hits cache without refresh.
         assert_eq!(
             state.lookup_cached(existing, t0 + Duration::from_millis(100)),
-            CacheLookup::Resolved(Some(Arc::from(r"NT AUTHORITY\LOCAL SERVICE")))
+            CacheLookup::Resolved(Some(WtsProcessEntry {
+                user_name: Some(Arc::from(r"NT AUTHORITY\LOCAL SERVICE")),
+                process_name: Some(Arc::from("svchost.exe")),
+            }))
         );
 
         // Negative hit (PID absent / null SID) resolves to None without thrashing refreshes.
