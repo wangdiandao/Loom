@@ -4,6 +4,10 @@ See [versioning and releases](docs/release.md) for the versioning policy and rel
 
 ## Unreleased
 
+## 0.1.3 - 2026-12-06
+
+Changes since [v0.1.2](https://github.com/wangdiandao/Loom/releases/tag/v0.1.2).
+
 ### Changed
 
 - Moved the **Launch at startup** toggle into **Settings -> Privileges & Storage** (alongside **Run as administrator** and **Replace Windows Task Manager**) and removed its default subtitle line for a cleaner row layout matching sibling controls.
@@ -11,6 +15,12 @@ See [versioning and releases](docs/release.md) for the versioning policy and rel
 ### Fixed
 
 - Fixed missing process icons, publishers, and file descriptions under high process counts (> 256 live processes) or transient drive circuit-breaker trips by automatically backfilling cached processes with missing Level-2 executable assets on subsequent ticks, preventing `PalError::CircuitOpen` rejections from extending engine circuit-breaker cooldowns, and excluding `SHELL_ICON_LOCK` mutex wait time from Windows slow-lane per-probe timeout budgets.
+
+### Contributors
+
+- [@wangdiandao](https://github.com/wangdiandao)
+
+**Full Changelog** [`v0.1.2...v0.1.3`](https://github.com/wangdiandao/Loom/compare/v0.1.2...v0.1.3)
 
 ## 0.1.2 - 2026-12-02
 
