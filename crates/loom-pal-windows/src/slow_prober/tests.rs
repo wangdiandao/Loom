@@ -670,8 +670,19 @@ fn slow_prober_supplies_generic_icon_and_localized_asset_for_kernel_processes() 
     assert!(idle_icon.width > 0 && idle_icon.height > 0);
     assert!(idle_icon.rgba.iter().any(|&b| b != 0));
 
+    let mut sampler = crate::WindowsFastSampler::new();
+    let mut scratch = loom_pal_api::ProcessSampleScratch::<()>::default();
+    loom_pal_api::FastSystemSampler::sample_processes(&mut sampler, &mut scratch)
+        .expect("sample_processes should enumerate PID 4 System");
+    let sys_key = scratch
+        .samples
+        .iter()
+        .find(|s| s.key.pid == 4)
+        .map(|s| s.key)
+        .unwrap_or_else(|| ProcessKey::new(4, 0));
+
     let sys_meta = prober
-        .probe_process(ProcessKey::new(4, 0))
+        .probe_process(sys_key)
         .expect("PID 4 System should resolve synthetic kernel metadata");
     assert!(sys_meta.exe_path.is_none());
     let sys_asset = sys_meta
