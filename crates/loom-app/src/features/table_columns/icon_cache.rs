@@ -16,9 +16,10 @@ pub(crate) const MAX_CACHED_ICONS: usize = 512;
 /// Maximum number of newly decoded icons converted into GPU [`RenderImage`] handles within
 /// a single UI frame before remaining uncached icons defer to the next frame.
 ///
-/// Prevents frame-time spikes when rapidly scrolling past dozens of never-seen processes;
+/// Sized so a full first-screen viewport (~20–30 rows) lights up within 1–2 frames while still
+/// preventing frame-time spikes when rapidly scrolling past dozens of never-seen processes;
 /// cache hits consume zero budget.
-pub(crate) const MAX_ICON_UPLOADS_PER_FRAME: usize = 6;
+pub(crate) const MAX_ICON_UPLOADS_PER_FRAME: usize = 16;
 
 /// Outcome of a budgeted [`IconRenderCache::get_or_insert_budgeted`] lookup.
 #[derive(Clone)]

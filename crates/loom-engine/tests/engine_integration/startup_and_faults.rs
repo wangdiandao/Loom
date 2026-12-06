@@ -716,3 +716,69 @@ fn slow_lane_recovers_bypassed_exe_assets_after_circuit_breaker_cooldown() {
     assert_eq!(state.probe_asset_calls.load(Ordering::Acquire), 6);
     coord.shutdown();
 }
+
+#[test]
+fn slow_lane_asset_probe_preempts_queued_background_process_probes() {
+    let mut fg_app = MockProcSpec::new(4_000, 40_000, 0, "foreground_app.exe");
+    fg_app.category = ProcessCategory::App;
+    fg_app.exe_path = Some(r"C:\Apps\foreground_app.exe".to_owned());
+    fg_app.private_mem_bytes = 512 * 1024 * 1024;
+
+    let mut procs = vec![fg_app];
+    for i in 1..=30u32 {
+        let mut bg = MockProcSpec::new(
+            4_000 + i,
+            40_000 + u64::from(i),
+            0,
+            &format!("bg_service_{i}.exe"),
+        );
+        bg.category = ProcessCategory::Background;
+        bg.exe_path = Some(format!(r"C:\Bg\bg_service_{i}.exe"));
+        bg.private_mem_bytes = 8 * 1024 * 1024;
+        procs.push(bg);
+    }
+
+    let mut state = Arc::try_unwrap(MockState::new(procs)).ok().unwrap();
+    // Pause on the first background `ProbeProcess` (PID 4001) for 60ms so the fast lane
+    // deterministically receives PID 4000's `ProcessMeta` and enqueues `ProbeExeAsset` while
+    // 29 background `ProbeProcess` jobs are still queued. With `asset_probe_rx > proc_probe_rx`,
+    // the worker must execute `ProbeExeAsset` immediately after PID 4001 instead of draining
+    // all 30 queued background `ProbeProcess` jobs first.
+    state.slow_probe_block_pid = Some(4_001);
+    state.slow_probe_sleep = Duration::from_millis(60);
+    let state = Arc::new(state);
+
+    let backend = MockBackend::from_state(Arc::clone(&state));
+    let settings = AppSettings {
+        refresh_speed: RefreshSpeed::Paused,
+        ..AppSettings::default()
+    };
+    let config = EngineConfig {
+        slow_workers: 1,
+        slow_queue_capacity: 64,
+        cold_meta_coalesce_window: Duration::ZERO,
+        ..EngineConfig::default()
+    };
+    let coord = EngineCoordinator::with_config(backend, settings, config).unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            let snap = coord.snapshot();
+            snap.processes.rows.iter().any(|r| {
+                r.kind == ProcessRowKind::Process
+                    && r.key.pid == 4_000
+                    && r.icon.is_some()
+                    && r.publisher.as_deref() == Some("Mock Publisher")
+            })
+        }),
+        "foreground app icon must be populated promptly"
+    );
+
+    let proc_calls_at_first_asset = state.first_asset_proc_calls.load(Ordering::Acquire);
+    assert!(
+        proc_calls_at_first_asset <= 3,
+        "expected ProbeExeAsset to preempt queued background ProbeProcess jobs immediately after PID 4001, but {proc_calls_at_first_asset} process probes ran first"
+    );
+
+    coord.shutdown();
+}

@@ -1,5 +1,5 @@
-//! Shell icon extraction (`SHGetFileInfoW` + `ExtractIconExW` fallback + RAII GDI guards)
-//! and premultiplied Lanczos3 resampler.
+//! Shell and PE icon extraction (`PrivateExtractIconsW` fast path + `SHGetFileInfoW` /
+//! `ExtractIconExW` fallback + RAII GDI guards) and premultiplied Lanczos3 resampler.
 
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -8,7 +8,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use loom_types::ExeIconRgba;
-use parking_lot::Mutex;
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HDC, HGDIOBJ,
@@ -18,20 +17,69 @@ use windows_sys::Win32::UI::Shell::{
     ExtractIconExW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON,
     SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, GetIconInfo, GetSystemMetrics, HICON, ICONINFO, PrivateExtractIconsW, SM_CXSMICON,
+};
 
 use crate::handle::to_wide_null;
 
 use super::{ensure_com_initialized, target_icon_dim};
 
-/// Process-global lock serializing `SHGetFileInfoW` calls across slow-lane worker threads.
+/// One-time process-global warmup gate for Windows `shell32.dll`'s lazily initialized
+/// System Image List (~30–65 ms on cold start).
 ///
-/// On cold start, Windows `shell32.dll` lazily initializes its process-global System Image
-/// List (~30–65 ms). Concurrent `SHGetFileInfoW` calls racing against that initialization can
-/// return a non-zero status with `shfi.hIcon == NULL`, causing callers to permanently cache
-/// `None` for valid executables. The lock is held strictly around `SHGetFileInfoW` and dropped
-/// immediately after acquiring `HICON`, before GDI bitmap readout or Lanczos resampling.
-static SHELL_ICON_LOCK: Mutex<()> = Mutex::new(());
+/// Concurrent `SHGetFileInfoW` calls racing against that initial warmup can return a non-zero
+/// status with `shfi.hIcon == NULL`. Serializing only the one-time warmup via [`OnceLock`]
+/// eliminates that race while allowing slow-lane STA worker threads to invoke `SHGetFileInfoW`
+/// concurrently afterward.
+static SHELL_IMAGELIST_WARMED: OnceLock<()> = OnceLock::new();
+
+/// Ensures `shell32.dll`'s System Image List is initialized once before concurrent
+/// `SHGetFileInfoW` queries, returning the time spent waiting on one-time warmup.
+fn ensure_shell_imagelist_warmed() -> Duration {
+    if SHELL_IMAGELIST_WARMED.get().is_some() {
+        return Duration::ZERO;
+    }
+    let start = Instant::now();
+    SHELL_IMAGELIST_WARMED.get_or_init(|| {
+        ensure_com_initialized();
+        let wide_ext = to_wide_null(".exe");
+        // SAFETY: `SHFILEINFOW` is POD.
+        let mut shfi: SHFILEINFOW = unsafe { zeroed() };
+        // SAFETY: `wide_ext` is null-terminated and `shfi` has valid size.
+        let _ = unsafe {
+            SHGetFileInfoW(
+                wide_ext.as_ptr(),
+                FILE_ATTRIBUTE_NORMAL,
+                &mut shfi,
+                size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+            )
+        };
+        if !shfi.hIcon.is_null() {
+            drop(IconGuard(shfi.hIcon));
+        }
+    });
+    start.elapsed()
+}
+
+/// Returns `true` when `path` refers to a standard Win32 PE/icon container whose icon resource
+/// can be extracted directly at the exact target DPI dimension via `PrivateExtractIconsW`
+/// without going through Windows Shell namespace handlers.
+#[inline]
+pub(super) fn is_pe_icon_container(path: &str) -> bool {
+    let Some(ext) = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+    else {
+        return false;
+    };
+    ext.eq_ignore_ascii_case("exe")
+        || ext.eq_ignore_ascii_case("dll")
+        || ext.eq_ignore_ascii_case("ico")
+        || ext.eq_ignore_ascii_case("cpl")
+        || ext.eq_ignore_ascii_case("scr")
+}
 
 /// RAII guard for Win32 `HICON` handles calling `DestroyIcon` on drop.
 struct IconGuard(HICON);
@@ -104,14 +152,15 @@ pub(crate) fn extract_icon_rgba(exe_path: &str, memory_only: bool) -> Option<Exe
     extract_icon_rgba_with_lock_wait(exe_path, memory_only).0
 }
 
-/// Variant of [`extract_icon_rgba`] that also reports cumulative time spent waiting to acquire
-/// [`SHELL_ICON_LOCK`] so callers can exclude cross-worker mutex contention from per-probe
-/// circuit-breaker latency budgets.
+/// Variant of [`extract_icon_rgba`] that also reports cumulative time spent waiting on one-time
+/// Shell image-list warmup so callers can exclude cold warmup latency from per-probe
+/// circuit-breaker budgets.
 pub(crate) fn extract_icon_rgba_with_lock_wait(
     exe_path: &str,
     memory_only: bool,
 ) -> (Option<ExeIconRgba>, Duration) {
     let target_dim = target_icon_dim();
+    let target_usize = usize::from(target_dim);
     let wide_path = if memory_only {
         // Extension-only hint (e.g. ".exe") avoids any path resolution against remote shares.
         let ext = std::path::Path::new(exe_path)
@@ -124,32 +173,72 @@ pub(crate) fn extract_icon_rgba_with_lock_wait(
         to_wide_null(exe_path)
     };
 
+    // Fast path for local PE/icon files: extract directly at `target_dim x target_dim` via
+    // `PrivateExtractIconsW`, bypassing Shell namespace handlers, System Image List lock
+    // contention, and redundant small->large icon queries on high-DPI displays.
+    if !memory_only
+        && is_pe_icon_container(exe_path)
+        && let Some((src_w, src_h, rgba)) = fetch_private_extract_icon(&wide_path, target_dim)
+    {
+        let final_rgba = if src_w == target_usize && src_h == target_usize {
+            rgba
+        } else {
+            resample_rgba_premultiplied(&rgba, src_w, src_h, target_usize, target_usize)
+        };
+        return (
+            Some(ExeIconRgba {
+                width: target_dim,
+                height: target_dim,
+                rgba: Arc::from(final_rgba),
+            }),
+            Duration::ZERO,
+        );
+    }
+
     let mut lock_wait = Duration::ZERO;
-    let small_icon = fetch_shell_icon(&wide_path, memory_only, true, &mut lock_wait);
-    if let Some((src_w, src_h, rgba)) = small_icon {
-        let target_usize = usize::from(target_dim);
-        if src_w == target_usize && src_h == target_usize {
-            return (
-                Some(ExeIconRgba {
-                    width: target_dim,
-                    height: target_dim,
-                    rgba: Arc::from(rgba),
-                }),
-                lock_wait,
-            );
-        }
-        // Avoid upscaling a smaller small-icon bitmap when a crisp large icon is available.
-        if (src_w < target_usize || src_h < target_usize)
-            && let Some((lg_w, lg_h, lg_rgba)) =
-                fetch_shell_icon(&wide_path, memory_only, false, &mut lock_wait)
-            && lg_w >= target_usize
-            && lg_h >= target_usize
-        {
-            let final_rgba = if lg_w == target_usize && lg_h == target_usize {
-                lg_rgba
-            } else {
-                resample_rgba_premultiplied(&lg_rgba, lg_w, lg_h, target_usize, target_usize)
-            };
+    // Skip the small-icon Shell query when the system small-icon metric is already known to be
+    // smaller than `target_dim` (avoids a guaranteed second `SHGFI_LARGEICON` round-trip).
+    // SAFETY: `GetSystemMetrics` is a pure read-only Win32 query.
+    let sys_small_dim = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    let prefer_large_directly = sys_small_dim > 0 && (sys_small_dim as usize) < target_usize;
+
+    if !prefer_large_directly {
+        let small_icon = fetch_shell_icon(&wide_path, memory_only, true, &mut lock_wait);
+        if let Some((src_w, src_h, rgba)) = small_icon {
+            if src_w == target_usize && src_h == target_usize {
+                return (
+                    Some(ExeIconRgba {
+                        width: target_dim,
+                        height: target_dim,
+                        rgba: Arc::from(rgba),
+                    }),
+                    lock_wait,
+                );
+            }
+            // Avoid upscaling a smaller small-icon bitmap when a crisp large icon is available.
+            if (src_w < target_usize || src_h < target_usize)
+                && let Some((lg_w, lg_h, lg_rgba)) =
+                    fetch_shell_icon(&wide_path, memory_only, false, &mut lock_wait)
+                && lg_w >= target_usize
+                && lg_h >= target_usize
+            {
+                let final_rgba = if lg_w == target_usize && lg_h == target_usize {
+                    lg_rgba
+                } else {
+                    resample_rgba_premultiplied(&lg_rgba, lg_w, lg_h, target_usize, target_usize)
+                };
+                return (
+                    Some(ExeIconRgba {
+                        width: target_dim,
+                        height: target_dim,
+                        rgba: Arc::from(final_rgba),
+                    }),
+                    lock_wait,
+                );
+            }
+
+            let final_rgba =
+                resample_rgba_premultiplied(&rgba, src_w, src_h, target_usize, target_usize);
             return (
                 Some(ExeIconRgba {
                     width: target_dim,
@@ -159,26 +248,14 @@ pub(crate) fn extract_icon_rgba_with_lock_wait(
                 lock_wait,
             );
         }
-
-        let final_rgba =
-            resample_rgba_premultiplied(&rgba, src_w, src_h, target_usize, target_usize);
-        return (
-            Some(ExeIconRgba {
-                width: target_dim,
-                height: target_dim,
-                rgba: Arc::from(final_rgba),
-            }),
-            lock_wait,
-        );
     }
 
-    // Fallback to large icon if small icon query failed.
+    // Fallback to large icon if small icon query failed or was skipped on high-DPI.
     let Some((lg_w, lg_h, lg_rgba)) =
         fetch_shell_icon(&wide_path, memory_only, false, &mut lock_wait)
     else {
         return (None, lock_wait);
     };
-    let target_usize = usize::from(target_dim);
     let final_rgba = if lg_w == target_usize && lg_h == target_usize {
         lg_rgba
     } else {
@@ -194,12 +271,44 @@ pub(crate) fn extract_icon_rgba_with_lock_wait(
     )
 }
 
+/// Directly extracts the primary icon resource (index `0`) from a local PE/icon file at
+/// `target_dim x target_dim` via `user32!PrivateExtractIconsW`.
+pub(super) fn fetch_private_extract_icon(
+    wide_path: &[u16],
+    target_dim: u16,
+) -> Option<(usize, usize, Vec<u8>)> {
+    let mut hicon: HICON = ptr::null_mut();
+    let mut icon_id: u32 = 0;
+    let dim = i32::from(target_dim);
+    // SAFETY: `wide_path` is null-terminated and `hicon`/`icon_id` point to valid single slots
+    // for `nicons = 1`.
+    let extracted = unsafe {
+        PrivateExtractIconsW(
+            wide_path.as_ptr(),
+            0,
+            dim,
+            dim,
+            &mut hicon,
+            &mut icon_id,
+            1,
+            0,
+        )
+    };
+    let icon_guard = IconGuard(hicon);
+    if extracted == 0 || extracted == u32::MAX || icon_guard.0.is_null() {
+        return None;
+    }
+    hicon_to_raw_rgba(icon_guard.0)
+}
+
 fn fetch_shell_icon(
     wide_path: &[u16],
     memory_only: bool,
     small: bool,
     lock_wait: &mut Duration,
 ) -> Option<(usize, usize, Vec<u8>)> {
+    *lock_wait = lock_wait.saturating_add(ensure_shell_imagelist_warmed());
+
     // SAFETY: `SHFILEINFOW` is POD.
     let mut shfi: SHFILEINFOW = unsafe { zeroed() };
     let mut flags = SHGFI_ICON
@@ -215,20 +324,15 @@ fn fetch_shell_icon(
         0
     };
 
-    let res = {
-        let wait_start = Instant::now();
-        let _guard = SHELL_ICON_LOCK.lock();
-        *lock_wait = lock_wait.saturating_add(wait_start.elapsed());
-        // SAFETY: `wide_path` is null-terminated and `shfi` has valid size.
-        unsafe {
-            SHGetFileInfoW(
-                wide_path.as_ptr(),
-                file_attrs,
-                &mut shfi,
-                size_of::<SHFILEINFOW>() as u32,
-                flags,
-            )
-        }
+    // SAFETY: `wide_path` is null-terminated and `shfi` has valid size.
+    let res = unsafe {
+        SHGetFileInfoW(
+            wide_path.as_ptr(),
+            file_attrs,
+            &mut shfi,
+            size_of::<SHFILEINFOW>() as u32,
+            flags,
+        )
     };
     if res != 0 && !shfi.hIcon.is_null() {
         let icon_guard = IconGuard(shfi.hIcon);

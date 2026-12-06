@@ -138,7 +138,8 @@ pub(crate) enum SlowResult {
 /// and hang-safe bounded shutdown.
 pub(crate) struct SlowLanePool {
     priority_tx: Option<Sender<SlowPriorityJob>>,
-    probe_tx: Option<Sender<SlowProbeJob>>,
+    asset_probe_tx: Option<Sender<SlowProbeJob>>,
+    proc_probe_tx: Option<Sender<SlowProbeJob>>,
     result_rx: Receiver<SlowResult>,
     shutdown_flag: Arc<AtomicBool>,
     active_workers: Arc<(Mutex<usize>, Condvar)>,
@@ -160,8 +161,10 @@ impl SlowLanePool {
         let worker_count = workers.clamp(1, 2);
         let probe_cap = queue_capacity.max(16);
         let (priority_tx, priority_rx) = crossbeam_channel::bounded::<SlowPriorityJob>(64);
-        let (probe_tx, probe_rx) = crossbeam_channel::bounded::<SlowProbeJob>(probe_cap);
-        let (result_tx, result_rx) = crossbeam_channel::bounded::<SlowResult>(probe_cap * 2);
+        let (asset_probe_tx, asset_probe_rx) =
+            crossbeam_channel::bounded::<SlowProbeJob>(probe_cap);
+        let (proc_probe_tx, proc_probe_rx) = crossbeam_channel::bounded::<SlowProbeJob>(probe_cap);
+        let (result_tx, result_rx) = crossbeam_channel::bounded::<SlowResult>(probe_cap * 3);
 
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let active_workers = Arc::new((Mutex::new(worker_count), Condvar::new()));
@@ -173,7 +176,8 @@ impl SlowLanePool {
             let leases = Arc::clone(&leases);
             let events = Arc::clone(&events);
             let priority_rx = priority_rx.clone();
-            let probe_rx = probe_rx.clone();
+            let asset_probe_rx = asset_probe_rx.clone();
+            let proc_probe_rx = proc_probe_rx.clone();
             let result_tx = result_tx.clone();
             let shutdown_flag = Arc::clone(&shutdown_flag);
             let active_workers = Arc::clone(&active_workers);
@@ -187,7 +191,8 @@ impl SlowLanePool {
                         leases,
                         events,
                         priority_rx,
-                        probe_rx,
+                        asset_probe_rx,
+                        proc_probe_rx,
                         result_tx,
                         shutdown_flag,
                     );
@@ -204,7 +209,8 @@ impl SlowLanePool {
 
         Ok(Self {
             priority_tx: Some(priority_tx),
-            probe_tx: Some(probe_tx),
+            asset_probe_tx: Some(asset_probe_tx),
+            proc_probe_tx: Some(proc_probe_tx),
             result_rx,
             shutdown_flag,
             active_workers,
@@ -218,12 +224,17 @@ impl SlowLanePool {
         &self.result_rx
     }
 
-    /// Non-blockingly attempts to enqueue a background metadata probe.
+    /// Non-blockingly attempts to enqueue a background metadata probe, routing Level-2
+    /// executable asset probes (`ProbeExeAsset`) onto a dedicated higher-priority lane so
+    /// foreground app icons are never head-of-line blocked behind queued background `ProbeProcess`
+    /// jobs.
     #[inline]
     pub(crate) fn try_enqueue_probe(&self, job: SlowProbeJob) -> bool {
-        self.probe_tx
-            .as_ref()
-            .is_some_and(|tx| tx.try_send(job).is_ok())
+        let tx = match &job {
+            SlowProbeJob::ProbeExeAsset { .. } => self.asset_probe_tx.as_ref(),
+            SlowProbeJob::ProbeProcess(_) => self.proc_probe_tx.as_ref(),
+        };
+        tx.is_some_and(|tx| tx.try_send(job).is_ok())
     }
 
     /// Non-blockingly attempts to enqueue a high-priority shell or on-demand domain job.
@@ -245,7 +256,8 @@ impl SlowLanePool {
     pub(crate) fn shutdown(&mut self) {
         self.shutdown_flag.store(true, Ordering::Release);
         self.priority_tx.take();
-        self.probe_tx.take();
+        self.asset_probe_tx.take();
+        self.proc_probe_tx.take();
 
         let (lock, cvar) = &*self.active_workers;
         let mut remaining = lock.lock();
@@ -284,7 +296,8 @@ fn slow_worker_loop<B: PlatformBackend>(
     leases: Arc<MonitorLeaseRegistry>,
     events: Arc<EventBus>,
     priority_rx: Receiver<SlowPriorityJob>,
-    probe_rx: Receiver<SlowProbeJob>,
+    asset_probe_rx: Receiver<SlowProbeJob>,
+    proc_probe_rx: Receiver<SlowProbeJob>,
     result_tx: Sender<SlowResult>,
     shutdown_flag: Arc<AtomicBool>,
 ) {
@@ -300,7 +313,13 @@ fn slow_worker_loop<B: PlatformBackend>(
                     Err(_) => break,
                 }
             }
-            recv(probe_rx) -> msg => {
+            recv(asset_probe_rx) -> msg => {
+                match msg {
+                    Ok(job) => execute_probe_job(&*prober, &result_tx, job),
+                    Err(_) => break,
+                }
+            }
+            recv(proc_probe_rx) -> msg => {
                 match msg {
                     Ok(job) => execute_probe_job(&*prober, &result_tx, job),
                     Err(_) => break,

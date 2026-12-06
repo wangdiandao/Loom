@@ -659,7 +659,6 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
         self.asset_candidates_scratch
             .sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
 
-        let mut probe_queue_full = false;
         for (_, _, exe_path, cache_key) in self.asset_candidates_scratch.drain(..) {
             if self.pending_paths.contains(&cache_key) {
                 continue;
@@ -677,14 +676,9 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
             {
                 self.pending_paths.insert(cache_key);
             } else {
-                // Bounded slow queue is full; remaining assets and processes retry on later ticks.
-                probe_queue_full = true;
+                // Bounded asset-probe lane is full; remaining assets retry on later ticks.
                 break;
             }
-        }
-
-        if probe_queue_full {
-            return;
         }
 
         // Prioritize foreground `App` processes (descending by private working set) so visible
