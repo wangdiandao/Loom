@@ -748,6 +748,8 @@ fn asset_disk_cache_round_trips_validates_stamp_dpi_corruption_and_lru() {
             ]),
         }),
         is_network_path: false,
+        signature_status: SignatureStatus::Verified,
+        signer_name: Some(std::sync::Arc::from("Loom Test Signer")),
     };
 
     let stamp_a = FileStamp {
@@ -784,6 +786,15 @@ fn asset_disk_cache_round_trips_validates_stamp_dpi_corruption_and_lru() {
         assert_eq!(hit.publisher.as_deref(), Some("Loom Test Publisher"));
         assert_eq!(hit.file_description.as_deref(), Some("Loom Test App"));
         assert_eq!(hit.icon.as_ref().map(|i| i.width), Some(icon_dim));
+        assert_eq!(hit.signature_status, SignatureStatus::Verified);
+        assert_eq!(hit.signer_name.as_deref(), Some("Loom Test Signer"));
+        assert_eq!(
+            reopened.lookup_signature(r"C:\Apps\Demo.exe", stamp_a),
+            Some((
+                SignatureStatus::Verified,
+                Some(std::sync::Arc::from("Loom Test Signer"))
+            ))
+        );
         assert!(
             reopened
                 .lookup(r"C:\Apps\Demo.exe", stamp_a_changed)
@@ -819,4 +830,213 @@ fn asset_disk_cache_round_trips_validates_stamp_dpi_corruption_and_lru() {
     }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn ps_protection_byte_decodes_ppl_and_pp_signers() {
+    use loom_types::{ProcessProtectionLevel, ProcessProtectionSigner};
+
+    assert_eq!(
+        ProcessProtectionLevel::from_ps_protection_byte(0x00),
+        ProcessProtectionLevel::None
+    );
+    // Antimalware PPL: type=1 (bits 0..3), signer=3 (bits 4..8) => 0x31
+    assert_eq!(
+        ProcessProtectionLevel::from_ps_protection_byte(0x31),
+        ProcessProtectionLevel::ProtectedLight(ProcessProtectionSigner::Antimalware)
+    );
+    // WinTcb PPL: type=1, signer=6 => 0x61
+    assert_eq!(
+        ProcessProtectionLevel::from_ps_protection_byte(0x61),
+        ProcessProtectionLevel::ProtectedLight(ProcessProtectionSigner::WinTcb)
+    );
+    // Full Protected Windows: type=2, signer=5 => 0x52
+    assert_eq!(
+        ProcessProtectionLevel::from_ps_protection_byte(0x52),
+        ProcessProtectionLevel::Protected(ProcessProtectionSigner::Windows)
+    );
+}
+
+#[test]
+fn integrity_rid_mapping_covers_all_mandatory_levels() {
+    use super::process_meta::map_integrity_rid;
+    use loom_types::IntegrityLevel;
+
+    assert_eq!(map_integrity_rid(0x0000), IntegrityLevel::Untrusted);
+    assert_eq!(map_integrity_rid(0x1000), IntegrityLevel::Low);
+    assert_eq!(map_integrity_rid(0x2000), IntegrityLevel::Medium);
+    assert_eq!(map_integrity_rid(0x2100), IntegrityLevel::MediumPlus);
+    assert_eq!(map_integrity_rid(0x3000), IntegrityLevel::High);
+    assert_eq!(map_integrity_rid(0x4000), IntegrityLevel::System);
+    assert_eq!(map_integrity_rid(0x5000), IntegrityLevel::Protected);
+}
+
+#[test]
+fn wintrust_status_mapping_and_catalog_tag_formatting() {
+    use super::signature::{format_catalog_member_tag, map_wintrust_status};
+    use windows_sys::Win32::Foundation::{
+        CERT_E_EXPIRED, CERT_E_REVOKED, TRUST_E_BAD_DIGEST, TRUST_E_EXPLICIT_DISTRUST,
+        TRUST_E_NOSIGNATURE, TRUST_E_PROVIDER_UNKNOWN, TRUST_E_SUBJECT_FORM_UNKNOWN,
+        TRUST_E_SUBJECT_NOT_TRUSTED,
+    };
+
+    assert_eq!(map_wintrust_status(0), SignatureStatus::Verified);
+    assert_eq!(
+        map_wintrust_status(TRUST_E_NOSIGNATURE),
+        SignatureStatus::Unsigned
+    );
+    assert_eq!(
+        map_wintrust_status(TRUST_E_SUBJECT_FORM_UNKNOWN),
+        SignatureStatus::Unsigned
+    );
+    assert_eq!(
+        map_wintrust_status(TRUST_E_PROVIDER_UNKNOWN),
+        SignatureStatus::Unsigned
+    );
+    assert_eq!(
+        map_wintrust_status(TRUST_E_EXPLICIT_DISTRUST),
+        SignatureStatus::Distrusted
+    );
+    assert_eq!(
+        map_wintrust_status(CERT_E_REVOKED),
+        SignatureStatus::Distrusted
+    );
+    assert_eq!(
+        map_wintrust_status(TRUST_E_SUBJECT_NOT_TRUSTED),
+        SignatureStatus::Distrusted
+    );
+    assert_eq!(
+        map_wintrust_status(TRUST_E_BAD_DIGEST),
+        SignatureStatus::Invalid
+    );
+    assert_eq!(
+        map_wintrust_status(CERT_E_EXPIRED),
+        SignatureStatus::Invalid
+    );
+    assert_eq!(
+        format_catalog_member_tag(&[0x0A, 0xBC, 0x00, 0xFF]),
+        "0ABC00FF"
+    );
+}
+
+#[test]
+fn thread_cpu_permille_computes_delta_and_clamps() {
+    use super::inspector::compute_thread_cpu_permille;
+
+    // First sample (no previous CPU) -> 0
+    assert_eq!(compute_thread_cpu_permille(None, 5_000, 10_000, 4), 0);
+    // 1 core fully saturated on 4-core machine -> 250 permille (25.0%)
+    assert_eq!(
+        compute_thread_cpu_permille(Some(1_000), 11_000, 10_000, 4),
+        250
+    );
+    // Zero wall delta -> 0
+    assert_eq!(compute_thread_cpu_permille(Some(0), 5_000, 0, 4), 0);
+    // Overshoot clamped to 1000
+    assert_eq!(
+        compute_thread_cpu_permille(Some(0), 50_000, 10_000, 1),
+        1_000
+    );
+}
+
+#[test]
+fn compute_file_sha256_rejects_unc_and_hashes_local_file() {
+    let prober = WindowsSlowProber::with_asset_cache_path(CircuitBreaker::default(), None);
+
+    assert!(matches!(
+        prober.compute_file_sha256(r"\\server\share\app.exe"),
+        Err(PalError::Unsupported(_))
+    ));
+    assert!(matches!(
+        prober.compute_file_sha256("   "),
+        Err(PalError::InvalidArgument(_))
+    ));
+
+    let tmp_file =
+        std::env::temp_dir().join(format!("loom-sha256-test-{}.bin", std::process::id()));
+    std::fs::write(&tmp_file, b"abc").expect("write temp file");
+    let digest = prober
+        .compute_file_sha256(tmp_file.to_str().expect("utf8 path"))
+        .expect("compute local sha256");
+    let _ = std::fs::remove_file(&tmp_file);
+    assert_eq!(
+        digest,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
+#[test]
+fn self_process_inspector_queries_and_no_handle_path_succeed() {
+    use crate::handle::filetime_to_u64;
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    let mut create = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: `GetCurrentProcess` returns the current process pseudo-handle.
+    assert_ne!(
+        unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut create,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        },
+        0
+    );
+    let self_key = ProcessKey::new(std::process::id(), filetime_to_u64(create));
+
+    let prober = WindowsSlowProber::with_asset_cache_path(CircuitBreaker::default(), None);
+
+    // No-handle SystemProcessIdInformation path recovery works on current process.
+    let no_handle_path = query_process_image_path_no_handle(self_key.pid, &prober.nt_drive_map)
+        .expect("SystemProcessIdInformation should resolve current process path");
+    assert!(
+        no_handle_path.to_ascii_lowercase().ends_with(".exe"),
+        "unexpected resolved path: {no_handle_path}"
+    );
+
+    // Process security probe returns valid integrity + priorities.
+    let sec = prober
+        .probe_process_security(self_key)
+        .expect("probe_process_security on self");
+    assert_ne!(sec.integrity_level, loom_types::IntegrityLevel::Unknown);
+    assert!(sec.is_elevated.is_some());
+
+    // Thread listing finds at least the current thread.
+    let threads = prober
+        .list_process_threads(self_key)
+        .expect("list_process_threads on self");
+    assert!(!threads.is_empty());
+
+    // PEB-free NtQueryVirtualMemory module walk finds ntdll.dll and kernel32.dll.
+    let modules = prober
+        .list_process_modules(self_key)
+        .expect("list_process_modules on self");
+    assert!(
+        modules
+            .iter()
+            .any(|m| m.name.eq_ignore_ascii_case("ntdll.dll")),
+        "expected ntdll.dll in virtual-memory module walk"
+    );
+}
+
+#[test]
+fn offline_authenticode_verifies_inbox_windows_binary() {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let kernel32 = format!(r"{windir}\System32\kernel32.dll");
+    let (status, signer) = verify_file_signature_offline(&kernel32);
+    assert_eq!(
+        status,
+        SignatureStatus::Verified,
+        "expected kernel32.dll to verify offline via embedded or catalog signature"
+    );
+    assert!(
+        signer.as_deref().is_some_and(|s| !s.is_empty()),
+        "expected non-empty signer CN for kernel32.dll"
+    );
 }

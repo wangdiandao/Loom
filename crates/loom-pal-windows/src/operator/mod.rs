@@ -15,8 +15,8 @@ use std::sync::atomic::AtomicBool;
 
 use loom_pal_api::{PalError, SystemOperator};
 use loom_types::{
-    CpuAffinityMask, FileLockHolder, ProcessKey, ProcessPriority, RunTaskRequest, TreeKillReport,
-    WaitChainNode,
+    CpuAffinityMask, FileLockHolder, IoPriority, PagePriority, ProcessKey, ProcessPriority,
+    RunTaskRequest, TreeKillReport, WaitChainNode, WindowPickResult,
 };
 
 use crate::fast_sampler::query_logical_cpu_count;
@@ -160,5 +160,38 @@ impl SystemOperator for WindowsSystemOperator {
 
     fn logical_cpu_count(&self) -> u32 {
         query_logical_cpu_count()
+    }
+
+    fn pick_window_at_cursor(&self) -> Result<Option<WindowPickResult>, PalError> {
+        crate::window::pick_window_at_cursor()
+    }
+
+    fn close_process_window(&self, key: ProcessKey) -> Result<(), PalError> {
+        process::close_process_window(key)
+    }
+
+    fn restart_process(
+        &self,
+        key: ProcessKey,
+        exe_path: &str,
+        command_line: &str,
+    ) -> Result<(), PalError> {
+        process::restart_process(self.is_elevated(), key, exe_path, command_line)
+    }
+
+    fn set_io_priority(&self, key: ProcessKey, priority: IoPriority) -> Result<(), PalError> {
+        process::set_io_priority(key, priority)
+    }
+
+    fn set_page_priority(&self, key: ProcessKey, priority: PagePriority) -> Result<(), PalError> {
+        process::set_page_priority(key, priority)
+    }
+
+    fn suspend_thread(&self, tid: u32) -> Result<(), PalError> {
+        process::suspend_or_resume_thread(tid, true)
+    }
+
+    fn resume_thread(&self, tid: u32) -> Result<(), PalError> {
+        process::suspend_or_resume_thread(tid, false)
     }
 }

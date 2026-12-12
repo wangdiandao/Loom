@@ -1,7 +1,12 @@
-use loom_types::CpuAffinityMask;
+use loom_pal_api::{PalError, SystemOperator};
+use loom_types::{CpuAffinityMask, IoPriority, PagePriority, ProcessKey};
+use windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW;
 
+use super::WindowsSystemOperator;
 use super::affinity::{affinity_mask_to_group_affinities, build_affinity_mask_from_groups};
-use super::process::is_protected_suspend_image;
+use super::process::{
+    CloseWindowMatch, build_restart_command_line, classify_close_window, is_protected_suspend_image,
+};
 use super::shell::{
     BROWSE_EXECUTABLE_FILTER, format_aedebug_command, percent_encode_query, split_command_and_args,
 };
@@ -98,4 +103,84 @@ fn protected_suspend_image_filter_blocks_dwm_and_core_system_processes() {
     assert!(is_protected_suspend_image("lsass.exe"));
     assert!(!is_protected_suspend_image("notepad.exe"));
     assert!(!is_protected_suspend_image("cargo.exe"));
+}
+
+#[test]
+fn close_window_filter_distinguishes_primary_secondary_and_ignored_windows() {
+    assert_eq!(
+        classify_close_window(100, 100, true, false, 0),
+        CloseWindowMatch::Primary
+    );
+    assert_eq!(
+        classify_close_window(100, 100, true, true, 0),
+        CloseWindowMatch::Secondary
+    );
+    assert_eq!(
+        classify_close_window(100, 100, true, false, WS_EX_TOOLWINDOW),
+        CloseWindowMatch::Secondary
+    );
+    assert_eq!(
+        classify_close_window(100, 100, false, false, 0),
+        CloseWindowMatch::Ignore
+    );
+    assert_eq!(
+        classify_close_window(101, 100, true, false, 0),
+        CloseWindowMatch::Ignore
+    );
+}
+
+#[test]
+fn restart_command_line_builder_preserves_cmdline_or_quotes_exe_path() {
+    assert_eq!(
+        build_restart_command_line(r"C:\Program Files\App\app.exe", ""),
+        r#""C:\Program Files\App\app.exe""#
+    );
+    assert_eq!(
+        build_restart_command_line(r"C:\Tools\app.exe", ""),
+        r"C:\Tools\app.exe"
+    );
+    assert_eq!(
+        build_restart_command_line(r"C:\Tools\app.exe", r#""C:\Tools\app.exe" --flag"#),
+        r#""C:\Tools\app.exe" --flag"#
+    );
+}
+
+#[test]
+fn operator_safety_guards_reject_kernel_pids_and_zero_tid() {
+    let op = WindowsSystemOperator::new();
+    let idle = ProcessKey::new(0, 0);
+    let system = ProcessKey::new(4, 1);
+
+    assert!(matches!(
+        op.set_io_priority(idle, IoPriority::Low),
+        Err(PalError::Unsupported(_))
+    ));
+    assert!(matches!(
+        op.set_io_priority(system, IoPriority::Low),
+        Err(PalError::Unsupported(_))
+    ));
+    assert!(matches!(
+        op.set_page_priority(idle, PagePriority::Low),
+        Err(PalError::Unsupported(_))
+    ));
+    assert!(matches!(
+        op.set_page_priority(system, PagePriority::Low),
+        Err(PalError::Unsupported(_))
+    ));
+    assert!(matches!(
+        op.close_process_window(system),
+        Err(PalError::Unsupported(_))
+    ));
+    assert!(matches!(
+        op.restart_process(system, r"C:\Windows\notepad.exe", ""),
+        Err(PalError::Unsupported(_))
+    ));
+    assert!(matches!(
+        op.suspend_thread(0),
+        Err(PalError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        op.resume_thread(0),
+        Err(PalError::InvalidArgument(_))
+    ));
 }

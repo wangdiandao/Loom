@@ -4,16 +4,23 @@
 //! the current process (`std::process::id()`) and read window titles exclusively
 //! via non-blocking `InternalGetWindowText` (never cross-process `GetWindowTextW`).
 
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM};
+use std::sync::Arc;
+
+use loom_pal_api::PalError;
+use loom_types::WindowPickResult;
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GetLastError, HWND, LPARAM, POINT};
 use windows_sys::Win32::Graphics::Dwm::DwmGetColorizationColor;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetWindow, GetWindowLongPtrW,
-    GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, InternalGetWindowText, IsIconic,
-    IsWindowVisible, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SetForegroundWindow, SetWindowPos, ShowWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+    EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
+    GetCursorPos, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_NOTOPMOST,
+    HWND_TOPMOST, InternalGetWindowText, IsIconic, IsWindowVisible, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindow,
+    WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
 };
 use windows_sys::core::BOOL;
+
+use crate::handle::map_win32_error;
 
 /// Applies native Windows Always-on-Top (`HWND_TOPMOST` / `HWND_NOTOPMOST`) to Loom's window.
 pub fn set_main_window_always_on_top(enabled: bool) {
@@ -237,6 +244,79 @@ pub fn system_accent_color() -> Option<(u8, u8, u8)> {
     }
 
     None
+}
+
+/// Identifies the top-level window currently under the desktop mouse cursor.
+///
+/// Strictly follows Loom's anti-hang red lines: resolves titles exclusively via kernel-side
+/// `InternalGetWindowText` (never cross-process `GetWindowTextW` or `SendMessageW`) and
+/// ignores Loom's own windows (returning `Ok(None)`).
+pub fn pick_window_at_cursor() -> Result<Option<WindowPickResult>, PalError> {
+    let mut pt = POINT { x: 0, y: 0 };
+    // SAFETY: `pt` is an initialized stack `POINT` out-parameter.
+    if unsafe { GetCursorPos(&mut pt) } == 0 {
+        // SAFETY: Reads thread-local Win32 error set by `GetCursorPos`.
+        let err = unsafe { GetLastError() };
+        return Err(map_win32_error(err, None, "GetCursorPos"));
+    }
+
+    // SAFETY: `WindowFromPoint` takes a plain value `POINT`.
+    let raw_hwnd = unsafe { WindowFromPoint(pt) };
+    if raw_hwnd.is_null() {
+        return Ok(None);
+    }
+
+    // SAFETY: `raw_hwnd` is non-null; `GA_ROOT` resolves the owning top-level window without IPC.
+    let root_hwnd = unsafe { GetAncestor(raw_hwnd, GA_ROOT) };
+    let target_hwnd = if root_hwnd.is_null() {
+        raw_hwnd
+    } else {
+        root_hwnd
+    };
+
+    let mut pid: u32 = 0;
+    // SAFETY: `target_hwnd` is non-null and `pid` is a valid stack local.
+    unsafe {
+        GetWindowThreadProcessId(target_hwnd, &mut pid);
+    }
+    if pid == 0 || pid == std::process::id() {
+        return Ok(None);
+    }
+
+    let mut title_buf = [0u16; 256];
+    // SAFETY: `InternalGetWindowText` reads the kernel-stored caption directly without sending
+    // `WM_GETTEXT` to the target thread, preventing hangs on frozen windows.
+    let title_len = unsafe {
+        InternalGetWindowText(target_hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32)
+    };
+    let title = if title_len > 0 {
+        let len = (title_len as usize).min(title_buf.len());
+        String::from_utf16_lossy(&title_buf[..len])
+            .trim()
+            .to_owned()
+    } else {
+        String::new()
+    };
+
+    let mut class_buf = [0u16; 256];
+    // SAFETY: `GetClassNameW` reads the window class atom directly from kernel structures.
+    let class_len =
+        unsafe { GetClassNameW(target_hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
+    let class_name = if class_len > 0 {
+        let len = (class_len as usize).min(class_buf.len());
+        String::from_utf16_lossy(&class_buf[..len])
+            .trim()
+            .to_owned()
+    } else {
+        String::new()
+    };
+
+    Ok(Some(WindowPickResult {
+        pid,
+        hwnd: target_hwnd as usize as u64,
+        title: Arc::from(title),
+        class_name: Arc::from(class_name),
+    }))
 }
 
 #[cfg(test)]
