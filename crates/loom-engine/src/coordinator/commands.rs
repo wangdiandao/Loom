@@ -323,8 +323,21 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
             }
             EngineCommand::SetProcessOrderFreeze(frozen) => {
                 if frozen {
-                    self.view_config
-                        .freeze_process_order(&self.current_snapshot.processes.rows);
+                    if self.current_snapshot.processes.rows.is_empty()
+                        && self.processes_projection_active()
+                    {
+                        let rev = self.current_snapshot.revisions.processes.saturating_add(1);
+                        let slice = self.projection.project_processes_with_query(
+                            &self.view_config,
+                            &self.parsed_query,
+                            &self.cold_cache,
+                            rev,
+                        );
+                        self.view_config.freeze_process_order(&slice.rows);
+                    } else {
+                        self.view_config
+                            .freeze_process_order(&self.current_snapshot.processes.rows);
+                    }
                     dirty.processes = true;
                 } else if self.view_config.process_order_frozen {
                     self.view_config.process_order_frozen = false;
@@ -355,6 +368,63 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                     self.view_config.details_order_frozen = false;
                     self.view_config.frozen_details_order.clear();
                     dirty.details = true;
+                }
+                push_ack(kind, reply, pending_acks);
+            }
+            EngineCommand::SetUsersOrderFreeze(frozen) => {
+                if frozen {
+                    if self.current_snapshot.users.rows.is_empty()
+                        && self.leases.is_active(MonitorDomain::Users)
+                        && (self.users_polled_once || !self.cached_user_sessions.is_empty())
+                    {
+                        let rev = self.current_snapshot.revisions.users.saturating_add(1);
+                        let slice = self.projection.project_users(
+                            &self.cached_user_sessions,
+                            &self.view_config,
+                            &self.cold_cache,
+                            rev,
+                        );
+                        self.view_config.freeze_users_order(&slice.rows);
+                    } else {
+                        self.view_config
+                            .freeze_users_order(&self.current_snapshot.users.rows);
+                    }
+                    dirty.users = true;
+                } else if self.view_config.users_order_frozen {
+                    self.view_config.users_order_frozen = false;
+                    self.view_config.frozen_users_session_order.clear();
+                    self.view_config.frozen_users_process_order.clear();
+                    dirty.users = true;
+                }
+                push_ack(kind, reply, pending_acks);
+            }
+            EngineCommand::SetAppHistoryOrderFreeze(frozen) => {
+                if frozen {
+                    if self.current_snapshot.app_history.visible_indices.is_empty()
+                        && self.leases.is_active(MonitorDomain::AppHistory)
+                        && self.app_history_polled_once
+                    {
+                        let rev = self
+                            .current_snapshot
+                            .revisions
+                            .app_history
+                            .saturating_add(1);
+                        let slice = self.projection.project_app_history(
+                            self.persisted_app_history_since,
+                            &self.persisted_app_history,
+                            &self.view_config,
+                            rev,
+                        );
+                        self.view_config.freeze_app_history_order(&slice);
+                    } else {
+                        self.view_config
+                            .freeze_app_history_order(&self.current_snapshot.app_history);
+                    }
+                    dirty.app_history = true;
+                } else if self.view_config.app_history_order_frozen {
+                    self.view_config.app_history_order_frozen = false;
+                    self.view_config.frozen_app_history_order.clear();
+                    dirty.app_history = true;
                 }
                 push_ack(kind, reply, pending_acks);
             }

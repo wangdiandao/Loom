@@ -1438,6 +1438,254 @@ fn order_freeze_locks_row_order_while_updating_metrics_and_pruning_exited_rows()
 }
 
 #[test]
+fn users_and_app_history_order_freeze_locks_row_order_while_updating_metrics() {
+    let mut engine = ProjectionEngine::new();
+    let mut scratch = ProcessSampleScratch::<()>::new();
+    let cold = ColdMetaCache::new();
+    let k1 = ProcessKey::new(101, 100);
+    let k2 = ProcessKey::new(102, 100);
+    let k3 = ProcessKey::new(201, 100);
+
+    // Tick 1: session 1 (alpha 500 MiB + beta 100 MiB = 600 MiB) > session 2 (gamma 200 MiB).
+    make_detailed_sample(
+        &mut scratch,
+        101,
+        100,
+        0,
+        1,
+        "alpha.exe",
+        ProcessCategory::App,
+        ProcessStatusFlags::empty(),
+        0,
+        500 * 1024 * 1024,
+        0,
+    );
+    make_detailed_sample(
+        &mut scratch,
+        102,
+        100,
+        0,
+        1,
+        "beta.exe",
+        ProcessCategory::App,
+        ProcessStatusFlags::empty(),
+        0,
+        100 * 1024 * 1024,
+        0,
+    );
+    make_detailed_sample(
+        &mut scratch,
+        201,
+        100,
+        0,
+        2,
+        "gamma.exe",
+        ProcessCategory::App,
+        ProcessStatusFlags::empty(),
+        0,
+        200 * 1024 * 1024,
+        0,
+    );
+    engine.ingest_process_sample(Timestamp100Ns::new(10_000_000), &scratch, 4);
+
+    let sessions = vec![
+        UserSessionRecord {
+            session_id: 1,
+            user_name: Arc::from("Alice"),
+            state: UserSessionState::Active,
+            process_count: 0,
+            cpu_permille: 0,
+            memory_bytes: 0,
+            disk_bytes_per_sec: 0,
+            net_bytes_per_sec: 0,
+            processes: Vec::new(),
+        },
+        UserSessionRecord {
+            session_id: 2,
+            user_name: Arc::from("Bob"),
+            state: UserSessionState::Active,
+            process_count: 0,
+            cpu_permille: 0,
+            memory_bytes: 0,
+            disk_bytes_per_sec: 0,
+            net_bytes_per_sec: 0,
+            processes: Vec::new(),
+        },
+    ];
+    let mut cfg = ViewProjectionConfig {
+        users_sort_column: UsersSortColumn::Memory,
+        users_sort_direction: SortDirection::Descending,
+        app_history_sort_column: AppHistorySortColumn::CpuTime,
+        app_history_sort_direction: SortDirection::Descending,
+        ..ViewProjectionConfig::default()
+    };
+    cfg.users_expanded.insert(1);
+
+    let u1 = engine.project_users(&sessions, &cfg, &cold, 1);
+    let u1_ids: Vec<(bool, u32)> = u1
+        .rows
+        .iter()
+        .map(|r| match r {
+            UsersRowProjection::Session { session_id, .. } => (true, *session_id),
+            UsersRowProjection::Process { process, .. } => (false, process.key.pid),
+        })
+        .collect();
+    assert_eq!(
+        u1_ids,
+        vec![(true, 1), (false, 101), (false, 102), (true, 2)]
+    );
+
+    // Freeze Users order, then invert session & child memory so session 2 > session 1 and beta > alpha.
+    cfg.freeze_users_order(&u1.rows);
+    scratch.clear();
+    make_detailed_sample(
+        &mut scratch,
+        101,
+        100,
+        0,
+        1,
+        "alpha.exe",
+        ProcessCategory::App,
+        ProcessStatusFlags::empty(),
+        0,
+        40 * 1024 * 1024,
+        0,
+    );
+    make_detailed_sample(
+        &mut scratch,
+        102,
+        100,
+        0,
+        1,
+        "beta.exe",
+        ProcessCategory::App,
+        ProcessStatusFlags::empty(),
+        0,
+        300 * 1024 * 1024,
+        0,
+    );
+    make_detailed_sample(
+        &mut scratch,
+        201,
+        100,
+        0,
+        2,
+        "gamma.exe",
+        ProcessCategory::App,
+        ProcessStatusFlags::empty(),
+        0,
+        900 * 1024 * 1024,
+        0,
+    );
+    engine.ingest_process_sample(Timestamp100Ns::new(20_000_000), &scratch, 4);
+
+    let u2 = engine.project_users(&sessions, &cfg, &cold, 2);
+    let u2_rows: Vec<(bool, u32, u64)> = u2
+        .rows
+        .iter()
+        .map(|r| match r {
+            UsersRowProjection::Session {
+                session_id,
+                memory_bytes,
+                ..
+            } => (true, *session_id, *memory_bytes),
+            UsersRowProjection::Process { process, .. } => {
+                (false, process.key.pid, process.memory_bytes)
+            }
+        })
+        .collect();
+    // Order stays session 1 (alpha -> beta) -> session 2 while live memory updates in place!
+    assert_eq!(
+        u2_rows,
+        vec![
+            (true, 1, 340 * 1024 * 1024),
+            (false, k1.pid, 40 * 1024 * 1024),
+            (false, k2.pid, 300 * 1024 * 1024),
+            (true, 2, 900 * 1024 * 1024),
+        ]
+    );
+
+    // Unfreezing immediately re-sorts session 2 ahead of session 1, and beta ahead of alpha.
+    cfg.users_order_frozen = false;
+    cfg.frozen_users_session_order.clear();
+    cfg.frozen_users_process_order.clear();
+    let u3 = engine.project_users(&sessions, &cfg, &cold, 3);
+    let u3_ids: Vec<(bool, u32)> = u3
+        .rows
+        .iter()
+        .map(|r| match r {
+            UsersRowProjection::Session { session_id, .. } => (true, *session_id),
+            UsersRowProjection::Process { process, .. } => (false, process.key.pid),
+        })
+        .collect();
+    assert_eq!(
+        u3_ids,
+        vec![(true, 2), (true, 1), (false, k2.pid), (false, k1.pid)]
+    );
+    let _ = k3;
+
+    // AppHistory: verify order freeze preserves app_id ordering while cumulative CPU updates.
+    let persisted = vec![
+        AppHistoryRecord {
+            app_id: Arc::from("alpha.exe"),
+            name: Arc::from("Alpha"),
+            cpu_time_100ns: 500,
+            network_bytes: 0,
+            metered_network_bytes: 0,
+        },
+        AppHistoryRecord {
+            app_id: Arc::from("beta.exe"),
+            name: Arc::from("Beta"),
+            cpu_time_100ns: 100,
+            network_bytes: 0,
+            metered_network_bytes: 0,
+        },
+    ];
+    let h1 = engine.project_app_history(Some(1), &persisted, &cfg, 1);
+    let h1_ids: Vec<&str> = h1
+        .visible_indices
+        .iter()
+        .map(|&i| h1.items[i].app_id.as_ref())
+        .collect();
+    assert_eq!(h1_ids, vec!["alpha.exe", "beta.exe"]);
+
+    cfg.freeze_app_history_order(&h1);
+    let updated_persisted = vec![
+        AppHistoryRecord {
+            app_id: Arc::from("alpha.exe"),
+            name: Arc::from("Alpha"),
+            cpu_time_100ns: 550,
+            network_bytes: 0,
+            metered_network_bytes: 0,
+        },
+        AppHistoryRecord {
+            app_id: Arc::from("beta.exe"),
+            name: Arc::from("Beta"),
+            cpu_time_100ns: 900,
+            network_bytes: 0,
+            metered_network_bytes: 0,
+        },
+    ];
+    let h2 = engine.project_app_history(Some(1), &updated_persisted, &cfg, 2);
+    let h2_rows: Vec<(&str, u64)> = h2
+        .visible_indices
+        .iter()
+        .map(|&i| (h2.items[i].app_id.as_ref(), h2.items[i].cpu_time_100ns))
+        .collect();
+    assert_eq!(h2_rows, vec![("alpha.exe", 550), ("beta.exe", 900)]);
+
+    cfg.app_history_order_frozen = false;
+    cfg.frozen_app_history_order.clear();
+    let h3 = engine.project_app_history(Some(1), &updated_persisted, &cfg, 3);
+    let h3_ids: Vec<&str> = h3
+        .visible_indices
+        .iter()
+        .map(|&i| h3.items[i].app_id.as_ref())
+        .collect();
+    assert_eq!(h3_ids, vec!["beta.exe", "alpha.exe"]);
+}
+
+#[test]
 fn sort_deadband_suppresses_small_jitter_reorders_on_threshold_and_resets_on_config_change() {
     let mut engine = ProjectionEngine::new();
     let mut scratch = ProcessSampleScratch::<()>::new();

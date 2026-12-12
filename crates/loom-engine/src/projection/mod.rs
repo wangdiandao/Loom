@@ -22,12 +22,12 @@ use std::time::Instant;
 use loom_config::AppSettings;
 use loom_pal_api::ProcessSampleScratch;
 use loom_types::{
-    AppHistorySortColumn, DetailsRowProjection, DetailsSortColumn, DetailsViewMode,
-    DiskDeviceSlice, GpuAdapterSlice, HardwareStaticInfo, HistoryRing, NetAdapterSlice,
-    PlatformProfile, ProcessCategory, ProcessKey, ProcessRowKind, ProcessRowProjection,
-    ProcessSocketRecord, ProcessSortColumn, ProcessStatusFlags, ProcessViewMode,
-    ServicesSortColumn, SortDirection, StartupSortColumn, SystemPerfSample, Timestamp100Ns,
-    UsersSortColumn,
+    AppHistorySlice, AppHistorySortColumn, DetailsRowProjection, DetailsSortColumn,
+    DetailsViewMode, DiskDeviceSlice, GpuAdapterSlice, HardwareStaticInfo, HistoryRing,
+    NetAdapterSlice, PlatformProfile, ProcessCategory, ProcessKey, ProcessRowKind,
+    ProcessRowProjection, ProcessSocketRecord, ProcessSortColumn, ProcessStatusFlags,
+    ProcessViewMode, ServicesSortColumn, SortDirection, StartupSortColumn, SystemPerfSample,
+    Timestamp100Ns, UsersRowProjection, UsersSortColumn,
 };
 
 pub use deadband_sort::{
@@ -89,10 +89,20 @@ pub struct ViewProjectionConfig {
     pub users_sort_direction: SortDirection,
     /// Expanded OS session IDs in the Users view.
     pub users_expanded: HashSet<u32>,
+    /// Whether Users table session and child-process row order is currently frozen in place.
+    pub users_order_frozen: bool,
+    /// Captured OS session ID order honored while `users_order_frozen` is `true`.
+    pub frozen_users_session_order: Vec<u32>,
+    /// Captured child [`ProcessKey`] order honored while `users_order_frozen` is `true`.
+    pub frozen_users_process_order: Vec<ProcessKey>,
     /// App History table sort column.
     pub app_history_sort_column: AppHistorySortColumn,
     /// App History table sort direction.
     pub app_history_sort_direction: SortDirection,
+    /// Whether App History table row order is currently frozen in place.
+    pub app_history_order_frozen: bool,
+    /// Captured `app_id` order honored while `app_history_order_frozen` is `true`.
+    pub frozen_app_history_order: Vec<Arc<str>>,
     /// Whether `msedgewebview2.exe` subprocesses are grouped under their host app on Windows.
     pub webview2_host_grouping: bool,
     /// Whether advisory resource-leak warnings are attached to projected rows.
@@ -128,8 +138,13 @@ impl Default for ViewProjectionConfig {
             users_sort_column: UsersSortColumn::Cpu,
             users_sort_direction: SortDirection::Descending,
             users_expanded: HashSet::new(),
+            users_order_frozen: false,
+            frozen_users_session_order: Vec::new(),
+            frozen_users_process_order: Vec::new(),
             app_history_sort_column: AppHistorySortColumn::CpuTime,
             app_history_sort_direction: SortDirection::Descending,
+            app_history_order_frozen: false,
+            frozen_app_history_order: Vec::new(),
             webview2_host_grouping: true,
             show_leak_warnings: true,
             leak_ignored_paths: Vec::new(),
@@ -169,6 +184,38 @@ impl ViewProjectionConfig {
         self.frozen_details_order.clear();
         self.frozen_details_order.extend(rows.iter().map(|r| r.key));
         self.details_order_frozen = true;
+    }
+
+    /// Captures the current displayed session and child-process row order from a
+    /// [`loom_types::UsersSlice`] and enables [`Self::users_order_frozen`].
+    pub fn freeze_users_order(&mut self, rows: &[UsersRowProjection]) {
+        self.frozen_users_session_order.clear();
+        self.frozen_users_process_order.clear();
+        for row in rows {
+            match row {
+                UsersRowProjection::Session { session_id, .. } => {
+                    self.frozen_users_session_order.push(*session_id);
+                }
+                UsersRowProjection::Process { process, .. } => {
+                    self.frozen_users_process_order.push(process.key);
+                }
+            }
+        }
+        self.users_order_frozen = true;
+    }
+
+    /// Captures the current displayed `app_id` row order from an [`AppHistorySlice`]
+    /// and enables [`Self::app_history_order_frozen`].
+    pub fn freeze_app_history_order(&mut self, slice: &AppHistorySlice) {
+        self.frozen_app_history_order.clear();
+        self.frozen_app_history_order.extend(
+            slice
+                .visible_indices
+                .iter()
+                .filter_map(|&idx| slice.items.get(idx))
+                .map(|rec| Arc::clone(&rec.app_id)),
+        );
+        self.app_history_order_frozen = true;
     }
 }
 

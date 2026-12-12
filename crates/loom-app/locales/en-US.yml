@@ -527,7 +527,7 @@ app_history:
   empty: "No application history records match the current filter."
 
 shell_hotkeys:
-  frozen_badge: "Frozen (Ctrl)"
+  frozen_badge: "Sort frozen (Ctrl)"
   paused_badge: "Paused"
   paused_tooltip: "Updates paused — click or press Space to resume"
   tools_tooltip: "Shell tools and actions"

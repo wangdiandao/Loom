@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use loom_types::{
-    AppHistoryRecord, AppHistorySlice, AppHistorySortColumn, ProcessCategory, ProcessStatusFlags,
-    ServiceRecord, ServiceState, ServicesSlice, ServicesSortColumn, SortDirection, StartupEntry,
-    StartupImpact, StartupSlice, StartupSortColumn, UserSessionProcess, UserSessionRecord,
-    UserSessionState, UsersRowProjection, UsersSlice, UsersSortColumn,
+    AppHistoryRecord, AppHistorySlice, AppHistorySortColumn, ProcessCategory, ProcessKey,
+    ProcessStatusFlags, ServiceRecord, ServiceState, ServicesSlice, ServicesSortColumn,
+    SortDirection, StartupEntry, StartupImpact, StartupSlice, StartupSortColumn,
+    UserSessionProcess, UserSessionRecord, UserSessionState, UsersRowProjection, UsersSlice,
+    UsersSortColumn,
 };
 
 use super::state::{
@@ -141,6 +142,7 @@ impl ProjectionEngine {
             };
             entries.push(SchwartzEntry {
                 index: idx,
+                frozen_rank: usize::MAX,
                 numeric,
                 primary_str,
                 tie_str,
@@ -214,6 +216,7 @@ impl ProjectionEngine {
             };
             entries.push(SchwartzEntry {
                 index: idx,
+                frozen_rank: usize::MAX,
                 numeric,
                 primary_str,
                 tie_str,
@@ -309,8 +312,18 @@ impl ProjectionEngine {
 
         let arena = &mut self.scratch.folded_arena;
         let entries = &mut self.scratch.schwartz_entries;
+        let frozen_ranks = &mut self.scratch.frozen_app_history_ranks;
         arena.clear();
         entries.clear();
+        frozen_ranks.clear();
+        let use_frozen =
+            config.app_history_order_frozen && !config.frozen_app_history_order.is_empty();
+        if use_frozen {
+            frozen_ranks.reserve(config.frozen_app_history_order.len());
+            for (rank, app_id) in config.frozen_app_history_order.iter().enumerate() {
+                frozen_ranks.entry(Arc::clone(app_id)).or_insert(rank);
+            }
+        }
 
         for (idx, record) in items.iter().enumerate() {
             if !query_lower.is_empty()
@@ -326,8 +339,17 @@ impl ProjectionEngine {
                 AppHistorySortColumn::Network => (record.network_bytes, (0, 0)),
                 AppHistorySortColumn::MeteredNetwork => (record.metered_network_bytes, (0, 0)),
             };
+            let frozen_rank = if use_frozen {
+                frozen_ranks
+                    .get(&record.app_id)
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            } else {
+                usize::MAX
+            };
             entries.push(SchwartzEntry {
                 index: idx,
+                frozen_rank,
                 numeric,
                 primary_str,
                 tie_str,
@@ -335,6 +357,10 @@ impl ProjectionEngine {
         }
 
         entries.sort_by(|a, b| {
+            let frozen_ord = a.frozen_rank.cmp(&b.frozen_rank);
+            if frozen_ord != std::cmp::Ordering::Equal {
+                return frozen_ord;
+            }
             let ord = if is_str_col {
                 arena.slice(a.primary_str).cmp(arena.slice(b.primary_str))
             } else {
@@ -436,8 +462,30 @@ impl ProjectionEngine {
         let arena = &mut self.scratch.folded_arena;
         let session_entries = &mut self.scratch.schwartz_entries;
         let child_entries = &mut self.scratch.schwartz_children;
+        let frozen_session_ranks = &mut self.scratch.frozen_session_ranks;
+        let frozen_proc_ranks = &mut self.scratch.frozen_ranks;
         arena.clear();
         session_entries.clear();
+        frozen_session_ranks.clear();
+        frozen_proc_ranks.clear();
+
+        let use_frozen_sessions =
+            config.users_order_frozen && !config.frozen_users_session_order.is_empty();
+        if use_frozen_sessions {
+            frozen_session_ranks.reserve(config.frozen_users_session_order.len());
+            for (rank, &session_id) in config.frozen_users_session_order.iter().enumerate() {
+                frozen_session_ranks.entry(session_id).or_insert(rank);
+            }
+        }
+        let use_frozen_procs =
+            config.users_order_frozen && !config.frozen_users_process_order.is_empty();
+        if use_frozen_procs {
+            frozen_proc_ranks.reserve(config.frozen_users_process_order.len());
+            for (rank, &key) in config.frozen_users_process_order.iter().enumerate() {
+                frozen_proc_ranks.entry(key).or_insert(rank);
+            }
+        }
+        let child_frozen_ranks = use_frozen_procs.then_some(&*frozen_proc_ranks);
 
         for (idx, session) in sessions.iter().enumerate() {
             let (numeric, primary_str) = match sort_col {
@@ -450,8 +498,17 @@ impl ProjectionEngine {
                 UsersSortColumn::Disk => (session.disk_bytes_per_sec, (0, 0)),
                 UsersSortColumn::Network => (session.net_bytes_per_sec, (0, 0)),
             };
+            let frozen_rank = if use_frozen_sessions {
+                frozen_session_ranks
+                    .get(&session.session_id)
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            } else {
+                usize::MAX
+            };
             session_entries.push(SchwartzEntry {
                 index: idx,
+                frozen_rank,
                 numeric,
                 primary_str,
                 tie_str: (0, 0),
@@ -459,6 +516,10 @@ impl ProjectionEngine {
         }
 
         session_entries.sort_by(|a, b| {
+            let frozen_ord = a.frozen_rank.cmp(&b.frozen_rank);
+            if frozen_ord != std::cmp::Ordering::Equal {
+                return frozen_ord;
+            }
             let ord = if is_str_col {
                 arena.slice(a.primary_str).cmp(arena.slice(b.primary_str))
             } else {
@@ -502,6 +563,7 @@ impl ProjectionEngine {
                         None,
                         sort_col,
                         sort_dir,
+                        child_frozen_ranks,
                         arena,
                         child_entries,
                         &mut rows,
@@ -522,8 +584,12 @@ impl ProjectionEngine {
                         let tie_str = arena.push_folded(&proc_item.display_name);
                         let (numeric, primary_str) =
                             user_child_sort_key(proc_item, sort_col, tie_str);
+                        let frozen_rank = child_frozen_ranks
+                            .and_then(|ranks| ranks.get(&proc_item.key).copied())
+                            .unwrap_or(usize::MAX);
                         child_entries.push(SchwartzEntry {
                             index: p_idx,
+                            frozen_rank,
                             numeric,
                             primary_str,
                             tie_str,
@@ -567,6 +633,7 @@ impl ProjectionEngine {
                         None,
                         sort_col,
                         sort_dir,
+                        child_frozen_ranks,
                         arena,
                         child_entries,
                         &mut rows,
@@ -746,11 +813,13 @@ fn user_child_sort_key(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_sorted_user_children(
     session: &UserSessionRecord,
     filter_indices: Option<&[usize]>,
     sort_col: UsersSortColumn,
     sort_dir: SortDirection,
+    frozen_proc_ranks: Option<&HashMap<ProcessKey, usize, FastBuildHasher>>,
     arena: &mut FoldedKeyArena,
     child_entries: &mut Vec<SchwartzEntry>,
     rows: &mut Vec<UsersRowProjection>,
@@ -761,8 +830,12 @@ fn push_sorted_user_children(
             let proc_item = &session.processes[p_idx];
             let tie_str = arena.push_folded(&proc_item.display_name);
             let (numeric, primary_str) = user_child_sort_key(proc_item, sort_col, tie_str);
+            let frozen_rank = frozen_proc_ranks
+                .and_then(|ranks| ranks.get(&proc_item.key).copied())
+                .unwrap_or(usize::MAX);
             child_entries.push(SchwartzEntry {
                 index: p_idx,
+                frozen_rank,
                 numeric,
                 primary_str,
                 tie_str,
@@ -772,8 +845,12 @@ fn push_sorted_user_children(
         for (p_idx, proc_item) in session.processes.iter().enumerate() {
             let tie_str = arena.push_folded(&proc_item.display_name);
             let (numeric, primary_str) = user_child_sort_key(proc_item, sort_col, tie_str);
+            let frozen_rank = frozen_proc_ranks
+                .and_then(|ranks| ranks.get(&proc_item.key).copied())
+                .unwrap_or(usize::MAX);
             child_entries.push(SchwartzEntry {
                 index: p_idx,
+                frozen_rank,
                 numeric,
                 primary_str,
                 tie_str,
@@ -793,6 +870,10 @@ fn sort_and_emit_user_children(
 ) {
     let is_str_col = matches!(sort_col, UsersSortColumn::User);
     child_entries.sort_by(|a, b| {
+        let frozen_ord = a.frozen_rank.cmp(&b.frozen_rank);
+        if frozen_ord != std::cmp::Ordering::Equal {
+            return frozen_ord;
+        }
         let ord = if is_str_col {
             arena.slice(a.primary_str).cmp(arena.slice(b.primary_str))
         } else {

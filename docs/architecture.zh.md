@@ -248,13 +248,13 @@ crates/loom-app/src/
 
 | 界面区域 / 视觉元素 | 选用的 `gpui-kit` (`gpui-component`) 控件 | 组合实现方式（无自定义绘制） |
 | :--- | :--- | :--- |
-| **窗口顶栏与全局搜索** | `Root` + `TitleBar` + `Input` | 居中搜索框支持结构化语法（`,` 或、空格与、`!`/`-` 取反、`pid:`、`user:`、`cpu:`、`mem:`、`status:`、按需 `:PORT`）与键盘快捷键（`Ctrl+F`、`Ctrl+1..8`、`F5`、`Space`、按住 `Ctrl` 临时冻结） |
+| **窗口顶栏与全局搜索** | `Root` + `TitleBar` + `Input` | 居中搜索框支持结构化语法（`,` 或、空格与、`!`/`-` 取反、`pid:`、`user:`、`cpu:`、`mem:`、`status:`、按需 `:PORT`）与键盘快捷键（`Ctrl+F`、`Ctrl+1..8`、`F5`、`Space`、按住 `Ctrl` 冻结行排序） |
 | **左侧导航与底部设置** | `Sidebar`、`SidebarMenu`、`SidebarMenuItem`、`SidebarFooter` | 汉堡按钮控制 `.collapsed(bool)` 展开/图标态，底部固定「设置」 |
-| **虚拟化业务表格与树表** | `DataTable` + `TableState<D>` + `TableDelegate` | 首列左固定（`fixed_left`）组合 `h_flex().pl(px(depth * 16.))` + 轻量折叠箭头 + 降采样 `Img`；指标列统一等宽字体（`NumberShaping` 友好）；滚动列双向虚拟化与视口脏检查 + 滚动突发合并；默认排序迟滞 + 按住 `Ctrl` 临时冻结；防公式注入 UTF-8 BOM CSV 导出；WebView2 宿主归因与零系统调用泄漏预警标识；表级单一右键菜单与坐标列命中 |
+| **虚拟化业务表格与树表** | `DataTable` + `TableState<D>` + `TableDelegate` | 首列左固定（`fixed_left`）组合 `h_flex().pl(px(depth * 16.))` + 轻量折叠箭头 + 降采样 `Img`；指标列统一等宽字体（`NumberShaping` 友好）；滚动列双向虚拟化与视口脏检查 + 滚动突发合并；默认排序迟滞 + 按住 `Ctrl` 冻结行排序（实时指标持续刷新）；防公式注入 UTF-8 BOM CSV 导出；WebView2 宿主归因与零系统调用泄漏预警标识；表级单一右键菜单与坐标列命中 |
 | **多级右键菜单** | `PopupMenu` / `.context_menu(...)` | 支持勾选标记（`✓ 效能模式`）、挂起/恢复、重启资源管理器、文件占用查找、复制摘要、分隔线与二级子菜单（`设置优先级 >`、`资源值 >`） |
 | **性能页左栏设备微缩波形图** | `v_virtual_list` + `AreaChart` / `Plot` | 缺口感知微缩波形卡片（支持「经典」线性与「平滑」单调三次连续流双模式），磁盘/网卡保持打开期稳定排序（`merge_stable_order`）、阶梯网卡坐标与诚实的「休眠 (D3)」/ `—` GPU 读数 |
 | **CPU 总体+内核双层图 & 多核网格** | 多序列 `AreaChart` / `Plot` + 自适应网格容器 | 总体视图与每逻辑核网格均支持双序列渲染总利用率与每核内核时间（`per_core_kernel_history`）渐变；自适应逻辑核网格（`compute_core_grid_layout`，`8%` 缩放迟滞与 `Full`/`Short`/`Hidden` 渐进标题）按 `P`/`E`/`LP-E` 异构着色 |
-| **磁盘双图 / 网卡吞吐 / GPU 多引擎** | `AreaChart` / `Plot` + `Select` | 支持「经典」与 Argus 风格「平滑」（单调三次 Hermite 样条 + 帧同步连续横滚，暂停/冻结/后台自动停帧零空转）渲染模式；阶梯纵轴上限（`stepped_throughput_ceiling` / `stepped_network_ceiling`）消除抖动；GPU `2×2` 网格按 `>= 1%` 峰值自动优选活跃引擎（`select_active_gpu_engines`）并尊重用户 `Select` 覆盖 |
+| **磁盘双图 / 网卡吞吐 / GPU 多引擎** | `AreaChart` / `Plot` + `Select` | 支持「经典」与 Argus 风格「平滑」（单调三次 Hermite 样条 + 帧同步连续横滚，暂停/后台自动停帧零空转）渲染模式；阶梯纵轴上限（`stepped_throughput_ceiling` / `stepped_network_ceiling`）消除抖动；GPU `2×2` 网格按 `>= 1%` 峰值自动优选活跃引擎（`select_active_gpu_engines`）并尊重用户 `Select` 覆盖 |
 | **内存组成四段比例条** | `h_flex` + `relative(ratio)` + `Tooltip` | Flexbox 相对宽度色块拼接「使用中 / 已修改 / 备用 / 可用」，每段挂载 `Tooltip` |
 | **运行新任务 / 相关性 / 等待链 / 文件占用 / 托盘** | `Dialog`、`Input`、`Checkbox`、`Tree`、`Notification` | 等待链阻塞树使用 `Tree`；Restart Manager 文件占用弹窗列出锁持有进程；`ElevationRequired` 弹出提权 `Notification`；常驻托盘提供「显示 Loom / 退出」与两级休眠唤醒 |
 

@@ -343,6 +343,7 @@ impl FoldedKeyArena {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SchwartzEntry {
     pub(super) index: usize,
+    pub(super) frozen_rank: usize,
     pub(super) numeric: u64,
     pub(super) primary_str: (u32, u32),
     pub(super) tie_str: (u32, u32),
@@ -367,6 +368,8 @@ pub(super) struct DetailsStaticOrderCache {
 #[derive(Debug, Default)]
 pub(super) struct ProjectionScratch {
     pub(super) frozen_ranks: HashMap<ProcessKey, usize, FastBuildHasher>,
+    pub(super) frozen_session_ranks: HashMap<u32, usize, FastBuildHasher>,
+    pub(super) frozen_app_history_ranks: HashMap<Arc<str>, usize, FastBuildHasher>,
     pub(super) dense_frozen_ranks: Vec<usize>,
     pub(super) dense_deadband: Vec<DenseDeadbandEntry>,
     pub(super) bool_mask_a: Vec<bool>,
@@ -398,6 +401,8 @@ impl ProjectionScratch {
     pub(super) fn with_capacity(cap: usize) -> Self {
         Self {
             frozen_ranks: HashMap::with_capacity_and_hasher(cap, FastBuildHasher),
+            frozen_session_ranks: HashMap::with_capacity_and_hasher(8, FastBuildHasher),
+            frozen_app_history_ranks: HashMap::with_capacity_and_hasher(64, FastBuildHasher),
             dense_frozen_ranks: Vec::with_capacity(cap),
             dense_deadband: Vec::with_capacity(cap),
             bool_mask_a: Vec::with_capacity(cap),

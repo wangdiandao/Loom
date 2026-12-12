@@ -371,15 +371,7 @@ impl PerformanceView {
 
 impl Render for PerformanceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (
-            perf_rev,
-            perf,
-            platform_kind,
-            sidebar_collapsed,
-            chart_mode,
-            refresh_speed,
-            temp_frozen,
-        ) = {
+        let (perf_rev, perf, platform_kind, sidebar_collapsed, chart_mode, refresh_speed) = {
             let store = self.store.read(cx);
             let snap = store.snapshot();
             let settings = store.settings();
@@ -390,7 +382,6 @@ impl Render for PerformanceView {
                 settings.sidebar_collapsed,
                 settings.performance_chart_mode,
                 settings.refresh_speed,
-                store.is_temp_frozen(),
             )
         };
         let colors = LoomSemanticColors::from_theme(cx.theme());
@@ -400,12 +391,8 @@ impl Render for PerformanceView {
         self.series_cache.sync(perf_rev, &perf);
 
         let now = Instant::now();
-        self.smooth_clock.on_snapshot(
-            perf.latest.timestamp,
-            refresh_speed.interval_ms(),
-            temp_frozen,
-            now,
-        );
+        self.smooth_clock
+            .on_snapshot(perf.latest.timestamp, refresh_speed.interval_ms(), now);
         let chart_style = match chart_mode {
             PerformanceChartMode::Classic => ChartRenderStyle::Classic,
             PerformanceChartMode::Smooth => {

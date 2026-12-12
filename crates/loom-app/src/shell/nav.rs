@@ -88,6 +88,16 @@ impl Route {
         }
     }
 
+    /// Returns `true` when this route displays a live-updating sortable table
+    /// whose row order can be temporarily locked by holding `Ctrl`.
+    #[inline]
+    pub(crate) const fn supports_order_freeze(self) -> bool {
+        matches!(
+            self,
+            Self::Processes | Self::Details | Self::Users | Self::AppHistory
+        )
+    }
+
     /// Maps a persisted [`StartupPage`] preference to its corresponding [`Route`].
     #[inline]
     pub(crate) const fn from_startup_page(page: StartupPage) -> Self {
