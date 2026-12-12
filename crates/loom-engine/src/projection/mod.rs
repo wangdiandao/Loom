@@ -17,7 +17,7 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use loom_config::AppSettings;
 use loom_pal_api::ProcessSampleScratch;
@@ -35,8 +35,14 @@ pub use deadband_sort::{
 };
 use state::{
     ComputedProcess, DeltaTracker, DetailsSortSignature, LiveAppHistoryEntry, ProcSortSignature,
-    ProjectionScratch, StringInterner, effective_status_with_entry,
+    ProjectionScratch, StringInterner, TerminatedGhost, effective_status_with_entry,
 };
+
+/// Default highlight duration (`2 s`) for transient `New` and `Terminated` process rows.
+pub const PROCESS_LIFECYCLE_DURATION: Duration = Duration::from_secs(2);
+
+/// Upper bound on concurrently retained `Terminated` ghost rows to bound memory under churn.
+const MAX_TERMINATED_GHOSTS: usize = 256;
 
 use crate::leaks::{LeakDetector, LeakDetectorConfig, LeakSampleInput};
 use crate::slow_lane::ColdMetaCache;
@@ -111,6 +117,8 @@ pub struct ViewProjectionConfig {
     pub leak_ignored_paths: Vec<String>,
     /// Whether core OS system processes (except interactive shells) are hidden in process tables.
     pub hide_windows_system_processes: bool,
+    /// Whether newly spawned (`New`) and recently exited (`Terminated`) processes are highlighted.
+    pub highlight_process_lifecycle: bool,
 }
 
 impl Default for ViewProjectionConfig {
@@ -149,6 +157,7 @@ impl Default for ViewProjectionConfig {
             show_leak_warnings: true,
             leak_ignored_paths: Vec::new(),
             hide_windows_system_processes: false,
+            highlight_process_lifecycle: true,
         }
     }
 }
@@ -162,6 +171,7 @@ impl ViewProjectionConfig {
             show_leak_warnings: settings.show_leak_warnings,
             leak_ignored_paths: settings.leak_ignored_paths.clone(),
             hide_windows_system_processes: settings.hide_windows_system_processes,
+            highlight_process_lifecycle: settings.highlight_process_lifecycle,
             ..Self::default()
         }
     }
@@ -228,7 +238,14 @@ pub struct ProjectionEngine {
     latest_timestamp: Timestamp100Ns,
     latest_perf: SystemPerfSample,
     computed: Vec<ComputedProcess>,
+    prev_computed_scratch: Vec<ComputedProcess>,
     seen_keys_scratch: HashSet<ProcessKey, FastBuildHasher>,
+    prev_live_keys_scratch: HashSet<ProcessKey, FastBuildHasher>,
+    lifecycle_duration_100ns: u64,
+    lifecycle_tracking_enabled: bool,
+    lifecycle_baseline_established: bool,
+    lifecycle_new_until: HashMap<ProcessKey, Timestamp100Ns, FastBuildHasher>,
+    terminated_ghosts: Vec<TerminatedGhost>,
     tree_links_scratch: Vec<(ProcessKey, u32)>,
     latest_tree: ProcessTree,
     total_cpu_permille: u16,
@@ -239,6 +256,8 @@ pub struct ProjectionEngine {
     disk_io_is_physical: bool,
     cpu_history: HistoryRing<60>,
     cpu_kernel_history: HistoryRing<60>,
+    cpu_interrupt_history: HistoryRing<60>,
+    cpu_dpc_history: HistoryRing<60>,
     mem_history: HistoryRing<60>,
     per_core_permille: Vec<u16>,
     per_core_history: Vec<HistoryRing<60>>,
@@ -291,7 +310,14 @@ impl ProjectionEngine {
             latest_timestamp: Timestamp100Ns::default(),
             latest_perf: SystemPerfSample::default(),
             computed: Vec::with_capacity(512),
+            prev_computed_scratch: Vec::with_capacity(512),
             seen_keys_scratch: HashSet::with_capacity_and_hasher(512, FastBuildHasher),
+            prev_live_keys_scratch: HashSet::with_capacity_and_hasher(512, FastBuildHasher),
+            lifecycle_duration_100ns: duration_to_100ns(PROCESS_LIFECYCLE_DURATION),
+            lifecycle_tracking_enabled: true,
+            lifecycle_baseline_established: false,
+            lifecycle_new_until: HashMap::with_capacity_and_hasher(64, FastBuildHasher),
+            terminated_ghosts: Vec::with_capacity(32),
             tree_links_scratch: Vec::with_capacity(512),
             latest_tree: ProcessTree::default(),
             total_cpu_permille: 0,
@@ -302,6 +328,8 @@ impl ProjectionEngine {
             disk_io_is_physical: true,
             cpu_history: HistoryRing::new(),
             cpu_kernel_history: HistoryRing::new(),
+            cpu_interrupt_history: HistoryRing::new(),
+            cpu_dpc_history: HistoryRing::new(),
             mem_history: HistoryRing::new(),
             per_core_permille: Vec::new(),
             per_core_history: Vec::new(),
@@ -333,6 +361,67 @@ impl ProjectionEngine {
             self.disk_io_is_physical = is_physical;
             self.delta_tracker.reset_disk_baselines();
         }
+    }
+
+    /// Enables or disables tracking of transient `New` and `Terminated` process highlights.
+    ///
+    /// Disabling immediately clears any retained ghost rows and active `New` markers.
+    pub fn set_lifecycle_tracking_enabled(&mut self, enabled: bool) {
+        self.lifecycle_tracking_enabled = enabled;
+        if !enabled {
+            self.lifecycle_new_until.clear();
+            self.terminated_ghosts.clear();
+        }
+    }
+
+    /// Configures the highlight retention duration for `New` and `Terminated` processes.
+    pub fn set_lifecycle_duration(&mut self, duration: Duration) {
+        self.lifecycle_duration_100ns = duration_to_100ns(duration);
+        if self.lifecycle_duration_100ns == 0 {
+            self.lifecycle_new_until.clear();
+            self.terminated_ghosts.clear();
+        }
+    }
+
+    /// Resets the lifecycle baseline so the next sample tick establishes a fresh baseline
+    /// without marking existing processes `New` or previously-seen processes `Terminated`
+    /// (used on dormancy resume, pause gaps, or sampling discontinuities).
+    pub fn reset_lifecycle_baseline(&mut self) {
+        self.lifecycle_baseline_established = false;
+        self.lifecycle_new_until.clear();
+        self.terminated_ghosts.clear();
+    }
+
+    /// Returns `true` if `key` is currently retained as a `Terminated` ghost row.
+    #[inline]
+    pub fn is_terminated_ghost(&self, key: ProcessKey) -> bool {
+        self.terminated_ghosts.iter().any(|g| g.proc.key == key)
+    }
+
+    /// Returns `true` if `key` is present in the latest live process sample.
+    #[inline]
+    pub fn is_live(&self, key: ProcessKey) -> bool {
+        self.seen_keys_scratch.contains(&key)
+    }
+
+    /// Resolves a numeric OS `pid` to its live [`ProcessKey`] in the latest sample, if present.
+    #[inline]
+    pub fn resolve_pid(&self, pid: u32) -> Option<ProcessKey> {
+        self.computed
+            .iter()
+            .filter(|p| p.key.pid == pid)
+            .max_by_key(|p| p.key.create_time_100ns)
+            .map(|p| p.key)
+    }
+
+    /// Iterates over all [`ProcessKey`]s whose cold metadata should be retained in cache
+    /// (both live processes and active `Terminated` ghost rows).
+    #[inline]
+    pub fn retained_keys(&self) -> impl Iterator<Item = ProcessKey> + '_ {
+        self.computed
+            .iter()
+            .map(|p| p.key)
+            .chain(self.terminated_ghosts.iter().map(|g| g.proc.key))
     }
 
     /// Replaces the cached on-demand listening `(pid, local_port)` lookup set.
@@ -405,7 +494,12 @@ impl ProjectionEngine {
         );
         let mem_total_bytes = scratch.perf.mem_total_bytes;
 
+        std::mem::swap(&mut self.computed, &mut self.prev_computed_scratch);
         self.computed.clear();
+        std::mem::swap(
+            &mut self.seen_keys_scratch,
+            &mut self.prev_live_keys_scratch,
+        );
         self.seen_keys_scratch.clear();
         self.tree_links_scratch.clear();
 
@@ -501,6 +595,51 @@ impl ProjectionEngine {
         self.delta_tracker.finish_tick(timestamp);
         self.latest_tree.rebuild(&self.tree_links_scratch);
         self.latest_timestamp = timestamp;
+
+        if !self.lifecycle_baseline_established {
+            self.lifecycle_baseline_established = true;
+            self.lifecycle_new_until.clear();
+            self.terminated_ghosts.clear();
+            self.prev_computed_scratch.clear();
+        } else if self.lifecycle_tracking_enabled && self.lifecycle_duration_100ns > 0 {
+            self.lifecycle_new_until
+                .retain(|k, &mut exp| exp > timestamp && self.seen_keys_scratch.contains(k));
+            self.terminated_ghosts.retain(|g| {
+                g.expires_at > timestamp && !self.seen_keys_scratch.contains(&g.proc.key)
+            });
+            let expire_at = Timestamp100Ns::new(
+                timestamp
+                    .as_raw()
+                    .saturating_add(self.lifecycle_duration_100ns),
+            );
+            for proc in &self.computed {
+                if !self.prev_live_keys_scratch.contains(&proc.key) {
+                    self.lifecycle_new_until.insert(proc.key, expire_at);
+                }
+            }
+            for mut prev in self.prev_computed_scratch.drain(..) {
+                if !self.seen_keys_scratch.contains(&prev.key) {
+                    self.lifecycle_new_until.remove(&prev.key);
+                    if self.terminated_ghosts.len() >= MAX_TERMINATED_GHOSTS {
+                        self.terminated_ghosts.remove(0);
+                    }
+                    prev.cpu_permille = 0;
+                    prev.disk_bytes_per_sec = 0;
+                    prev.net_bytes_per_sec = 0;
+                    prev.gpu_util_permille = 0;
+                    prev.working_set_delta_bytes = 0;
+                    self.terminated_ghosts.push(TerminatedGhost {
+                        proc: prev,
+                        expires_at: expire_at,
+                    });
+                }
+            }
+        } else {
+            self.lifecycle_new_until.clear();
+            self.terminated_ghosts.clear();
+            self.prev_computed_scratch.clear();
+        }
+
         self.latest_perf = scratch.perf;
         if self.latest_perf.timestamp == Timestamp100Ns::default() {
             self.latest_perf.timestamp = timestamp;
@@ -591,4 +730,9 @@ impl ProjectionEngine {
             .iter()
             .map(|p| (p.key, p.category, p.private_working_set_bytes))
     }
+}
+
+#[inline]
+fn duration_to_100ns(duration: Duration) -> u64 {
+    (duration.as_nanos() / 100).min(u128::from(u64::MAX)) as u64
 }

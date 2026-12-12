@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::sync::Arc;
 
-use loom_types::{ExeStaticAsset, ProcessColdMeta, ProcessKey, UacVirtualization};
+use loom_types::{
+    ExeStaticAsset, IoPriority, PagePriority, ProcessColdMeta, ProcessKey, UacVirtualization,
+};
 
 use crate::tree::FastBuildHasher;
 use crate::webview2::{extract_webview2_host_exe, is_webview2_image};
@@ -143,6 +145,8 @@ pub struct ColdMetaCache {
     exe_assets: HashMap<Arc<str>, Arc<ExeStaticAsset>, FastBuildHasher>,
     eco_overrides: HashMap<ProcessKey, bool, FastBuildHasher>,
     uac_overrides: HashMap<ProcessKey, UacVirtualization, FastBuildHasher>,
+    io_priority_overrides: HashMap<ProcessKey, IoPriority, FastBuildHasher>,
+    page_priority_overrides: HashMap<ProcessKey, PagePriority, FastBuildHasher>,
     webview2_attribution_enabled: bool,
     version: u64,
 }
@@ -166,6 +170,8 @@ impl ColdMetaCache {
             exe_assets: HashMap::with_hasher(FastBuildHasher),
             eco_overrides: HashMap::with_hasher(FastBuildHasher),
             uac_overrides: HashMap::with_hasher(FastBuildHasher),
+            io_priority_overrides: HashMap::with_hasher(FastBuildHasher),
+            page_priority_overrides: HashMap::with_hasher(FastBuildHasher),
             webview2_attribution_enabled,
             version: 0,
         }
@@ -273,6 +279,54 @@ impl ColdMetaCache {
         }
     }
 
+    /// Returns the cached or staged [`IoPriority`] for `key`, if known.
+    #[inline]
+    pub fn io_priority(&self, key: ProcessKey) -> Option<IoPriority> {
+        if let Some(slot) = self.proc_meta.get(&key) {
+            return slot.entry.meta.io_priority;
+        }
+        self.io_priority_overrides.get(&key).copied()
+    }
+
+    /// Returns the cached or staged [`PagePriority`] for `key`, if known.
+    #[inline]
+    pub fn page_priority(&self, key: ProcessKey) -> Option<PagePriority> {
+        if let Some(slot) = self.proc_meta.get(&key) {
+            return slot.entry.meta.page_priority;
+        }
+        self.page_priority_overrides.get(&key).copied()
+    }
+
+    /// Immediately updates the cached I/O priority for `key`.
+    pub fn set_io_priority(&mut self, key: ProcessKey, priority: IoPriority) {
+        if let Some(slot) = self.proc_meta.get_mut(&key) {
+            if slot.entry.meta.io_priority != Some(priority) {
+                let mut cloned = (*slot.entry.meta).clone();
+                cloned.io_priority = Some(priority);
+                slot.entry.meta = Arc::new(cloned);
+                self.bump_version();
+            }
+            self.io_priority_overrides.remove(&key);
+        } else if self.io_priority_overrides.insert(key, priority) != Some(priority) {
+            self.bump_version();
+        }
+    }
+
+    /// Immediately updates the cached memory page priority for `key`.
+    pub fn set_page_priority(&mut self, key: ProcessKey, priority: PagePriority) {
+        if let Some(slot) = self.proc_meta.get_mut(&key) {
+            if slot.entry.meta.page_priority != Some(priority) {
+                let mut cloned = (*slot.entry.meta).clone();
+                cloned.page_priority = Some(priority);
+                slot.entry.meta = Arc::new(cloned);
+                self.bump_version();
+            }
+            self.page_priority_overrides.remove(&key);
+        } else if self.page_priority_overrides.insert(key, priority) != Some(priority) {
+            self.bump_version();
+        }
+    }
+
     /// Looks up a cached path-deduplicated executable asset by normalized key.
     #[inline]
     pub fn get_asset(&self, cache_key: &str) -> Option<&Arc<ExeStaticAsset>> {
@@ -344,6 +398,12 @@ impl ColdMetaCache {
         if let Some(overridden_uac) = self.uac_overrides.remove(&proc_key) {
             meta.uac_virtualization = overridden_uac;
         }
+        if let Some(overridden_io) = self.io_priority_overrides.remove(&proc_key) {
+            meta.io_priority = Some(overridden_io);
+        }
+        if let Some(overridden_page) = self.page_priority_overrides.remove(&proc_key) {
+            meta.page_priority = Some(overridden_page);
+        }
         let entry = CachedProcessMeta::from_meta(Arc::new(meta), self.webview2_attribution_enabled);
         self.proc_meta.insert(
             proc_key,
@@ -400,12 +460,18 @@ impl ColdMetaCache {
         let prev_proc_len = self.proc_meta.len();
         let prev_eco_len = self.eco_overrides.len();
         let prev_uac_len = self.uac_overrides.len();
+        let prev_io_len = self.io_priority_overrides.len();
+        let prev_page_len = self.page_priority_overrides.len();
         self.proc_meta.retain(|k, _| live.contains(k));
         self.eco_overrides.retain(|k, _| live.contains(k));
         self.uac_overrides.retain(|k, _| live.contains(k));
+        self.io_priority_overrides.retain(|k, _| live.contains(k));
+        self.page_priority_overrides.retain(|k, _| live.contains(k));
         if self.proc_meta.len() != prev_proc_len
             || self.eco_overrides.len() != prev_eco_len
             || self.uac_overrides.len() != prev_uac_len
+            || self.io_priority_overrides.len() != prev_io_len
+            || self.page_priority_overrides.len() != prev_page_len
         {
             self.bump_version();
         }
@@ -432,6 +498,8 @@ impl ColdMetaCache {
         self.exe_assets.shrink_to_fit();
         self.eco_overrides.shrink_to_fit();
         self.uac_overrides.shrink_to_fit();
+        self.io_priority_overrides.shrink_to_fit();
+        self.page_priority_overrides.shrink_to_fit();
     }
 
     fn insert_asset_arc(

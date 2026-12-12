@@ -11,11 +11,11 @@ use super::deadband_sort::{
 };
 use super::processes::{
     build_aggregated_process_row_from_parts, build_process_row_from_parts,
-    compute_group_aggregate_from_parts, section_header_row,
+    build_terminated_process_row, compute_group_aggregate_from_parts, section_header_row,
 };
 use super::state::{
     ComputedProcess, HashGroupIndex, ProjectionScratch, is_hidden_system_process,
-    matches_query_with_ports,
+    live_lifecycle_state, matches_query_with_ports,
 };
 use super::{ProjectionEngine, ViewProjectionConfig};
 use crate::query::ParsedQuery;
@@ -56,6 +56,8 @@ impl ProjectionEngine {
             latest_tree,
             listening_ports,
             leak_detector,
+            lifecycle_new_until,
+            terminated_ghosts,
             latest_perf,
             total_disk_bytes_per_sec,
             total_net_bytes_per_sec,
@@ -378,8 +380,31 @@ impl ProjectionEngine {
             }
         }
 
-        if !visible_apps.is_empty() {
-            rows.push(section_header_row(ProcessCategory::App, visible_apps.len()));
+        let app_ghost_count = if config.highlight_process_lifecycle {
+            terminated_ghosts
+                .iter()
+                .filter(|g| {
+                    g.proc.category == ProcessCategory::App
+                        && !is_hidden_system_process(&g.proc, config.hide_windows_system_processes)
+                        && (!has_query
+                            || matches_query_with_ports(
+                                &g.proc,
+                                cold_cache,
+                                parsed_query,
+                                listening_ports,
+                                false,
+                            ))
+                })
+                .count()
+        } else {
+            0
+        };
+
+        if !visible_apps.is_empty() || app_ghost_count > 0 {
+            rows.push(section_header_row(
+                ProcessCategory::App,
+                visible_apps.len() + app_ghost_count,
+            ));
 
             let sort_col = config.process_sort_column;
             let sort_dir = config.process_sort_direction;
@@ -405,6 +430,11 @@ impl ProjectionEngine {
                 let leader = &computed[leader_idx];
                 let children = &app_group_children[g_idx];
                 let has_children = !children.is_empty();
+                let leader_lifecycle = live_lifecycle_state(
+                    config.highlight_process_lifecycle,
+                    lifecycle_new_until,
+                    leader.key,
+                );
 
                 if !has_children {
                     rows.push(build_process_row_from_parts(
@@ -416,6 +446,7 @@ impl ProjectionEngine {
                         total_net_bps,
                         config,
                         cold_cache,
+                        leader_lifecycle,
                         0,
                         false,
                         false,
@@ -444,6 +475,7 @@ impl ProjectionEngine {
                     total_net_bps,
                     config,
                     cold_cache,
+                    leader_lifecycle,
                     0,
                     true,
                     is_expanded,
@@ -466,6 +498,11 @@ impl ProjectionEngine {
                         deadband_ctx,
                     );
                     for &member_idx in visible_children.iter() {
+                        let member_lifecycle = live_lifecycle_state(
+                            config.highlight_process_lifecycle,
+                            lifecycle_new_until,
+                            computed[member_idx].key,
+                        );
                         rows.push(build_process_row_from_parts(
                             computed,
                             member_idx,
@@ -475,12 +512,35 @@ impl ProjectionEngine {
                             total_net_bps,
                             config,
                             cold_cache,
+                            member_lifecycle,
                             1,
                             false,
                             false,
                             0,
                         ));
                     }
+                }
+            }
+
+            if app_ghost_count > 0 {
+                for ghost in terminated_ghosts.iter() {
+                    if ghost.proc.category != ProcessCategory::App
+                        || is_hidden_system_process(
+                            &ghost.proc,
+                            config.hide_windows_system_processes,
+                        )
+                        || (has_query
+                            && !matches_query_with_ports(
+                                &ghost.proc,
+                                cold_cache,
+                                parsed_query,
+                                listening_ports,
+                                false,
+                            ))
+                    {
+                        continue;
+                    }
+                    rows.push(build_terminated_process_row(&ghost.proc, cold_cache));
                 }
             }
         }
@@ -497,7 +557,29 @@ impl ProjectionEngine {
             (ProcessCategory::Background, bg_indices.as_slice()),
             (ProcessCategory::System, sys_indices.as_slice()),
         ] {
-            if indices.is_empty() {
+            let cat_ghost_count = if config.highlight_process_lifecycle {
+                terminated_ghosts
+                    .iter()
+                    .filter(|g| {
+                        g.proc.category == category
+                            && !is_hidden_system_process(
+                                &g.proc,
+                                config.hide_windows_system_processes,
+                            )
+                            && (!has_query
+                                || matches_query_with_ports(
+                                    &g.proc,
+                                    cold_cache,
+                                    parsed_query,
+                                    listening_ports,
+                                    false,
+                                ))
+                    })
+                    .count()
+            } else {
+                0
+            };
+            if indices.is_empty() && cat_ghost_count == 0 {
                 continue;
             }
 
@@ -555,7 +637,10 @@ impl ProjectionEngine {
                 }
             }
 
-            rows.push(section_header_row(category, section_roots.len()));
+            rows.push(section_header_row(
+                category,
+                section_roots.len() + cat_ghost_count,
+            ));
 
             sort_process_indices_with_aggregates_slice(
                 computed,
@@ -575,6 +660,11 @@ impl ProjectionEngine {
                 visited[root_idx] = true;
 
                 let proc = &computed[root_idx];
+                let root_lifecycle = live_lifecycle_state(
+                    config.highlight_process_lifecycle,
+                    lifecycle_new_until,
+                    proc.key,
+                );
                 if let Some(ref agg) = group_agg[root_idx] {
                     let is_expanded =
                         has_query || (has_expanded && config.process_expanded.contains(&proc.key));
@@ -590,6 +680,7 @@ impl ProjectionEngine {
                         total_net_bps,
                         config,
                         cold_cache,
+                        root_lifecycle,
                         0,
                         true,
                         is_expanded,
@@ -638,6 +729,11 @@ impl ProjectionEngine {
                             deadband_ctx,
                         );
                         for &member_idx in visible_children.iter() {
+                            let member_lifecycle = live_lifecycle_state(
+                                config.highlight_process_lifecycle,
+                                lifecycle_new_until,
+                                computed[member_idx].key,
+                            );
                             rows.push(build_process_row_from_parts(
                                 computed,
                                 member_idx,
@@ -647,6 +743,7 @@ impl ProjectionEngine {
                                 total_net_bps,
                                 config,
                                 cold_cache,
+                                member_lifecycle,
                                 1,
                                 false,
                                 false,
@@ -664,11 +761,34 @@ impl ProjectionEngine {
                         total_net_bps,
                         config,
                         cold_cache,
+                        root_lifecycle,
                         0,
                         false,
                         false,
                         0,
                     ));
+                }
+            }
+
+            if cat_ghost_count > 0 {
+                for ghost in terminated_ghosts.iter() {
+                    if ghost.proc.category != category
+                        || is_hidden_system_process(
+                            &ghost.proc,
+                            config.hide_windows_system_processes,
+                        )
+                        || (has_query
+                            && !matches_query_with_ports(
+                                &ghost.proc,
+                                cold_cache,
+                                parsed_query,
+                                listening_ports,
+                                false,
+                            ))
+                    {
+                        continue;
+                    }
+                    rows.push(build_terminated_process_row(&ghost.proc, cold_cache));
                 }
             }
         }
