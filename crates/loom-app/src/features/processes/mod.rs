@@ -19,23 +19,25 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::table::{TableEvent, TableState};
-use gpui_kit::component::{ElementExt as _, IconName, Size, v_flex};
+use gpui_kit::component::{ElementExt as _, IconName, Size, WindowExt as _, v_flex};
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement as _, Pixels, Render, Styled as _, Subscription, Task, Window, div, px,
+    ParentElement as _, Pixels, Render, ScrollStrategy, Styled as _, Subscription, Task, Window,
+    div, px,
 };
 use loom_types::{
-    CapabilityFlags, LanguagePreference, MonitorDomain, PlatformProfile, ProcessRowKind,
-    ProcessTableSlice, ProcessViewMode,
+    CapabilityFlags, LanguagePreference, MonitorDomain, PlatformProfile, ProcessKey,
+    ProcessRowKind, ProcessTableSlice, ProcessViewMode,
 };
 
-use crate::bridge::{ScopedMonitorLease, UiCommands, UiStore, UiStoreEvent};
+use crate::bridge::{ScopedMonitorLease, UiCommandResultEvent, UiCommands, UiStore, UiStoreEvent};
 use crate::features::table_columns::{
     DataTablePane, ListViewTelemetryKind, TableInputBridge, TableKeyAction, ToolbarActionButton,
     ToolbarActionStyle, TypeToSearchState, classify_table_key_down,
-    impl_table_type_to_search_input_handler, list_telemetry, spawn_csv_export,
+    impl_table_type_to_search_input_handler, is_terminated_row, list_telemetry, spawn_csv_export,
 };
 use crate::i18n;
 use crate::shell::ShellHandle;
@@ -48,10 +50,18 @@ use self::delegate::ProcessesTableDelegate;
 use self::state::{can_terminate_process, find_selected_row_fast};
 use self::toolbar::render_processes_toolbar;
 
+/// Countdown delay before the Find Window crosshair samples the cursor if the user
+/// hovers over a target window without clicking to deactivate Loom.
+const WINDOW_PICK_COUNTDOWN: Duration = Duration::from_millis(2_500);
+
+/// Brief settle delay after Loom loses window focus when the user clicks an external window.
+const WINDOW_PICK_BLUR_SETTLE: Duration = Duration::from_millis(80);
+
 struct PendingProcessesSnapshot {
     rev: u64,
     slice: Arc<ProcessTableSlice>,
     platform: PlatformProfile,
+    capabilities: CapabilityFlags,
 }
 
 /// Live Processes overview view pairing a static toolbar with a 2D-virtualized `DataTable`.
@@ -61,14 +71,19 @@ struct PendingProcessesSnapshot {
 /// allowing `gpui-fast` to splice the table entity into the retained shell/toolbar frame.
 pub(crate) struct ProcessesView {
     store: Entity<UiStore>,
+    shell: ShellHandle,
     _processes_lease: ScopedMonitorLease,
     table: Entity<TableState<ProcessesTableDelegate>>,
     table_pane: Entity<DataTablePane<ProcessesTableDelegate>>,
     end_task_button: Entity<ToolbarActionButton>,
     table_left_x: Rc<Cell<Pixels>>,
     process_net_lease: Option<ScopedMonitorLease>,
+    capabilities: CapabilityFlags,
     view_mode: ProcessViewMode,
     hide_system_processes: bool,
+    highlighted_key: Option<ProcessKey>,
+    window_picking: bool,
+    window_pick_task: Option<Task<()>>,
     end_task_enabled: bool,
     last_locale: LanguagePreference,
     type_to_search: TypeToSearchState,
@@ -93,11 +108,20 @@ impl ProcessesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (processes_lease, view_mode, hide_system_processes, last_locale, initial_query) = {
+        let (
+            processes_lease,
+            capabilities,
+            view_mode,
+            hide_system_processes,
+            last_locale,
+            initial_query,
+        ) = {
             let s = store.read(cx);
+            let snap = s.snapshot();
             (
                 s.acquire_lease(MonitorDomain::Processes),
-                s.snapshot().processes.view_mode,
+                snap.capabilities,
+                snap.processes.view_mode,
                 s.settings().hide_windows_system_processes,
                 s.settings().language,
                 s.search_query().to_owned(),
@@ -105,7 +129,7 @@ impl ProcessesView {
         };
 
         let table = cx.new(|cx| {
-            let delegate = ProcessesTableDelegate::new(store.clone(), shell, cx);
+            let delegate = ProcessesTableDelegate::new(store.clone(), shell.clone(), cx);
             TableState::new(delegate, window, cx)
                 .row_selectable(true)
                 .col_selectable(false)
@@ -138,7 +162,7 @@ impl ProcessesView {
             )
         });
 
-        let mut subscriptions = Vec::with_capacity(2);
+        let mut subscriptions = Vec::with_capacity(4);
 
         // Subscribe to UiStore: push live snapshots straight to `self.table`; notify outer
         // `ProcessesView` ONLY when toolbar-visible state or locale changed.
@@ -155,14 +179,19 @@ impl ProcessesView {
                     }
                     this.sync_process_network_lease(cx);
 
-                    let (next_slice, next_platform) = {
+                    let (next_slice, next_platform, next_caps) = {
                         let snap = store.read(cx).snapshot();
-                        (Arc::clone(&snap.processes), snap.platform)
+                        (
+                            Arc::clone(&snap.processes),
+                            snap.platform,
+                            snap.capabilities,
+                        )
                     };
 
                     let should_defer = table_for_store.update(cx, |table, _| {
                         let d = table.delegate_mut();
                         let is_user_initiated = d.last_rev == 0
+                            || d.pending_scroll_key.is_some()
                             || d.take_user_initiated()
                             || d.slice.sort_column != next_slice.sort_column
                             || d.slice.sort_direction != next_slice.sort_direction
@@ -178,12 +207,19 @@ impl ProcessesView {
                             rev: revs.processes,
                             slice: next_slice,
                             platform: next_platform,
+                            capabilities: next_caps,
                         });
                         this.ensure_scroll_flush_scheduled(cx);
                     } else {
                         this.pending_snapshot = None;
                         this.scroll_flush_task = None;
-                        this.commit_snapshot(revs.processes, next_slice, next_platform, cx);
+                        this.commit_snapshot(
+                            revs.processes,
+                            next_slice,
+                            next_platform,
+                            next_caps,
+                            cx,
+                        );
                     }
                 }
                 UiStoreEvent::SettingsChanged => {
@@ -252,10 +288,60 @@ impl ProcessesView {
             }),
         );
 
-        // Subscribe to DataTable events: ProcessKey selection sync and column width persistence.
+        // Clear active window-picker state as soon as the pick result arrives.
         subscriptions.push(cx.subscribe(
+            &store,
+            |this, _store, event: &UiCommandResultEvent, cx| {
+                if matches!(event, UiCommandResultEvent::WindowPicked(_)) && this.window_picking {
+                    this.window_picking = false;
+                    this.window_pick_task = None;
+                    cx.notify();
+                }
+            },
+        ));
+
+        // When Find Window is active and the user clicks an external desktop window,
+        // Loom loses focus immediately — capture the window under the cursor right away.
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if this.window_picking && !window.is_window_active() {
+                let store = this.store.clone();
+                this.window_pick_task = Some(cx.spawn(async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(WINDOW_PICK_BLUR_SETTLE)
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.window_picking {
+                            this.window_picking = false;
+                            this.window_pick_task = None;
+                            UiCommands::pick_window_at_cursor(&store, cx);
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+        }));
+
+        // Subscribe to DataTable events: ProcessKey selection sync, double-click inspector,
+        // and column width persistence.
+        subscriptions.push(cx.subscribe_in(
             &table,
-            |this, table, event: &TableEvent, cx| match event {
+            window,
+            |this, table, event: &TableEvent, window, cx| match event {
+                TableEvent::DoubleClickedRow(row_ix) => {
+                    let target_key = table
+                        .read(cx)
+                        .delegate()
+                        .slice
+                        .rows
+                        .get(*row_ix)
+                        .filter(|row| {
+                            row.kind == ProcessRowKind::Process && !is_terminated_row(row.lifecycle)
+                        })
+                        .map(|row| row.key);
+                    if let Some(key) = target_key {
+                        this.shell.open_process_inspector(key, window, cx);
+                    }
+                }
                 TableEvent::SelectRow(row_ix) => {
                     let next_end_enabled = table.update(cx, |table, _| {
                         let d = table.delegate_mut();
@@ -352,14 +438,19 @@ impl ProcessesView {
 
         let mut view = Self {
             store,
+            shell,
             _processes_lease: processes_lease,
             table,
             table_pane,
             end_task_button,
             table_left_x: Rc::new(Cell::new(px(0.0))),
             process_net_lease: None,
+            capabilities,
             view_mode,
             hide_system_processes,
+            highlighted_key: None,
+            window_picking: false,
+            window_pick_task: None,
             end_task_enabled: false,
             last_locale,
             type_to_search,
@@ -390,17 +481,19 @@ impl ProcessesView {
         rev: u64,
         next_slice: Arc<ProcessTableSlice>,
         next_platform: PlatformProfile,
+        next_capabilities: CapabilityFlags,
         cx: &mut Context<Self>,
     ) -> bool {
         let commit_start = Instant::now();
         let (next_view_mode, next_end_enabled, table_notified) =
             self.table.update(cx, |table, cx| {
                 let prev_selected_row = table.selected_row();
-                let (sort_changed, prev_fp, had_visible_rows) = {
+                let (sort_changed, prev_fp, had_visible_rows, had_pending_scroll) = {
                     let d = table.delegate_mut();
                     let sort_changed = d.slice.sort_column != next_slice.sort_column
                         || d.slice.sort_direction != next_slice.sort_direction;
                     let had_visible = !d.visible_rows.is_empty();
+                    let had_pending_scroll = d.pending_scroll_key.is_some();
                     let prev_fp = d
                         .last_viewport_fingerprint
                         .unwrap_or_else(|| d.compute_viewport_fingerprint(prev_selected_row));
@@ -410,10 +503,10 @@ impl ProcessesView {
                     d.slice = next_slice;
                     d.platform = next_platform;
                     d.last_rev = rev;
-                    (sort_changed, prev_fp, had_visible)
+                    (sort_changed, prev_fp, had_visible, had_pending_scroll)
                 };
 
-                let (view_mode, selected_idx, end_enabled) = {
+                let (view_mode, selected_idx) = {
                     let d = table.delegate_mut();
                     let selected_idx = find_row_index_fast(
                         &d.slice.rows,
@@ -425,10 +518,7 @@ impl ProcessesView {
                     if let Some(row) = selected_idx.and_then(|idx| d.slice.rows.get(idx)) {
                         d.selected_is_group_header = row.is_group_header;
                     }
-                    let end_enabled = selected_idx
-                        .and_then(|idx| d.slice.rows.get(idx))
-                        .is_some_and(can_terminate_process);
-                    (d.slice.view_mode, selected_idx, end_enabled)
+                    (d.slice.view_mode, selected_idx)
                 };
 
                 // Re-anchor selection index to ProcessKey without scrolling or clearing next_fp.
@@ -445,9 +535,14 @@ impl ProcessesView {
                     selection_changed = true;
                 }
 
+                Self::try_scroll_to_pending_in_table(table, cx);
+                let scrolled_to_pending =
+                    had_pending_scroll && table.delegate().pending_scroll_key.is_none();
+
+                let effective_selected_idx = table.selected_row();
                 let next_fp = {
                     let d = table.delegate_mut();
-                    let fp = d.compute_viewport_fingerprint(selected_idx);
+                    let fp = d.compute_viewport_fingerprint(effective_selected_idx);
                     d.last_viewport_fingerprint = Some(fp);
                     fp
                 };
@@ -456,11 +551,17 @@ impl ProcessesView {
                     table.refresh(cx);
                 }
 
-                let should_notify =
-                    !had_visible_rows || sort_changed || selection_changed || prev_fp != next_fp;
+                let should_notify = !had_visible_rows
+                    || sort_changed
+                    || selection_changed
+                    || scrolled_to_pending
+                    || prev_fp != next_fp;
                 if should_notify {
                     cx.notify();
                 }
+                let end_enabled = effective_selected_idx
+                    .and_then(|idx| table.delegate().slice.rows.get(idx))
+                    .is_some_and(can_terminate_process);
                 (view_mode, end_enabled, should_notify)
             });
 
@@ -471,7 +572,9 @@ impl ProcessesView {
         );
 
         self.sync_end_task_enabled(next_end_enabled, cx);
-        if self.view_mode != next_view_mode {
+        let caps_changed = self.capabilities != next_capabilities;
+        self.capabilities = next_capabilities;
+        if self.view_mode != next_view_mode || caps_changed {
             self.view_mode = next_view_mode;
             cx.notify();
         }
@@ -508,7 +611,13 @@ impl ProcessesView {
                     table.delegate_mut().scroll_coalescer.take_pending()
                 });
                 if had_pending && let Some(pending) = this.pending_snapshot.take() {
-                    this.commit_snapshot(pending.rev, pending.slice, pending.platform, cx);
+                    this.commit_snapshot(
+                        pending.rev,
+                        pending.slice,
+                        pending.platform,
+                        pending.capabilities,
+                        cx,
+                    );
                 }
             });
         }));
@@ -543,6 +652,110 @@ impl ProcessesView {
         } else {
             self.process_net_lease = None;
         }
+    }
+
+    fn try_scroll_to_pending_in_table(
+        table: &mut TableState<ProcessesTableDelegate>,
+        cx: &mut Context<TableState<ProcessesTableDelegate>>,
+    ) {
+        let Some(target) = table.delegate().pending_scroll_key else {
+            return;
+        };
+        let found = table
+            .delegate()
+            .slice
+            .rows
+            .iter()
+            .position(|row| row.kind == ProcessRowKind::Process && row.key == target)
+            .or_else(|| {
+                (target.create_time_100ns == 0)
+                    .then(|| {
+                        table.delegate().slice.rows.iter().position(|row| {
+                            row.kind == ProcessRowKind::Process && row.key.pid == target.pid
+                        })
+                    })
+                    .flatten()
+            });
+        if let Some(idx) = found {
+            let (resolved_key, is_group_header) = {
+                let row = &table.delegate().slice.rows[idx];
+                (row.key, row.is_group_header)
+            };
+            table
+                .vertical_scroll_handle
+                .scroll_to_item(idx, ScrollStrategy::Center);
+            {
+                let d = table.delegate_mut();
+                d.selected_key = Some(resolved_key);
+                d.selected_is_group_header = is_group_header;
+                d.selected_row_hint = Some(idx);
+                if d.highlighted_key == Some(target) {
+                    d.highlighted_key = Some(resolved_key);
+                }
+                d.reanchored_selection = Some(Some(idx));
+                d.pending_scroll_key = None;
+            }
+            table.set_selected_row(idx, cx);
+        }
+    }
+
+    /// Selects, highlights, and scrolls to `key` (e.g., from `NavigationIntent::JumpToProcess`
+    /// or the Find Window crosshair picker), mirroring [`crate::features::DetailsView::set_highlighted_key`].
+    #[allow(dead_code)]
+    pub(crate) fn set_highlighted_key(&mut self, key: Option<ProcessKey>, cx: &mut Context<Self>) {
+        self.highlighted_key = key;
+        let next_end_enabled = self.table.update(cx, |table, cx| {
+            let d = table.delegate_mut();
+            d.highlighted_key = key;
+            d.invalidate_viewport_fingerprint();
+            if let Some(target) = key {
+                d.selected_key = Some(target);
+                d.selected_is_group_header = false;
+                d.pending_scroll_key = Some(target);
+                d.mark_user_initiated();
+                Self::try_scroll_to_pending_in_table(table, cx);
+            } else {
+                d.pending_scroll_key = None;
+            }
+            cx.notify();
+            table
+                .selected_row()
+                .and_then(|idx| table.delegate().slice.rows.get(idx))
+                .is_some_and(can_terminate_process)
+        });
+        self.sync_end_task_enabled(next_end_enabled, cx);
+        cx.notify();
+    }
+
+    /// Starts or cancels the interactive Find Window crosshair picker.
+    pub(super) fn toggle_window_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.window_picking {
+            self.window_picking = false;
+            self.window_pick_task = None;
+            cx.notify();
+            return;
+        }
+        if !self.capabilities.contains(CapabilityFlags::WINDOW_PICKER) {
+            return;
+        }
+        self.window_picking = true;
+        window.push_notification(
+            Notification::info(i18n::tr("processes.find_window_picking")),
+            cx,
+        );
+        let store = self.store.clone();
+        self.window_pick_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(WINDOW_PICK_COUNTDOWN).await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.window_picking {
+                    this.window_picking = false;
+                    this.window_pick_task = None;
+                    UiCommands::pick_window_at_cursor(&store, cx);
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
     }
 
     fn trigger_end_task_for_selected(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -668,6 +881,13 @@ impl Render for ProcessesView {
                         }
                     }
                     TableKeyAction::EscapeSearch => {
+                        if this.window_picking {
+                            this.window_picking = false;
+                            this.window_pick_task = None;
+                            cx.notify();
+                            cx.stop_propagation();
+                            return;
+                        }
                         let was_composing = this.type_to_search.is_composing();
                         let current = this.store.read(cx).search_query().to_owned();
                         if let Some(next) = this.type_to_search.handle_escape(&current) {

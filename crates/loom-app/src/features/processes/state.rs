@@ -8,7 +8,7 @@ use loom_ui_kit::{
     StatusLabels, format_disk_cell, format_memory_cell, format_network_cell, format_permille,
 };
 
-use crate::features::table_columns::format_process_name_and_pid;
+use crate::features::table_columns::{format_process_name_and_pid, is_terminated_row};
 
 /// Resource columns whose formatting can be toggled between `Values` and `Percent`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,10 +104,13 @@ pub(crate) fn find_selected_row_fast(
         .find(|row| row.kind == ProcessRowKind::Process && row.key == key)
 }
 
-/// Returns `true` when `row` can be targeted by End Task (excludes idle and kernel processes).
+/// Returns `true` when `row` can be targeted by End Task
+/// (excludes idle, kernel, kernel-protected PPL, and terminated ghost rows).
 #[inline]
 pub(crate) fn can_terminate_process(row: &ProcessRowProjection) -> bool {
     row.kind == ProcessRowKind::Process
+        && !is_terminated_row(row.lifecycle)
+        && !row.protection.is_protected()
         && !row
             .status
             .intersects(ProcessStatusFlags::SYSTEM_IDLE | ProcessStatusFlags::KERNEL)
@@ -139,6 +142,8 @@ pub(crate) fn is_efficiency_mode_eligible(
 ) -> bool {
     capabilities.contains(CapabilityFlags::ECO_MODE)
         && row.kind == ProcessRowKind::Process
+        && !is_terminated_row(row.lifecycle)
+        && !row.protection.is_protected()
         && !row.status.intersects(
             ProcessStatusFlags::SYSTEM_IDLE
                 | ProcessStatusFlags::KERNEL
@@ -266,8 +271,9 @@ mod tests {
     use std::sync::Arc;
 
     use loom_types::{
-        ExeIconRgba, ProcessCategory, ProcessKey, ProcessRowKind, ProcessRowProjection,
-        ProcessSortColumn, ProcessStatusFlags, ResourceDisplayMode, SortDirection,
+        ExeIconRgba, ProcessCategory, ProcessKey, ProcessLifecycleState, ProcessProtectionLevel,
+        ProcessRowKind, ProcessRowProjection, ProcessSortColumn, ProcessStatusFlags,
+        ResourceDisplayMode, SignatureStatus, SortDirection,
     };
 
     use crate::features::table_columns::IconRenderCache;
@@ -310,6 +316,10 @@ mod tests {
             gpu_dedicated_bytes: 0,
             parent_key: None,
             leak_warning: None,
+            lifecycle: ProcessLifecycleState::Normal,
+            protection: ProcessProtectionLevel::None,
+            signature_status: SignatureStatus::Unknown,
+            signer_name: None,
         }
     }
 

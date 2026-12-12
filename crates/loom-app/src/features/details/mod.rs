@@ -38,7 +38,7 @@ use crate::bridge::{ScopedMonitorLease, UiCommands, UiStore, UiStoreEvent};
 use crate::features::table_columns::{
     DataTablePane, ListViewTelemetryKind, TableInputBridge, TableKeyAction, ToolbarActionButton,
     ToolbarActionStyle, TypeToSearchState, classify_table_key_down,
-    impl_table_type_to_search_input_handler, list_telemetry, spawn_csv_export,
+    impl_table_type_to_search_input_handler, is_terminated_row, list_telemetry, spawn_csv_export,
 };
 use crate::i18n;
 use crate::shell::ShellHandle;
@@ -46,7 +46,9 @@ use crate::shell::ShellHandle;
 use self::columns::{DETAILS_HEADER_HEIGHT, DetailsLocaleCache};
 use self::context_menu::request_end_task;
 use self::delegate::DetailsTableDelegate;
-use self::state::{can_terminate_details_row, find_row_index_by_key, find_row_index_by_key_fast};
+use self::state::{
+    can_terminate_details_live_row, find_row_index_by_key, find_row_index_by_key_fast,
+};
 use self::toolbar::{render_details_toolbar, render_highlight_banner};
 
 struct PendingDetailsSnapshot {
@@ -63,6 +65,7 @@ struct PendingDetailsSnapshot {
 /// live snapshot updates refresh only `self.table` without re-rendering the outer shell.
 pub(crate) struct DetailsView {
     store: Entity<UiStore>,
+    shell_handle: ShellHandle,
     _details_lease: ScopedMonitorLease,
     table: Entity<TableState<DetailsTableDelegate>>,
     table_pane: Entity<DataTablePane<DetailsTableDelegate>>,
@@ -107,7 +110,7 @@ impl DetailsView {
 
         let table = cx.new(|cx| {
             let delegate =
-                DetailsTableDelegate::new(store.clone(), highlighted_key, shell_handle, cx);
+                DetailsTableDelegate::new(store.clone(), highlighted_key, shell_handle.clone(), cx);
             let mut state = TableState::new(delegate, window, cx)
                 .row_selectable(true)
                 .col_selectable(false)
@@ -236,10 +239,25 @@ impl DetailsView {
             }),
         );
 
-        // Subscribe to DataTable events: ProcessKey selection & column width persistence.
-        subscriptions.push(cx.subscribe(
+        // Subscribe to DataTable events: ProcessKey selection, double-click inspector,
+        // and column width persistence.
+        subscriptions.push(cx.subscribe_in(
             &table,
-            |this, table, event: &TableEvent, cx| match event {
+            window,
+            |this, table, event: &TableEvent, window, cx| match event {
+                TableEvent::DoubleClickedRow(row_ix) => {
+                    let target_key = table
+                        .read(cx)
+                        .delegate()
+                        .details
+                        .rows
+                        .get(*row_ix)
+                        .filter(|row| !is_terminated_row(row.lifecycle))
+                        .map(|row| row.key);
+                    if let Some(key) = target_key {
+                        this.shell_handle.open_process_inspector(key, window, cx);
+                    }
+                }
                 TableEvent::SelectRow(row_ix) => {
                     let next_end_enabled = table.update(cx, |table, _| {
                         let d = table.delegate_mut();
@@ -250,7 +268,7 @@ impl DetailsView {
                                 .details
                                 .rows
                                 .get(*row_ix)
-                                .is_some_and(|r| can_terminate_details_row(r.status));
+                                .is_some_and(can_terminate_details_live_row);
                         }
                         d.reanchored_selection = None;
                         d.invalidate_viewport_fingerprint();
@@ -258,7 +276,7 @@ impl DetailsView {
                             Some(row) => {
                                 d.selected_key = Some(row.key);
                                 d.selected_row_hint = Some(*row_ix);
-                                can_terminate_details_row(row.status)
+                                can_terminate_details_live_row(row)
                             }
                             None => {
                                 d.selected_key = None;
@@ -273,7 +291,7 @@ impl DetailsView {
                     let next_end_enabled = table.update(cx, |table, cx| {
                         let (key_opt, end_enabled) =
                             match table.delegate().details.rows.get(*row_ix) {
-                                Some(row) => (Some(row.key), can_terminate_details_row(row.status)),
+                                Some(row) => (Some(row.key), can_terminate_details_live_row(row)),
                                 None => (None, false),
                             };
                         {
@@ -329,6 +347,7 @@ impl DetailsView {
 
         Self {
             store,
+            shell_handle,
             _details_lease: lease,
             table,
             table_pane,

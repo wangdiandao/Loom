@@ -5,12 +5,15 @@ use std::ops::Range;
 
 use gpui_kit::SharedString;
 use loom_types::{
-    CapabilityFlags, DetailsSortColumn, DetailsTableSlice, PlatformProfile, ProcessArch,
-    ProcessKey, ProcessPriority, ProcessStatusFlags, UacVirtualization,
+    CapabilityFlags, DetailsSortColumn, DetailsTableSlice, IoPriority, PagePriority,
+    PlatformProfile, ProcessArch, ProcessKey, ProcessPriority, ProcessStatusFlags,
+    UacVirtualization,
 };
 use loom_ui_kit::{quantize_bytes_display, quantize_cpu_time_secs, quantize_signed_bytes_display};
 
-use crate::features::table_columns::{ColumnKey, ColumnSpec, FnvHasher64, TableColumnLayout};
+use crate::features::table_columns::{
+    ColumnKey, ColumnSpec, FnvHasher64, TableColumnLayout, io_priority_label, page_priority_label,
+};
 use crate::i18n;
 
 use super::state::memory_heatmap_level;
@@ -38,6 +41,10 @@ const COL_ELEVATED_W: f32 = 76.0;
 const COL_GPU_MEM_W: f32 = 144.0;
 const COL_PUBLISHER_W: f32 = 164.0;
 const COL_DESCRIPTION_W: f32 = 200.0;
+const COL_PROTECTION_W: f32 = 128.0;
+const COL_SIGNATURE_W: f32 = 140.0;
+const COL_IO_PRIORITY_W: f32 = 104.0;
+const COL_PAGE_PRIORITY_W: f32 = 120.0;
 const COL_EXE_PATH_W: f32 = 300.0;
 const COL_CMDLINE_W: f32 = 360.0;
 
@@ -67,6 +74,10 @@ pub(super) enum DetailsColumn {
     GpuMemory,
     Publisher,
     Description,
+    Protection,
+    Signature,
+    IoPriority,
+    PagePriority,
     ExePath,
     CommandLine,
 }
@@ -94,6 +105,10 @@ impl ColumnKey for DetailsColumn {
             Self::GpuMemory => "gpu_memory",
             Self::Publisher => "publisher",
             Self::Description => "description",
+            Self::Protection => "protection",
+            Self::Signature => "signature",
+            Self::IoPriority => "io_priority",
+            Self::PagePriority => "page_priority",
             Self::ExePath => "exe_path",
             Self::CommandLine => "command_line",
         }
@@ -132,6 +147,10 @@ impl DetailsColumn {
             ColumnSpec::new(Self::GpuMemory, COL_GPU_MEM_W, 88.0, 280.0),
             ColumnSpec::new(Self::Publisher, COL_PUBLISHER_W, 88.0, 420.0),
             ColumnSpec::hidden(Self::Description, COL_DESCRIPTION_W, 100.0, 480.0),
+            ColumnSpec::hidden(Self::Protection, COL_PROTECTION_W, 84.0, 240.0),
+            ColumnSpec::hidden(Self::Signature, COL_SIGNATURE_W, 88.0, 260.0),
+            ColumnSpec::hidden(Self::IoPriority, COL_IO_PRIORITY_W, 76.0, 200.0),
+            ColumnSpec::hidden(Self::PagePriority, COL_PAGE_PRIORITY_W, 84.0, 220.0),
             ColumnSpec::hidden(Self::ExePath, COL_EXE_PATH_W, 120.0, 900.0),
             ColumnSpec::new(Self::CommandLine, COL_CMDLINE_W, 140.0, 1200.0),
         ]);
@@ -151,6 +170,8 @@ impl DetailsColumn {
             Self::WorkingSetDelta,
             Self::CommitSize,
             Self::Priority,
+            Self::IoPriority,
+            Self::PagePriority,
             Self::Handles,
             Self::Threads,
             Self::Platform,
@@ -160,6 +181,8 @@ impl DetailsColumn {
         }
         order.extend([
             Self::Elevated,
+            Self::Protection,
+            Self::Signature,
             Self::GpuMemory,
             Self::Publisher,
             Self::Description,
@@ -191,6 +214,10 @@ impl DetailsColumn {
             Self::GpuMemory => i18n::tr("details.col_gpu_memory"),
             Self::Publisher => i18n::tr("details.col_publisher"),
             Self::Description => i18n::tr("details.col_description"),
+            Self::Protection => i18n::tr("processes.col_protection"),
+            Self::Signature => i18n::tr("processes.col_signature"),
+            Self::IoPriority => i18n::tr("processes.col_io_priority"),
+            Self::PagePriority => i18n::tr("processes.col_page_priority"),
             Self::ExePath => i18n::tr("details.col_exe_path"),
             Self::CommandLine => i18n::tr("details.col_command_line"),
         }
@@ -218,6 +245,7 @@ impl DetailsColumn {
             Self::GpuMemory => Some(DetailsSortColumn::GpuMemory),
             Self::Publisher => Some(DetailsSortColumn::Publisher),
             Self::Description => Some(DetailsSortColumn::Description),
+            Self::Protection | Self::Signature | Self::IoPriority | Self::PagePriority => None,
             Self::ExePath => Some(DetailsSortColumn::ExePath),
             Self::CommandLine => Some(DetailsSortColumn::CommandLine),
         }
@@ -259,7 +287,7 @@ pub(super) fn table_min_width(capabilities: CapabilityFlags) -> f32 {
 /// Cached localized strings for [`super::delegate::DetailsTableDelegate`] to avoid
 /// per-frame `i18n::tr` allocations.
 pub(super) struct DetailsLocaleCache {
-    pub(super) col_labels: [SharedString; 22],
+    pub(super) col_labels: [SharedString; 26],
     pub(super) leak_warning_prefix: SharedString,
     pub(super) running: SharedString,
     pub(super) suspended: SharedString,
@@ -273,6 +301,16 @@ pub(super) struct DetailsLocaleCache {
     priority_above_normal: SharedString,
     priority_high: SharedString,
     priority_realtime: SharedString,
+    io_very_low: SharedString,
+    io_low: SharedString,
+    io_normal: SharedString,
+    io_high: SharedString,
+    page_lowest: SharedString,
+    page_very_low: SharedString,
+    page_low: SharedString,
+    page_medium: SharedString,
+    page_below_normal: SharedString,
+    page_normal: SharedString,
     arch_x64: SharedString,
     arch_x86: SharedString,
     arch_arm64: SharedString,
@@ -308,6 +346,10 @@ impl DetailsLocaleCache {
                 DetailsColumn::GpuMemory.label(platform).into(),
                 DetailsColumn::Publisher.label(platform).into(),
                 DetailsColumn::Description.label(platform).into(),
+                DetailsColumn::Protection.label(platform).into(),
+                DetailsColumn::Signature.label(platform).into(),
+                DetailsColumn::IoPriority.label(platform).into(),
+                DetailsColumn::PagePriority.label(platform).into(),
                 DetailsColumn::ExePath.label(platform).into(),
                 DetailsColumn::CommandLine.label(platform).into(),
             ],
@@ -326,6 +368,16 @@ impl DetailsLocaleCache {
                 .into(),
             priority_high: i18n::process_priority_label(ProcessPriority::High).into(),
             priority_realtime: i18n::process_priority_label(ProcessPriority::Realtime).into(),
+            io_very_low: io_priority_label(IoPriority::VeryLow).into(),
+            io_low: io_priority_label(IoPriority::Low).into(),
+            io_normal: io_priority_label(IoPriority::Normal).into(),
+            io_high: io_priority_label(IoPriority::High).into(),
+            page_lowest: page_priority_label(PagePriority::Lowest).into(),
+            page_very_low: page_priority_label(PagePriority::VeryLow).into(),
+            page_low: page_priority_label(PagePriority::Low).into(),
+            page_medium: page_priority_label(PagePriority::Medium).into(),
+            page_below_normal: page_priority_label(PagePriority::BelowNormal).into(),
+            page_normal: page_priority_label(PagePriority::Normal).into(),
             arch_x64: i18n::process_arch_label(ProcessArch::X64).into(),
             arch_x86: i18n::process_arch_label(ProcessArch::X86).into(),
             arch_arm64: i18n::process_arch_label(ProcessArch::Arm64).into(),
@@ -352,6 +404,28 @@ impl DetailsLocaleCache {
             ProcessPriority::AboveNormal => self.priority_above_normal.clone(),
             ProcessPriority::High => self.priority_high.clone(),
             ProcessPriority::Realtime => self.priority_realtime.clone(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn io_priority_label(&self, p: IoPriority) -> SharedString {
+        match p {
+            IoPriority::VeryLow => self.io_very_low.clone(),
+            IoPriority::Low => self.io_low.clone(),
+            IoPriority::Normal => self.io_normal.clone(),
+            IoPriority::High => self.io_high.clone(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn page_priority_label(&self, p: PagePriority) -> SharedString {
+        match p {
+            PagePriority::Lowest => self.page_lowest.clone(),
+            PagePriority::VeryLow => self.page_very_low.clone(),
+            PagePriority::Low => self.page_low.clone(),
+            PagePriority::Medium => self.page_medium.clone(),
+            PagePriority::BelowNormal => self.page_below_normal.clone(),
+            PagePriority::Normal => self.page_normal.clone(),
         }
     }
 
@@ -420,6 +494,7 @@ pub(super) fn compute_details_viewport_fingerprint(
         h.write_u16(row.depth);
         h.write_bool(row.has_children);
         h.write_bool(row.is_expanded);
+        h.write_u8(row.lifecycle as u8);
 
         for (col_ix, spec) in visible_specs.iter().enumerate() {
             if col_ix < 64 && (cols_mask & (1u64 << col_ix)) == 0 {
@@ -516,6 +591,26 @@ pub(super) fn compute_details_viewport_fingerprint(
                     } else {
                         h.write_u8(0);
                     }
+                }
+                DetailsColumn::Protection => {
+                    h.write_bool(row.protection.is_protected());
+                    h.write_bool(row.protection.is_ppl());
+                    h.write_u8(row.protection.signer().map_or(0, |s| s as u8));
+                }
+                DetailsColumn::Signature => {
+                    h.write_u8(row.signature_status as u8);
+                    if let Some(s) = row.signer_name.as_deref() {
+                        h.write_u8(1);
+                        h.write_str(s);
+                    } else {
+                        h.write_u8(0);
+                    }
+                }
+                DetailsColumn::IoPriority => {
+                    h.write_u8(row.io_priority.map_or(u8::MAX, |p| p as u8));
+                }
+                DetailsColumn::PagePriority => {
+                    h.write_u8(row.page_priority.map_or(u8::MAX, |p| p as u8));
                 }
                 DetailsColumn::ExePath => {
                     if let Some(p) = row.exe_path.as_deref() {

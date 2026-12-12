@@ -16,28 +16,30 @@ use gpui_kit::{
 };
 use loom_types::{
     CapabilityFlags, DetailsRowProjection, DetailsTableSlice, DetailsViewMode, PlatformProfile,
-    ProcessKey, ProcessStatusFlags,
+    ProcessKey, ProcessLifecycleState, ProcessStatusFlags,
 };
 use loom_ui_kit::{
     CachedSemanticColors, HeatmapLevel, RowTextCache, format_bytes, format_cpu_time,
-    format_permille, format_permille_metric, format_signed_bytes, heatmap_cell_metric,
+    format_permille, format_permille_metric, format_protection_badge, format_signed_bytes,
+    heatmap_cell_metric,
 };
 
 use crate::bridge::{UiCommands, UiStore};
 use crate::features::table_columns::{
     ColumnKey, ColumnToggleItem, CopyRowFields, HeaderMenuAction, IconRenderCache,
     ListViewTelemetryKind, ScrollBurstCoalescer, TableColumnLayout, build_column_header_menu,
-    expand_chevron_button, leak_warning_badge_with_prefix, list_telemetry,
-    open_select_columns_dialog, render_metric_cell, render_mono_numeric_cell,
+    expand_chevron_button, is_terminated_row, leak_warning_badge_with_prefix, list_telemetry,
+    open_select_columns_dialog, ppl_protection_pill, render_metric_cell, render_mono_numeric_cell,
     render_mono_preview_cell, render_table_empty_state, render_table_header_row,
-    render_table_th_cell, render_text_cell, resolve_budgeted_icon, to_column_sort,
+    render_table_th_cell, render_text_cell, resolve_budgeted_icon, signature_pill,
+    signature_status_label, to_column_sort,
 };
 use crate::shell::ShellHandle;
 
 use super::columns::{DetailsColumn, DetailsLocaleCache, compute_details_viewport_fingerprint};
 use super::context_menu::build_row_context_menu;
 use super::state::{
-    ProcessActionTarget, cached_user_name, can_terminate_details_row, display_user_name,
+    ProcessActionTarget, cached_user_name, can_terminate_details_live_row, display_user_name,
     find_row_index_by_key_fast, format_details_copy_short, format_details_row_summary,
     memory_heatmap_level, next_sort_direction, process_key_element_id,
 };
@@ -205,6 +207,24 @@ impl DetailsTableDelegate {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("")
                 .to_owned(),
+            DetailsColumn::Protection => {
+                format_protection_badge(row.protection).unwrap_or_default()
+            }
+            DetailsColumn::Signature => {
+                if row.signature_status == loom_types::SignatureStatus::Unknown {
+                    String::new()
+                } else {
+                    signature_status_label(row.signature_status, row.signer_name.as_deref())
+                }
+            }
+            DetailsColumn::IoPriority => row
+                .io_priority
+                .map(|p| self.locale.io_priority_label(p).to_string())
+                .unwrap_or_default(),
+            DetailsColumn::PagePriority => row
+                .page_priority
+                .map(|p| self.locale.page_priority_label(p).to_string())
+                .unwrap_or_default(),
             DetailsColumn::ExePath => row
                 .exe_path
                 .as_deref()
@@ -396,7 +416,7 @@ impl DetailsTableDelegate {
 
     pub(super) fn can_end_selected(&self) -> bool {
         self.selected_row()
-            .is_some_and(|row| can_terminate_details_row(row.status))
+            .is_some_and(can_terminate_details_live_row)
     }
 }
 
@@ -553,7 +573,12 @@ impl TableDelegate for DetailsTableDelegate {
             return div().id(("details-empty", row_ix));
         };
         let is_highlighted = self.highlighted_key == Some(row.key);
-        let primary = cx.theme().primary;
+        let lifecycle = row.lifecycle;
+        let is_terminated = is_terminated_row(lifecycle);
+        let theme = cx.theme();
+        let primary = theme.primary;
+        let terminated_fg = theme.muted_foreground.opacity(0.65);
+        let lifecycle_bg = self.semantic_colors.get_copy(theme).lifecycle_bg(lifecycle);
 
         div()
             .id(("details-row", process_key_element_id(row.key)))
@@ -561,6 +586,11 @@ impl TableDelegate for DetailsTableDelegate {
             .when(is_highlighted, |s| {
                 s.bg(primary.opacity(0.18)).font_medium()
             })
+            .when(
+                !is_highlighted && lifecycle != ProcessLifecycleState::Normal,
+                |s| s.bg(lifecycle_bg),
+            )
+            .when(is_terminated, |s| s.text_color(terminated_fg))
     }
 
     fn render_td(
@@ -580,11 +610,18 @@ impl TableDelegate for DetailsTableDelegate {
 
         let theme = cx.theme();
         let muted_fg = theme.muted_foreground;
+        let radius = theme.radius;
         let hover_bg = theme.list_hover;
         let mono_font = theme.mono_font_family.clone();
         let semantic = self.semantic_colors.get_copy(theme);
         let key = row.key;
         let row_id = process_key_element_id(key);
+        let is_terminated = is_terminated_row(row.lifecycle);
+        let cell_muted_fg = if is_terminated {
+            muted_fg.opacity(0.65)
+        } else {
+            muted_fg
+        };
 
         match spec.id {
             DetailsColumn::Name => {
@@ -616,6 +653,7 @@ impl TableDelegate for DetailsTableDelegate {
                     .min_w_0()
                     .truncate()
                     .text_xs()
+                    .when(is_terminated, |d| d.text_color(cell_muted_fg))
                     .child(name)
                     .into_any_element();
 
@@ -778,7 +816,53 @@ impl TableDelegate for DetailsTableDelegate {
                     .filter(|s| !s.is_empty())
                     .map(|s| SharedString::from(Arc::clone(s)))
                     .unwrap_or_else(|| SharedString::new_static("—"));
-                render_text_cell(text, muted_fg)
+                render_text_cell(text, cell_muted_fg)
+            }
+            DetailsColumn::Protection => {
+                if let Some(pill) =
+                    ppl_protection_pill(("details-ppl", row_id), row.protection, &semantic, radius)
+                {
+                    h_flex()
+                        .size_full()
+                        .items_center()
+                        .overflow_hidden()
+                        .child(pill)
+                        .into_any_element()
+                } else {
+                    render_text_cell(SharedString::new_static("—"), cell_muted_fg)
+                }
+            }
+            DetailsColumn::Signature => {
+                if let Some(pill) = signature_pill(
+                    ("details-sig", row_id),
+                    row.signature_status,
+                    row.signer_name.as_deref(),
+                    &semantic,
+                    radius,
+                ) {
+                    h_flex()
+                        .size_full()
+                        .items_center()
+                        .overflow_hidden()
+                        .child(pill)
+                        .into_any_element()
+                } else {
+                    render_text_cell(SharedString::new_static("—"), cell_muted_fg)
+                }
+            }
+            DetailsColumn::IoPriority => {
+                let text = row
+                    .io_priority
+                    .map(|p| self.locale.io_priority_label(p))
+                    .unwrap_or_else(|| SharedString::new_static("—"));
+                render_text_cell(text, cell_muted_fg)
+            }
+            DetailsColumn::PagePriority => {
+                let text = row
+                    .page_priority
+                    .map(|p| self.locale.page_priority_label(p))
+                    .unwrap_or_else(|| SharedString::new_static("—"));
+                render_text_cell(text, cell_muted_fg)
             }
             DetailsColumn::ExePath => render_mono_preview_cell(
                 "details-exe",
