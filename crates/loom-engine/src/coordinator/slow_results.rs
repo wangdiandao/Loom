@@ -473,6 +473,11 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                 if !self.leases.is_active(MonitorDomain::ProcessInspector)
                     || self.inspected_process != Some(key)
                 {
+                    if self.leases.is_active(MonitorDomain::ProcessInspector)
+                        && self.inspected_process.is_some()
+                    {
+                        self.sync_inspector_state(now);
+                    }
                     return;
                 }
                 self.inspector_slice.target = Some(key);
@@ -538,6 +543,11 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                 if !self.leases.is_active(MonitorDomain::ProcessInspector)
                     || self.inspected_process != Some(key)
                 {
+                    if self.leases.is_active(MonitorDomain::ProcessInspector)
+                        && self.inspected_process.is_some()
+                    {
+                        self.sync_inspector_state(now);
+                    }
                     return;
                 }
                 self.inspector_heavy_loaded = true;

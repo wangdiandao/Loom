@@ -183,6 +183,8 @@ pub(crate) struct MockState {
     pub(crate) inspector_threads_data: Mutex<Vec<ProcessThreadInfo>>,
     pub(crate) inspector_modules_data: Mutex<Vec<ProcessModuleInfo>>,
     pub(crate) inspector_open_files_data: Mutex<Vec<FileLockHolder>>,
+    pub(crate) inspector_slow_pid: Mutex<Option<u32>>,
+    pub(crate) inspector_slow_sleep: Duration,
     pub(crate) slow_command_thread_names: Mutex<Vec<(String, String)>>,
 }
 
@@ -285,6 +287,8 @@ impl MockState {
             inspector_threads_data: Mutex::new(Vec::new()),
             inspector_modules_data: Mutex::new(Vec::new()),
             inspector_open_files_data: Mutex::new(Vec::new()),
+            inspector_slow_pid: Mutex::new(None),
+            inspector_slow_sleep: Duration::ZERO,
             slow_command_thread_names: Mutex::new(Vec::new()),
         }
     }
@@ -703,17 +707,27 @@ impl SlowMetadataProber for MockSlowProber {
         Ok(self.state.inspector_security_data.lock().clone())
     }
 
-    fn list_process_threads(&self, _key: ProcessKey) -> Result<Vec<ProcessThreadInfo>, PalError> {
+    fn list_process_threads(&self, key: ProcessKey) -> Result<Vec<ProcessThreadInfo>, PalError> {
         self.state
             .inspector_threads_calls
             .fetch_add(1, Ordering::AcqRel);
+        if *self.state.inspector_slow_pid.lock() == Some(key.pid)
+            && !self.state.inspector_slow_sleep.is_zero()
+        {
+            std::thread::sleep(self.state.inspector_slow_sleep);
+        }
         Ok(self.state.inspector_threads_data.lock().clone())
     }
 
-    fn list_process_modules(&self, _key: ProcessKey) -> Result<Vec<ProcessModuleInfo>, PalError> {
+    fn list_process_modules(&self, key: ProcessKey) -> Result<Vec<ProcessModuleInfo>, PalError> {
         self.state
             .inspector_modules_calls
             .fetch_add(1, Ordering::AcqRel);
+        if *self.state.inspector_slow_pid.lock() == Some(key.pid)
+            && !self.state.inspector_slow_sleep.is_zero()
+        {
+            std::thread::sleep(self.state.inspector_slow_sleep);
+        }
         Ok(self.state.inspector_modules_data.lock().clone())
     }
 

@@ -819,3 +819,71 @@ fn performance_slice_records_interrupt_and_dpc_history_with_gap_sentinels() {
 
     engine.shutdown();
 }
+
+#[test]
+fn process_inspector_target_switch_during_inflight_poll_loads_new_target_when_paused() {
+    let proc_a = MockProcSpec::new(601, 61, 0, "slow-a.exe");
+    let proc_b = MockProcSpec::new(602, 62, 0, "fast-b.exe");
+    let key_a = proc_a.key;
+    let key_b = proc_b.key;
+
+    let mut raw = MockState::new_raw(vec![proc_a, proc_b]);
+    *raw.inspector_slow_pid.lock() = Some(key_a.pid);
+    raw.inspector_slow_sleep = Duration::from_millis(60);
+    let state = Arc::new(raw);
+    state.inspector_threads_data.lock().push(ProcessThreadInfo {
+        tid: 8001,
+        state: ThreadState::Ready,
+        ..ProcessThreadInfo::default()
+    });
+    state.inspector_modules_data.lock().push(ProcessModuleInfo {
+        name: Arc::from("kernel32.dll"),
+        path: Arc::from(r"C:\Windows\System32\kernel32.dll"),
+        ..ProcessModuleInfo::default()
+    });
+
+    let backend = MockBackend::from_state(Arc::clone(&state));
+    let settings = AppSettings {
+        refresh_speed: RefreshSpeed::Paused,
+        ..AppSettings::default()
+    };
+    let config = EngineConfig {
+        inspector_poll_interval: Duration::from_secs(60),
+        ..EngineConfig::default()
+    };
+    let engine = EngineCoordinator::with_config(backend, settings, config).unwrap();
+    let _lease = engine.acquire_lease(MonitorDomain::ProcessInspector);
+
+    // Start polling A (both dynamic & heavy will sleep 60ms on the slow lane).
+    engine
+        .send_command_with_reply(EngineCommand::SetInspectedProcess(Some(key_a)))
+        .unwrap()
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+
+    // Wait until A's polls are in flight, then immediately switch target to B while paused.
+    assert!(wait_until(Duration::from_secs(2), || {
+        state.inspector_threads_calls.load(Ordering::Acquire) >= 1
+            && state.inspector_modules_calls.load(Ordering::Acquire) >= 1
+    }));
+
+    engine
+        .send_command_with_reply(EngineCommand::SetInspectedProcess(Some(key_b)))
+        .unwrap()
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+
+    // Once A's stale results finish and are discarded, B must immediately be scheduled & loaded.
+    assert!(wait_until(Duration::from_secs(2), || {
+        let s = engine.snapshot();
+        s.process_inspector.target == Some(key_b)
+            && s.process_inspector.data.key == key_b
+            && s.process_inspector.security_state == InspectorSectionState::Loaded
+            && s.process_inspector.threads_state == InspectorSectionState::Loaded
+            && s.process_inspector.connections_state == InspectorSectionState::Loaded
+            && s.process_inspector.modules_state == InspectorSectionState::Loaded
+            && s.process_inspector.open_files_state == InspectorSectionState::Loaded
+    }));
+
+    engine.shutdown();
+}
