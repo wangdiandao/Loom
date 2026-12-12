@@ -7,7 +7,7 @@ use loom_ui_kit::{
     format_bits_per_sec, format_bytes, format_freq_ghz, format_latency_us,
     format_network_rate_mbps, format_opt_clock_mhz, format_opt_fan_percent,
     format_opt_percent_permille, format_opt_power_mw, format_opt_temp_celsius, format_permille,
-    format_rate_bytes_per_sec, format_uptime,
+    format_rate_bytes_per_sec, format_rate_per_sec, format_uptime,
 };
 
 use crate::features::performance::charts::opt_arc_str_or_fallback;
@@ -113,6 +113,18 @@ fn format_cpu_summary(perf: &PerformanceSlice) -> String {
             "{}: {}",
             i18n::tr("perf.cpu_uptime"),
             format_uptime(latest.uptime_secs)
+        ),
+        format!(
+            "{}: {} ({})",
+            i18n::tr("perf.cpu_interrupts"),
+            format_permille(latest.cpu_interrupt_permille),
+            format_rate_per_sec(latest.interrupts_per_sec)
+        ),
+        format!(
+            "{}: {} ({})",
+            i18n::tr("perf.cpu_dpc"),
+            format_permille(latest.cpu_dpc_permille),
+            format_rate_per_sec(latest.dpc_rate)
         ),
         format!(
             "{}: {}",
@@ -493,6 +505,10 @@ mod tests {
         let mut perf = PerformanceSlice {
             latest: SystemPerfSample {
                 cpu_total_permille: 245,
+                cpu_interrupt_permille: 12,
+                cpu_dpc_permille: 8,
+                interrupts_per_sec: 14_500,
+                dpc_rate: 3_200,
                 cpu_freq_mhz: 4250,
                 process_count: 140,
                 thread_count: 1900,
@@ -555,6 +571,8 @@ mod tests {
             format_performance_summary(&perf, SelectedDevice::Cpu, PlatformKind::Windows);
         assert!(cpu_text.contains("Intel Core Ultra 9"));
         assert!(cpu_text.contains("24.5%"));
+        assert!(cpu_text.contains("Interrupts: 1.2% (14.5 K/s)"));
+        assert!(cpu_text.contains("DPC: 0.8% (3.2 K/s)"));
         assert!(cpu_text.contains("P 2 / E 1 / LP-E 1"));
 
         let mem_text =

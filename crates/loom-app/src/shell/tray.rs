@@ -1,17 +1,23 @@
 //! System tray residency controller (`tray-icon`) enabling 0% GPU window destruction/reopen.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
+use loom_types::{PerformanceSlice, TrayMiniGraphMode};
 use parking_lot::Mutex;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::i18n;
 use crate::shell::brand_icon;
+use crate::shell::tray_mini_graph::{
+    TRAY_ICON_SIZE, format_tray_tooltip, render_tray_mini_graph_rgba,
+};
 
 const TRAY_MENU_SHOW_ID: &str = "loom.tray.show";
 const TRAY_MENU_EXIT_ID: &str = "loom.tray.exit";
@@ -96,9 +102,19 @@ impl Future for NextTrayAction {
     }
 }
 
+struct ActiveTrayState {
+    tray_icon: TrayIcon,
+    last_mode: TrayMiniGraphMode,
+    last_perf_rev: u64,
+}
+
+thread_local! {
+    static ACTIVE_TRAY: RefCell<Option<Weak<RefCell<ActiveTrayState>>>> = const { RefCell::new(None) };
+}
+
 /// Owns the native OS system tray icon and its localized context menu items.
 pub(crate) struct TrayController {
-    tray_icon: TrayIcon,
+    state: Rc<RefCell<ActiveTrayState>>,
     show_item: MenuItem,
     exit_item: MenuItem,
     signal: TrayEventSignal,
@@ -150,9 +166,18 @@ impl TrayController {
             }
         })));
 
+        let state = Rc::new(RefCell::new(ActiveTrayState {
+            tray_icon,
+            last_mode: TrayMiniGraphMode::Off,
+            last_perf_rev: 0,
+        }));
+        ACTIVE_TRAY.with(|slot| {
+            *slot.borrow_mut() = Some(Rc::downgrade(&state));
+        });
+
         Ok((
             Self {
-                tray_icon,
+                state,
                 show_item,
                 exit_item,
                 signal: signal.clone(),
@@ -165,16 +190,79 @@ impl TrayController {
     pub(crate) fn update_locale(&self) {
         self.show_item.set_text(i18n::tr("tray.show"));
         self.exit_item.set_text(i18n::tr("tray.exit"));
-        let _ = self.tray_icon.set_tooltip(Some(i18n::tr("tray.tooltip")));
+        let state = self.state.borrow();
+        let _ = state
+            .tray_icon
+            .set_tooltip(Some(format_tray_tooltip(state.last_mode, None)));
     }
 }
 
 impl Drop for TrayController {
     fn drop(&mut self) {
+        ACTIVE_TRAY.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if guard
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .is_some_and(|rc| Rc::ptr_eq(&rc, &self.state))
+            {
+                *guard = None;
+            }
+        });
         self.signal.close();
         TrayIconEvent::set_event_handler(None::<fn(TrayIconEvent)>);
         MenuEvent::set_event_handler(None);
     }
+}
+
+/// Updates the active system tray icon on the main GUI thread using pure CPU rendering.
+///
+/// When `mode == TrayMiniGraphMode::Off`, restores Loom's embedded brand icon and default
+/// tooltip; when non-`Off`, renders a crisp 32×32 RGBA8 sparkline icon directly on the CPU
+/// without touching GPU/D3D11 resources.
+pub(crate) fn update_active_tray_mini_graph(
+    mode: TrayMiniGraphMode,
+    perf: Option<&PerformanceSlice>,
+    perf_rev: u64,
+) {
+    ACTIVE_TRAY.with(|slot| {
+        let Some(rc) = slot.borrow().as_ref().and_then(Weak::upgrade) else {
+            return;
+        };
+        let mut state = rc.borrow_mut();
+        if mode == TrayMiniGraphMode::Off {
+            if state.last_mode != TrayMiniGraphMode::Off {
+                let _ = state.tray_icon.set_icon(Some(build_embedded_loom_icon()));
+                let _ = state.tray_icon.set_tooltip(Some(i18n::tr("tray.tooltip")));
+                state.last_mode = TrayMiniGraphMode::Off;
+                state.last_perf_rev = perf_rev;
+            }
+            return;
+        }
+
+        if state.last_mode == mode && state.last_perf_rev == perf_rev && perf_rev > 0 {
+            return;
+        }
+
+        let default_perf;
+        let slice = match perf {
+            Some(s) => s,
+            None => {
+                default_perf = PerformanceSlice::default();
+                &default_perf
+            }
+        };
+        let rgba = render_tray_mini_graph_rgba(mode, slice);
+        let size = TRAY_ICON_SIZE as u32;
+        if let Ok(icon) = Icon::from_rgba(rgba, size, size) {
+            let _ = state.tray_icon.set_icon(Some(icon));
+        }
+        let _ = state
+            .tray_icon
+            .set_tooltip(Some(format_tray_tooltip(mode, Some(slice))));
+        state.last_mode = mode;
+        state.last_perf_rev = perf_rev;
+    });
 }
 
 /// Generates a crisp 16x16 RGBA8 programmatic Loom tray emblem (zero external file assets).

@@ -9,7 +9,7 @@ use gpui_kit::{
 use loom_types::{CpuCoreKind, HistoryRing, PerformanceSlice};
 use loom_ui_kit::{
     CoreCardHeaderMode, CoreGridLayout, LoomSemanticColors, format_bytes, format_freq_ghz,
-    format_opt_percent_permille, format_permille, format_uptime,
+    format_opt_percent_permille, format_permille, format_rate_per_sec, format_uptime,
 };
 
 use crate::features::performance::PerformanceView;
@@ -186,6 +186,14 @@ pub(crate) fn render_cpu_detail(
             i18n::tr("perf.cpu_uptime"),
             format_uptime(latest.uptime_secs),
         ),
+        MetricStat::new(
+            i18n::tr("perf.cpu_interrupts"),
+            format_permille(latest.cpu_interrupt_permille),
+        ),
+        MetricStat::new(
+            i18n::tr("perf.cpu_dpc"),
+            format_permille(latest.cpu_dpc_permille),
+        ),
     ];
 
     let right_specs = vec![
@@ -194,6 +202,14 @@ pub(crate) fn render_cpu_detail(
         SpecRow::new(i18n::tr("perf.cpu_cores"), cores_text),
         SpecRow::new(i18n::tr("perf.cpu_logical_processors"), logical_text),
         SpecRow::new(i18n::tr("perf.cpu_virtualization"), virt_text),
+        SpecRow::new(
+            i18n::tr("perf.cpu_interrupts_rate"),
+            format_rate_per_sec(latest.interrupts_per_sec),
+        ),
+        SpecRow::new(
+            i18n::tr("perf.cpu_dpc_rate"),
+            format_rate_per_sec(latest.dpc_rate),
+        ),
         SpecRow::new(
             i18n::tr("perf.cpu_l1_cache"),
             format_cache(info.l1_cache_bytes),

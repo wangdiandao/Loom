@@ -14,10 +14,11 @@ use loom_engine::{
 use loom_pal::NativeBackend;
 use loom_types::{
     AppSnapshot, CapabilityFlags, DomainRevisions, MonitorDomain, ProcessInspectorSlice,
-    RefreshSpeed,
+    RefreshSpeed, TrayMiniGraphMode,
 };
 
 use crate::bridge::ScopedMonitorLease;
+use crate::shell::tray::update_active_tray_mini_graph;
 use crate::startup_trace;
 
 static TICK0_SNAPSHOT_MARKED: AtomicBool = AtomicBool::new(false);
@@ -78,6 +79,8 @@ pub(crate) struct UiStore {
     event_rx: Receiver<CommandEvent>,
     dormant: bool,
     wake_task: Option<Task<()>>,
+    dormant_tray_task: Option<Task<()>>,
+    last_tray_perf_rev: u64,
 }
 
 impl EventEmitter<UiStoreEvent> for UiStore {}
@@ -130,9 +133,13 @@ impl UiStore {
             event_rx,
             dormant: initial_dormant,
             wake_task: None,
+            dormant_tray_task: None,
+            last_tray_perf_rev: 0,
         };
         if !initial_dormant {
             store.start_wake_loop(cx);
+        } else {
+            store.sync_dormant_tray_loop(cx);
         }
         store
     }
@@ -342,10 +349,72 @@ impl UiStore {
 
         if dormant {
             self.wake_task = None;
+            self.sync_dormant_tray_loop(cx);
         } else {
+            self.dormant_tray_task = None;
             self.sync_from_coordinator(cx);
             self.start_wake_loop(cx);
         }
+    }
+
+    /// Refreshes the active CPU-only tray mini-graph immediately and reconciles the
+    /// dormant background tray-icon watcher loop.
+    pub(crate) fn sync_tray_mini_graph(&mut self, cx: &mut Context<Self>) {
+        let mode = self.settings.tray_mini_graph;
+        if self
+            .snapshot
+            .capabilities
+            .contains(CapabilityFlags::TRAY_MINI_GRAPH)
+        {
+            let perf_rev = self.snapshot.revisions.performance;
+            update_active_tray_mini_graph(mode, Some(&self.snapshot.performance), perf_rev);
+            self.last_tray_perf_rev = perf_rev;
+        }
+        self.sync_dormant_tray_loop(cx);
+    }
+
+    /// Runs a minimal CPU-only tray-icon refresh watcher while dormant ONLY when
+    /// `tray_mini_graph != Off`. When `Off`, zero tasks and zero wakeups occur in tray.
+    fn sync_dormant_tray_loop(&mut self, cx: &mut Context<Self>) {
+        let should_run = self.dormant
+            && self.settings.tray_mini_graph != TrayMiniGraphMode::Off
+            && self
+                .snapshot
+                .capabilities
+                .contains(CapabilityFlags::TRAY_MINI_GRAPH);
+        if !should_run {
+            self.dormant_tray_task = None;
+            return;
+        }
+        if self.dormant_tray_task.is_some() {
+            return;
+        }
+        #[cfg(test)]
+        cx.background_executor().allow_parking();
+
+        let signal = self.coordinator.snapshot_wake_signal();
+        self.dormant_tray_task = Some(cx.spawn(async move |weak, cx| {
+            while signal.wait().await {
+                let keep_running = weak
+                    .update(cx, |store, _cx| {
+                        let mode = store.settings.tray_mini_graph;
+                        if !store.dormant || mode == TrayMiniGraphMode::Off {
+                            return false;
+                        }
+                        let next = store.coordinator.snapshot();
+                        let perf_rev = next.revisions.performance;
+                        if perf_rev != store.last_tray_perf_rev {
+                            store.last_tray_perf_rev = perf_rev;
+                            update_active_tray_mini_graph(mode, Some(&next.performance), perf_rev);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Requests the engine to trim dormant caches and drops heavy table-row slices held by
@@ -435,8 +504,24 @@ impl UiStore {
         let changed = Self::revisions_changed(self.last_revisions, next.revisions)
             || self.snapshot.is_elevated != next.is_elevated;
         if changed {
+            let perf_changed = self.last_revisions.performance != next.revisions.performance;
             self.last_revisions = next.revisions;
             self.snapshot = next;
+            if perf_changed
+                && self.settings.tray_mini_graph != TrayMiniGraphMode::Off
+                && self
+                    .snapshot
+                    .capabilities
+                    .contains(CapabilityFlags::TRAY_MINI_GRAPH)
+            {
+                let perf_rev = self.snapshot.revisions.performance;
+                self.last_tray_perf_rev = perf_rev;
+                update_active_tray_mini_graph(
+                    self.settings.tray_mini_graph,
+                    Some(&self.snapshot.performance),
+                    perf_rev,
+                );
+            }
         }
         changed
     }

@@ -528,3 +528,80 @@ fn shell_opens_update_dialog_on_event_without_duplicate_stacking_and_updates_sid
 
     coordinator.shutdown();
 }
+
+#[gpui_kit::test]
+fn shell_handles_jump_to_process_and_open_process_inspector_intents(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use loom_types::ProcessKey;
+
+    use crate::shell::nav::NavigationIntent;
+
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let config_store = ConfigStore::new(dir.path().join("settings.toml"));
+    let settings = AppSettings {
+        refresh_speed: RefreshSpeed::Paused,
+        ..AppSettings::default()
+    };
+    let backend = NativeBackend::initialize().expect("init native backend");
+    let coordinator =
+        Arc::new(EngineCoordinator::new(backend, settings.clone()).expect("start coordinator"));
+    let store = cx.new(|cx| UiStore::new(Arc::clone(&coordinator), config_store, settings, cx));
+
+    let mut shell_entity = None;
+    let window = cx.update(|cx| {
+        cx.open_window(Default::default(), |window, cx| {
+            let shell = cx.new(|cx| AppShell::new(store.clone(), Route::Performance, window, cx));
+            shell_entity = Some(shell.clone());
+            cx.new(|cx| gpui_kit::base::Root::new(shell, window, cx))
+        })
+        .unwrap()
+    });
+    let shell = shell_entity.expect("AppShell created");
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let opened_key = Rc::new(Cell::new(None));
+    let opened_key_cb = Rc::clone(&opened_key);
+    let target = ProcessKey::new(4321, 99_000);
+
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.set_inspector_opener(Some(Rc::new(move |key, _store, _shell, _window, _cx| {
+                opened_key_cb.set(Some(key));
+            })));
+            s.handle_intent(NavigationIntent::JumpToProcess(target), window, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    assert_eq!(
+        shell.read_with(&vcx, |s, _| s.current_route()),
+        Route::Processes
+    );
+    assert_eq!(
+        shell.read_with(&vcx, |s, _| s.pending_jump_process()),
+        Some(target)
+    );
+    assert_eq!(
+        store.read_with(&vcx, |s, _| s.search_query().to_owned()),
+        "pid:4321"
+    );
+
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.handle_intent(NavigationIntent::OpenProcessInspector(target), window, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    assert_eq!(opened_key.get(), Some(target));
+    assert_eq!(
+        shell.read_with(&vcx, |s, _| s.inspected_process()),
+        Some(target)
+    );
+
+    coordinator.shutdown();
+}

@@ -24,7 +24,7 @@ use crate::shell::Route;
 use super::SettingsView;
 use super::options::{
     AdminStartupPresentation, LaunchAtStartupPresentation, StatusTone,
-    TaskMgrReplacementPresentation,
+    TaskMgrReplacementPresentation, format_process_rule_actions,
 };
 
 /// Theme tokens resolved once per `SettingsView::render` pass for consistent visual hierarchy.
@@ -101,14 +101,17 @@ pub(super) fn render_general_section(view: &SettingsView, palette: &SettingsThem
 }
 
 /// 2. Performance section: real-time update speed, background tray performance sampling cadence,
-///    and Performance chart rendering mode.
+///    Performance chart rendering mode, and optional CPU-only system tray mini-graph.
 pub(super) fn render_performance_section(
     view: &SettingsView,
+    capabilities: CapabilityFlags,
     palette: &SettingsThemePalette,
 ) -> Div {
     let speed_label = i18n::tr("settings.refresh_speed_label");
     let bg_sampling_label = i18n::tr("settings.bg_perf_sampling_label");
     let perf_chart_mode_label = i18n::tr("settings.perf_chart_mode_label");
+    let supports_tray_graph = capabilities.contains(CapabilityFlags::TRAY_MINI_GRAPH);
+    let tray_graph_label = i18n::tr("settings.tray_mini_graph_label");
 
     settings_section(
         i18n::tr("settings.section_performance"),
@@ -145,10 +148,22 @@ pub(super) fn render_performance_section(
                 .accessibility_label(perf_chart_mode_label),
         ),
     ))
+    .when(supports_tray_graph, |section| {
+        section.child(setting_row(
+            tray_graph_label.clone(),
+            palette,
+            true,
+            div().w(px(240.)).child(
+                Select::new(&view.tray_mini_graph_select)
+                    .small()
+                    .accessibility_label(tray_graph_label),
+            ),
+        ))
+    })
 }
 
 /// 2. Processes & Diagnostics section: WebView2 host grouping (when supported),
-///    leak warnings, and system process hiding.
+///    leak warnings, lifecycle row highlighting, and system process hiding.
 pub(super) fn render_diagnostics_section(
     settings: &AppSettings,
     capabilities: CapabilityFlags,
@@ -158,6 +173,7 @@ pub(super) fn render_diagnostics_section(
     let supports_webview2 = capabilities.contains(CapabilityFlags::WEBVIEW2_GROUPING);
     let wv2_label = i18n::tr("settings.settings_diag_webview2_grouping");
     let leak_label = i18n::tr("settings.settings_diag_leak_warnings");
+    let lifecycle_label = i18n::tr("settings.settings_diag_lifecycle_highlight");
     let hide_sys_label = i18n::tr("settings.settings_diag_hide_system");
 
     settings_section(
@@ -190,6 +206,17 @@ pub(super) fn render_diagnostics_section(
             })),
     ))
     .child(setting_row(
+        lifecycle_label.clone(),
+        palette,
+        true,
+        Switch::new("setting-highlight-process-lifecycle")
+            .checked(settings.highlight_process_lifecycle)
+            .accessibility_label(lifecycle_label)
+            .on_change(cx.listener(|view, checked, _, cx| {
+                view.set_highlight_process_lifecycle(*checked, cx);
+            })),
+    ))
+    .child(setting_row(
         hide_sys_label.clone(),
         palette,
         true,
@@ -200,6 +227,170 @@ pub(super) fn render_diagnostics_section(
                 view.set_hide_system_processes(*checked, cx);
             })),
     ))
+}
+
+/// 2b. Process Policy Rules section: view, toggle, remove, and manually reapply saved per-exe rules.
+pub(super) fn render_process_rules_section(
+    view: &SettingsView,
+    settings: &AppSettings,
+    palette: &SettingsThemePalette,
+    _cx: &mut Context<SettingsView>,
+) -> Div {
+    let has_rules = !settings.process_rules.is_empty();
+    let store_reapply = view.store.clone();
+
+    let mut section = settings_section(
+        i18n::tr("settings.section_process_rules"),
+        IconName::FileText,
+        palette,
+    )
+    .child(
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .px_4()
+            .py_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(palette.muted_fg)
+                    .child(i18n::tr("settings.process_rules_desc")),
+            )
+            .child(
+                Button::new("setting-reapply-process-rules")
+                    .xsmall()
+                    .outline()
+                    .icon(IconName::RefreshCw)
+                    .label(i18n::tr("settings.process_rules_reapply"))
+                    .disabled(!has_rules)
+                    .on_click(move |_, window, cx| {
+                        UiCommands::reapply_process_rules(&store_reapply, cx);
+                        window.push_notification(
+                            Notification::success(i18n::tr(
+                                "settings.process_rules_reapplied_toast",
+                            )),
+                            cx,
+                        );
+                    }),
+            ),
+    );
+
+    if !has_rules {
+        return section.child(
+            div()
+                .w_full()
+                .px_4()
+                .py_3()
+                .border_t_1()
+                .border_color(palette.border)
+                .text_xs()
+                .text_color(palette.muted_fg)
+                .child(i18n::tr("settings.process_rules_empty")),
+        );
+    }
+
+    for (ix, rule) in settings.process_rules.iter().enumerate() {
+        let store_toggle = view.store.clone();
+        let store_remove = view.store.clone();
+        let rule_for_toggle = rule.clone();
+        let target_for_remove = rule.exe_name_or_path.clone();
+        let action_badges = format_process_rule_actions(rule);
+        let note = rule.note.clone();
+        let enabled = rule.enabled;
+
+        section = section.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_4()
+                .py_3()
+                .border_t_1()
+                .border_color(palette.border)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_medium()
+                                        .font_family(palette.mono_font.clone())
+                                        .text_color(if enabled {
+                                            palette.fg
+                                        } else {
+                                            palette.muted_fg
+                                        })
+                                        .truncate()
+                                        .child(rule.exe_name_or_path.clone()),
+                                )
+                                .when_some(note, |row, note_text| {
+                                    row.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.muted_fg)
+                                            .truncate()
+                                            .child(note_text),
+                                    )
+                                }),
+                        )
+                        .when(!action_badges.is_empty(), |col| {
+                            col.child(h_flex().items_center().flex_wrap().gap_1p5().children(
+                                action_badges.into_iter().map(|badge| {
+                                    status_badge(
+                                        badge,
+                                        palette.neutral_badge_bg,
+                                        palette.muted_fg,
+                                        palette.radius,
+                                    )
+                                }),
+                            ))
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Switch::new(("setting-process-rule-toggle", ix))
+                                .checked(enabled)
+                                .accessibility_label(rule.exe_name_or_path.clone())
+                                .on_change(move |checked, _, cx| {
+                                    let mut updated = rule_for_toggle.clone();
+                                    updated.enabled = *checked;
+                                    UiCommands::upsert_process_rule(&store_toggle, updated, cx);
+                                }),
+                        )
+                        .child(
+                            Button::new(("setting-process-rule-remove", ix))
+                                .xsmall()
+                                .outline()
+                                .label(i18n::tr("settings.process_rules_remove"))
+                                .on_click(move |_, _, cx| {
+                                    UiCommands::remove_process_rule(
+                                        &store_remove,
+                                        &target_for_remove,
+                                        cx,
+                                    );
+                                }),
+                        ),
+                ),
+        );
+    }
+
+    section
 }
 
 /// 3. Window Management section: close-window action & global wakeup hotkey.

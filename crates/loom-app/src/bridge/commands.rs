@@ -831,6 +831,7 @@ impl UiCommands {
         }
         store.update(cx, |store, cx| {
             let _ = store.update_settings(|s| s.tray_mini_graph = mode, cx);
+            store.sync_tray_mini_graph(cx);
         });
     }
 

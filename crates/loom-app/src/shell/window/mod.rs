@@ -7,6 +7,7 @@ mod shortcuts;
 #[cfg(test)]
 mod tests;
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,6 +45,13 @@ const SEARCH_DEBOUNCE_DURATION: Duration = Duration::from_millis(150);
 /// Unique notification type tag for deduplicating on-demand elevation prompts.
 struct ElevationNotice;
 
+/// Optional shell hook invoked when [`NavigationIntent::OpenProcessInspector`] is dispatched.
+///
+/// Allows Stage 3B's `features::inspector` slice (or integration tests) to mount the Process
+/// Inspector dialog/sheet without coupling `shell::window` to `features::inspector` prematurely.
+pub(crate) type InspectorOpener =
+    Rc<dyn Fn(ProcessKey, Entity<UiStore>, ShellHandle, &mut Window, &mut gpui_kit::App)>;
+
 /// Mounted page entity owned by [`AppShell`].
 ///
 /// Dropping on-demand views ([`ActivePage::Performance`], [`ActivePage::AppHistory`],
@@ -77,6 +85,9 @@ pub(crate) struct AppShell {
     last_system_accent: Option<(u8, u8, u8)>,
     semantic_colors: CachedSemanticColors,
     brand_icon: Option<Arc<RenderImage>>,
+    pending_jump_process: Option<ProcessKey>,
+    inspected_process: Option<ProcessKey>,
+    inspector_opener: Option<InspectorOpener>,
     #[cfg(test)]
     search_input_bounds: std::rc::Rc<std::cell::Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
     #[cfg(test)]
@@ -344,6 +355,9 @@ impl AppShell {
             last_system_accent: initial_system_accent,
             semantic_colors: CachedSemanticColors::new(),
             brand_icon: brand_icon::brand_titlebar_render_image(),
+            pending_jump_process: None,
+            inspected_process: None,
+            inspector_opener: None,
             #[cfg(test)]
             search_input_bounds: std::rc::Rc::new(
                 std::cell::Cell::new(gpui_kit::Bounds::default()),
@@ -359,6 +373,31 @@ impl AppShell {
     #[cfg(test)]
     pub(crate) const fn current_route(&self) -> Route {
         self.route
+    }
+
+    /// Registers a shell-level callback for opening the Process Inspector UI when
+    /// [`NavigationIntent::OpenProcessInspector`] is received.
+    #[allow(dead_code)]
+    pub(crate) fn set_inspector_opener(&mut self, opener: Option<InspectorOpener>) {
+        self.inspector_opener = opener;
+    }
+
+    /// Returns the most recently targeted [`ProcessKey`] for [`NavigationIntent::JumpToProcess`].
+    #[allow(dead_code)]
+    pub(crate) const fn pending_jump_process(&self) -> Option<ProcessKey> {
+        self.pending_jump_process
+    }
+
+    /// Consumes and clears any pending [`NavigationIntent::JumpToProcess`] target.
+    #[allow(dead_code)]
+    pub(crate) fn take_pending_jump_process(&mut self) -> Option<ProcessKey> {
+        self.pending_jump_process.take()
+    }
+
+    /// Returns the currently inspected [`ProcessKey`] tracked by [`AppShell`], if any.
+    #[allow(dead_code)]
+    pub(crate) const fn inspected_process(&self) -> Option<ProcessKey> {
+        self.inspected_process
     }
 
     /// Navigates to Settings and scrolls directly to the bottom About & Updates card.
@@ -488,8 +527,17 @@ impl AppShell {
                 self.navigate_to(route, None, None, window, cx);
             }
             NavigationIntent::JumpToProcess(key) => {
+                self.pending_jump_process = Some(key);
                 self.navigate_to(Route::Processes, None, None, window, cx);
-                let _ = key;
+                // Filter the Processes view to the picked PID so the target process is
+                // immediately visible and selectable even across large process trees.
+                let query = format!("pid:{}", key.pid);
+                self.search_debounce_task = None;
+                self.search_input.update(cx, |state, cx| {
+                    state.set_value(query.clone(), window, cx);
+                });
+                UiCommands::set_search_query(&self.store, query, cx);
+                cx.notify();
             }
             NavigationIntent::JumpToDetails(key) => {
                 self.navigate_to(Route::Details, Some(key), None, window, cx);
@@ -498,7 +546,13 @@ impl AppShell {
                 self.navigate_to(Route::Services, None, Some(pid), window, cx);
             }
             NavigationIntent::OpenProcessInspector(key) => {
+                self.inspected_process = Some(key);
                 UiCommands::set_inspected_process(&self.store, Some(key), cx);
+                if let Some(opener) = self.inspector_opener.clone() {
+                    let shell_handle = Self::make_shell_handle(cx);
+                    opener(key, self.store.clone(), shell_handle, window, cx);
+                }
+                cx.notify();
             }
             NavigationIntent::OpenAbout => {
                 self.navigate_to(Route::Settings, None, None, window, cx);
