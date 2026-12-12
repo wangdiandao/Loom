@@ -823,6 +823,7 @@ fn windows_grouped_packaged_apps_group_by_app_group_id() {
         is_elevated: false,
         app_group_id: Some(Arc::clone(&pkg)),
         asset: None,
+        ..ProcessColdMeta::default()
     });
     cold.insert_process(ProcessColdMeta {
         key: ProcessKey::new(501, 110),
@@ -837,6 +838,7 @@ fn windows_grouped_packaged_apps_group_by_app_group_id() {
         is_elevated: false,
         app_group_id: Some(pkg),
         asset: None,
+        ..ProcessColdMeta::default()
     });
 
     let cfg = ViewProjectionConfig {
@@ -1060,6 +1062,7 @@ fn windows_grouped_webview2_host_attribution() {
         is_elevated: false,
         app_group_id: None,
         asset: None,
+        ..ProcessColdMeta::default()
     });
     cold.insert_process(ProcessColdMeta {
         key: ProcessKey::new(201, 30),
@@ -1074,6 +1077,7 @@ fn windows_grouped_webview2_host_attribution() {
         is_elevated: false,
         app_group_id: None,
         asset: None,
+        ..ProcessColdMeta::default()
     });
 
     let mut cfg = ViewProjectionConfig {
@@ -1368,6 +1372,7 @@ fn order_freeze_locks_row_order_while_updating_metrics_and_pruning_exited_rows()
     let mut cfg = ViewProjectionConfig {
         process_sort_column: ProcessSortColumn::Memory,
         process_sort_direction: SortDirection::Descending,
+        highlight_process_lifecycle: false,
         ..ViewProjectionConfig::default()
     };
 
@@ -2335,7 +2340,9 @@ fn details_static_sort_cache_and_dense_frozen_ranks_stay_accurate() {
             file_description: None,
             icon: None,
             is_network_path: false,
+            ..loom_types::ExeStaticAsset::default()
         })),
+        ..loom_types::ProcessColdMeta::default()
     });
     assert!(cold.version() > v_before);
 
@@ -2669,4 +2676,316 @@ fn set_disk_io_is_physical_propagates_flag_and_resets_disk_delta_baseline() {
         .find(|r| r.key.pid == 500)
         .expect("app row present");
     assert_eq!(row2.disk_bytes_per_sec, 2 * mib);
+}
+
+#[test]
+fn lifecycle_highlighting_tracks_new_and_terminated_excludes_tick0_and_respects_toggle() {
+    use loom_types::{
+        ExeStaticAsset, IoPriority, PagePriority, ProcessColdMeta, ProcessLifecycleState,
+        ProcessProtectionLevel, ProcessProtectionSigner, SignatureStatus,
+    };
+
+    let mut engine = ProjectionEngine::with_platform(PlatformProfile::WINDOWS);
+    let mut scratch = ProcessSampleScratch::<()>::new();
+    let mut cold = ColdMetaCache::new();
+
+    let k_alpha = ProcessKey::new(100, 10);
+    let k_beta = ProcessKey::new(200, 20);
+    let k_gamma = ProcessKey::new(300, 30);
+
+    cold.insert_process(ProcessColdMeta {
+        key: k_alpha,
+        exe_path: Some(Arc::from(r"C:\Windows\System32\alpha.exe")),
+        protection: ProcessProtectionLevel::ProtectedLight(ProcessProtectionSigner::Windows),
+        io_priority: Some(IoPriority::High),
+        page_priority: Some(PagePriority::Normal),
+        signature_status: SignatureStatus::Unknown,
+        signer_name: None,
+        asset: Some(Arc::new(ExeStaticAsset {
+            normalized_path: Arc::from(r"c:\windows\system32\alpha.exe"),
+            publisher: Some(Arc::from("Microsoft")),
+            signature_status: SignatureStatus::Verified,
+            signer_name: Some(Arc::from("Microsoft Windows")),
+            ..ExeStaticAsset::default()
+        })),
+        ..ProcessColdMeta::default()
+    });
+    cold.insert_process(ProcessColdMeta {
+        key: k_beta,
+        exe_path: Some(Arc::from(r"C:\Apps\beta.exe")),
+        io_priority: Some(IoPriority::Low),
+        page_priority: Some(PagePriority::VeryLow),
+        signature_status: SignatureStatus::Unsigned,
+        ..ProcessColdMeta::default()
+    });
+
+    // Tick 0 (t = 10 s): alpha + beta present -> baseline established, neither is New.
+    make_sample(
+        &mut scratch,
+        100,
+        10,
+        0,
+        "alpha.exe",
+        ProcessCategory::App,
+        0,
+        10_000_000,
+    );
+    make_sample(
+        &mut scratch,
+        200,
+        20,
+        0,
+        "beta.exe",
+        ProcessCategory::Background,
+        0,
+        20_000_000,
+    );
+    engine.ingest_process_sample(Timestamp100Ns::new(100_000_000), &scratch, 4);
+
+    let mut cfg = ViewProjectionConfig {
+        highlight_process_lifecycle: true,
+        ..ViewProjectionConfig::default()
+    };
+    let s0 = engine.project_processes(&cfg, &cold, 1);
+    let proc_rows0: Vec<_> = s0
+        .rows
+        .iter()
+        .filter(|r| r.kind == ProcessRowKind::Process)
+        .collect();
+    assert_eq!(proc_rows0.len(), 2);
+    assert!(
+        proc_rows0
+            .iter()
+            .all(|r| r.lifecycle == ProcessLifecycleState::Normal)
+    );
+    let alpha_row = proc_rows0.iter().find(|r| r.key == k_alpha).unwrap();
+    assert_eq!(
+        alpha_row.protection,
+        ProcessProtectionLevel::ProtectedLight(ProcessProtectionSigner::Windows)
+    );
+    assert_eq!(alpha_row.signature_status, SignatureStatus::Verified);
+    assert_eq!(alpha_row.signer_name.as_deref(), Some("Microsoft Windows"));
+
+    let d0 = engine.project_details(&cfg, &cold, 1);
+    let alpha_det = d0.rows.iter().find(|r| r.key == k_alpha).unwrap();
+    assert_eq!(alpha_det.io_priority, Some(IoPriority::High));
+    assert_eq!(alpha_det.page_priority, Some(PagePriority::Normal));
+    assert_eq!(alpha_det.signature_status, SignatureStatus::Verified);
+    assert_eq!(alpha_det.signer_name.as_deref(), Some("Microsoft Windows"));
+
+    // Tick 1 (t = 11 s): beta exits, gamma spawns.
+    scratch.clear();
+    make_sample(
+        &mut scratch,
+        100,
+        10,
+        0,
+        "alpha.exe",
+        ProcessCategory::App,
+        0,
+        10_000_000,
+    );
+    make_sample(
+        &mut scratch,
+        300,
+        30,
+        0,
+        "gamma.exe",
+        ProcessCategory::Background,
+        0,
+        15_000_000,
+    );
+    engine.ingest_process_sample(Timestamp100Ns::new(110_000_000), &scratch, 4);
+
+    assert!(engine.is_terminated_ghost(k_beta));
+    assert!(!engine.is_terminated_ghost(k_gamma));
+
+    // Processes (Windows Grouped): alpha=Normal, gamma=New, beta=Terminated ghost.
+    let s1 = engine.project_processes(&cfg, &cold, 2);
+    assert_eq!(
+        s1.total_process_count, 2,
+        "ghost rows must not inflate live process count"
+    );
+    fn find_proc(
+        slice: &loom_types::ProcessTableSlice,
+        key: ProcessKey,
+    ) -> Option<&ProcessRowProjection> {
+        slice
+            .rows
+            .iter()
+            .find(|r| r.kind == ProcessRowKind::Process && r.key == key)
+    }
+    assert_eq!(
+        find_proc(&s1, k_alpha).unwrap().lifecycle,
+        ProcessLifecycleState::Normal
+    );
+    assert_eq!(
+        find_proc(&s1, k_gamma).unwrap().lifecycle,
+        ProcessLifecycleState::New
+    );
+    let beta_ghost = find_proc(&s1, k_beta).expect("beta retained as Terminated ghost");
+    assert_eq!(beta_ghost.lifecycle, ProcessLifecycleState::Terminated);
+    assert_eq!(beta_ghost.cpu_permille, 0);
+
+    // Processes (Tree) & Details (Flat and Tree) also surface New and Terminated rows.
+    cfg.process_view_mode = ProcessViewMode::Tree;
+    let s1_tree = engine.project_processes(&cfg, &cold, 3);
+    assert_eq!(
+        find_proc(&s1_tree, k_gamma).unwrap().lifecycle,
+        ProcessLifecycleState::New
+    );
+    assert_eq!(
+        find_proc(&s1_tree, k_beta).unwrap().lifecycle,
+        ProcessLifecycleState::Terminated
+    );
+
+    let d1_flat = engine.project_details(&cfg, &cold, 2);
+    assert_eq!(
+        d1_flat
+            .rows
+            .iter()
+            .find(|r| r.key == k_gamma)
+            .unwrap()
+            .lifecycle,
+        ProcessLifecycleState::New
+    );
+    let beta_det = d1_flat.rows.iter().find(|r| r.key == k_beta).unwrap();
+    assert_eq!(beta_det.lifecycle, ProcessLifecycleState::Terminated);
+    assert_eq!(beta_det.io_priority, Some(IoPriority::Low));
+
+    cfg.details_view_mode = DetailsViewMode::Tree;
+    let d1_tree = engine.project_details(&cfg, &cold, 3);
+    assert_eq!(
+        d1_tree
+            .rows
+            .iter()
+            .find(|r| r.key == k_beta)
+            .unwrap()
+            .lifecycle,
+        ProcessLifecycleState::Terminated
+    );
+
+    // Toggling highlight_process_lifecycle off immediately hides ghosts and turns New -> Normal.
+    cfg.highlight_process_lifecycle = false;
+    let s1_off = engine.project_processes(&cfg, &cold, 4);
+    assert_eq!(
+        find_proc(&s1_off, k_gamma).unwrap().lifecycle,
+        ProcessLifecycleState::Normal
+    );
+    assert!(find_proc(&s1_off, k_beta).is_none());
+    let d1_off = engine.project_details(&cfg, &cold, 4);
+    assert!(
+        d1_off
+            .rows
+            .iter()
+            .all(|r| r.lifecycle == ProcessLifecycleState::Normal)
+    );
+    assert!(d1_off.rows.iter().all(|r| r.key != k_beta));
+
+    // Re-enable before expiry (t = 12 s, 1 s elapsed): still New / Terminated.
+    cfg.highlight_process_lifecycle = true;
+    engine.ingest_process_sample(Timestamp100Ns::new(120_000_000), &scratch, 4);
+    let s2 = engine.project_processes(&cfg, &cold, 5);
+    assert_eq!(
+        find_proc(&s2, k_gamma).unwrap().lifecycle,
+        ProcessLifecycleState::New
+    );
+    assert_eq!(
+        find_proc(&s2, k_beta).unwrap().lifecycle,
+        ProcessLifecycleState::Terminated
+    );
+
+    // At t = 13 s (2 s elapsed since t = 11 s): gamma -> Normal and beta ghost is dropped.
+    engine.ingest_process_sample(Timestamp100Ns::new(130_000_000), &scratch, 4);
+    assert!(!engine.is_terminated_ghost(k_beta));
+    let s3 = engine.project_processes(&cfg, &cold, 6);
+    assert_eq!(
+        find_proc(&s3, k_gamma).unwrap().lifecycle,
+        ProcessLifecycleState::Normal
+    );
+    assert!(find_proc(&s3, k_beta).is_none());
+
+    // After reset_lifecycle_baseline (dormancy/pause gap), newly appeared process is Normal.
+    engine.reset_lifecycle_baseline();
+    scratch.clear();
+    make_sample(
+        &mut scratch,
+        400,
+        40,
+        0,
+        "delta.exe",
+        ProcessCategory::App,
+        0,
+        12_000_000,
+    );
+    engine.ingest_process_sample(Timestamp100Ns::new(200_000_000), &scratch, 4);
+    let s4 = engine.project_processes(&cfg, &cold, 7);
+    assert_eq!(
+        find_proc(&s4, ProcessKey::new(400, 40)).unwrap().lifecycle,
+        ProcessLifecycleState::Normal
+    );
+    assert!(find_proc(&s4, k_alpha).is_none());
+}
+
+#[test]
+fn performance_interrupt_and_dpc_history_rings_and_gaps() {
+    use loom_types::{HistoryRing, SystemPerfSample};
+
+    let mut engine = ProjectionEngine::new();
+    let sample1 = SystemPerfSample {
+        timestamp: Timestamp100Ns::new(10_000_000),
+        cpu_total_permille: 250,
+        cpu_kernel_permille: 90,
+        cpu_interrupt_permille: 25,
+        cpu_dpc_permille: 40,
+        interrupts_per_sec: 18_500,
+        dpc_rate: 4_200,
+        ..SystemPerfSample::default()
+    };
+    engine.record_performance(Some(sample1), None, None);
+
+    let p1 = engine.project_performance(false, 1);
+    assert_eq!(p1.latest.cpu_interrupt_permille, 25);
+    assert_eq!(p1.latest.cpu_dpc_permille, 40);
+    assert_eq!(p1.latest.interrupts_per_sec, 18_500);
+    assert_eq!(p1.latest.dpc_rate, 4_200);
+    assert_eq!(
+        p1.cpu_interrupt_history.iter_ordered().collect::<Vec<_>>(),
+        vec![25]
+    );
+    assert_eq!(
+        p1.cpu_dpc_history.iter_ordered().collect::<Vec<_>>(),
+        vec![40]
+    );
+
+    engine.push_performance_gap();
+
+    let sample2 = SystemPerfSample {
+        timestamp: Timestamp100Ns::new(30_000_000),
+        cpu_total_permille: 300,
+        cpu_kernel_permille: 100,
+        cpu_interrupt_permille: 35,
+        cpu_dpc_permille: 60,
+        interrupts_per_sec: 22_000,
+        dpc_rate: 5_100,
+        ..SystemPerfSample::default()
+    };
+    engine.record_performance(Some(sample2), None, None);
+
+    let p2 = engine.project_performance(false, 2);
+    assert_eq!(p2.latest.interrupts_per_sec, 22_000);
+    assert_eq!(p2.latest.dpc_rate, 5_100);
+    assert_eq!(
+        p2.cpu_interrupt_history.iter_ordered().collect::<Vec<_>>(),
+        vec![25, HistoryRing::<60>::GAP_SENTINEL, 35]
+    );
+    assert_eq!(
+        p2.cpu_dpc_history.iter_ordered().collect::<Vec<_>>(),
+        vec![40, HistoryRing::<60>::GAP_SENTINEL, 60]
+    );
+
+    engine.clear_performance_history();
+    let p3 = engine.project_performance(false, 3);
+    assert!(p3.cpu_interrupt_history.is_empty());
+    assert!(p3.cpu_dpc_history.is_empty());
 }

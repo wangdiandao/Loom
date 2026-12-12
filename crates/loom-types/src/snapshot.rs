@@ -7,9 +7,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     AppHistorySortColumn, CapabilityFlags, DetailsSortColumn, DetailsViewMode, ExeIconRgba,
     IoPriority, LeakWarning, PagePriority, PerformanceSlice, PlatformProfile, ProcessArch,
-    ProcessCategory, ProcessKey, ProcessLifecycleState, ProcessPriority, ProcessProtectionLevel,
-    ProcessSortColumn, ProcessStatusFlags, ProcessViewMode, ServicesSortColumn, SignatureStatus,
-    SortDirection, StartupSortColumn, Timestamp100Ns, UacVirtualization, UsersSortColumn,
+    ProcessCategory, ProcessInspectorSlice, ProcessKey, ProcessLifecycleState, ProcessPriority,
+    ProcessProtectionLevel, ProcessSortColumn, ProcessStatusFlags, ProcessViewMode,
+    ServicesSortColumn, SignatureStatus, SortDirection, StartupSortColumn, Timestamp100Ns,
+    UacVirtualization, UsersSortColumn,
 };
 
 /// On-demand monitoring domains gated by RAII `MonitorLease` reference counts.
@@ -82,6 +83,8 @@ pub struct DomainRevisions {
     pub users: u64,
     /// Revision of [`AppSnapshot::app_history`].
     pub app_history: u64,
+    /// Revision of [`AppSnapshot::process_inspector`].
+    pub process_inspector: u64,
 }
 
 /// Discriminator for flattened rows in the Processes table.
@@ -654,4 +657,6 @@ pub struct AppSnapshot {
     pub users: Arc<UsersSlice>,
     /// Application History slice.
     pub app_history: Arc<AppHistorySlice>,
+    /// On-demand Process Inspector slice.
+    pub process_inspector: Arc<ProcessInspectorSlice>,
 }

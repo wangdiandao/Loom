@@ -21,14 +21,16 @@ use loom_types::{
     AppHistoryRecord, AppHistorySortColumn, CapabilityFlags, CpuAffinityMask, CpuCoreKind,
     CpuStaticInfo, DetailsSortColumn, DetailsViewMode, DiskDeviceSample, DiskMediaType,
     ExeIconRgba, ExeStaticAsset, FileLockHolder, GpuAdapterSample, GpuEngineSample,
-    HardwareStaticInfo, HistoryRing, LaunchAtStartupStatus, LeakKind, MemoryHardwareInfo,
-    MonitorDomain, NetAdapterSample, NetConnectionType, PlatformProfile, ProcessArch,
-    ProcessCategory, ProcessColdMeta, ProcessHotSample, ProcessKey, ProcessPriority,
-    ProcessRowKind, ProcessSocketRecord, ProcessSortColumn, ProcessStatusFlags, ProcessViewMode,
-    RefreshSpeed, RunTaskRequest, ServiceRecord, ServiceState, ServicesSortColumn, SocketProtocol,
-    SortDirection, StartupEntry, StartupImpact, StartupSortColumn, SystemPerfSample,
-    Timestamp100Ns, TreeKillItem, TreeKillReport, UacVirtualization, UserSessionRecord,
-    UserSessionState, UsersRowProjection, UsersSortColumn, WaitChainNode,
+    HardwareStaticInfo, HistoryRing, IntegrityLevel, IoPriority, LaunchAtStartupStatus, LeakKind,
+    MemoryHardwareInfo, MemoryPurgeKind, MonitorDomain, NetAdapterSample, NetConnectionType,
+    PagePriority, PlatformProfile, ProcessArch, ProcessCategory, ProcessColdMeta, ProcessHotSample,
+    ProcessKey, ProcessModuleInfo, ProcessPriority, ProcessProtectionLevel, ProcessRowKind,
+    ProcessSecurityInfo, ProcessSocketRecord, ProcessSortColumn, ProcessStatusFlags,
+    ProcessThreadInfo, ProcessViewMode, RefreshSpeed, RunTaskRequest, ServiceRecord, ServiceState,
+    ServicesSortColumn, SignatureStatus, SocketProtocol, SortDirection, StartupEntry,
+    StartupImpact, StartupSortColumn, SystemPerfSample, ThreadState, Timestamp100Ns, TreeKillItem,
+    TreeKillReport, UacVirtualization, UserSessionRecord, UserSessionState, UsersRowProjection,
+    UsersSortColumn, WaitChainNode, WindowPickResult,
 };
 use parking_lot::Mutex;
 
@@ -99,6 +101,7 @@ pub(crate) struct MockMgmtState {
 
 pub(crate) struct MockState {
     pub(crate) procs: Vec<MockProcSpec>,
+    pub(crate) dynamic_procs_override: Mutex<Option<Vec<MockProcSpec>>>,
     pub(crate) dynamic_mem_override: Mutex<HashMap<ProcessKey, u64>>,
     pub(crate) current_ts: u64,
     pub(crate) ts_step_100ns: u64,
@@ -144,6 +147,45 @@ pub(crate) struct MockState {
     pub(crate) is_elevated: AtomicBool,
     pub(crate) launch_at_startup: Mutex<LaunchAtStartupStatus>,
     pub(crate) mgmt: MockMgmtState,
+    pub(crate) cpu_interrupt_permille: Mutex<u16>,
+    pub(crate) cpu_dpc_permille: Mutex<u16>,
+    pub(crate) interrupts_per_sec: Mutex<u64>,
+    pub(crate) dpc_rate: Mutex<u64>,
+    pub(crate) cold_protection_by_key: Mutex<HashMap<ProcessKey, ProcessProtectionLevel>>,
+    pub(crate) cold_signature_by_key: Mutex<HashMap<ProcessKey, (SignatureStatus, Option<String>)>>,
+    pub(crate) io_priorities: Mutex<HashMap<ProcessKey, IoPriority>>,
+    pub(crate) page_priorities: Mutex<HashMap<ProcessKey, PagePriority>>,
+    pub(crate) efficiency_modes: Mutex<HashMap<ProcessKey, bool>>,
+    pub(crate) affinities: Mutex<HashMap<ProcessKey, CpuAffinityMask>>,
+    pub(crate) set_priority_calls: AtomicUsize,
+    pub(crate) set_io_priority_calls: AtomicUsize,
+    pub(crate) set_page_priority_calls: AtomicUsize,
+    pub(crate) set_efficiency_calls: AtomicUsize,
+    pub(crate) set_affinity_calls: AtomicUsize,
+    pub(crate) io_priority_unsupported: AtomicBool,
+    pub(crate) page_priority_elevation_required: AtomicBool,
+    pub(crate) closed_windows: Mutex<Vec<ProcessKey>>,
+    pub(crate) restarted_processes: Mutex<Vec<(ProcessKey, String, String)>>,
+    pub(crate) force_closed_handles: Mutex<Vec<(u32, usize)>>,
+    pub(crate) closed_tcp_connections: Mutex<Vec<(String, u16, String, u16)>>,
+    pub(crate) suspended_threads: Mutex<Vec<u32>>,
+    pub(crate) resumed_threads: Mutex<Vec<u32>>,
+    pub(crate) purged_memory_lists: Mutex<Vec<MemoryPurgeKind>>,
+    pub(crate) window_pick_result: Mutex<Option<WindowPickResult>>,
+    pub(crate) sha256_results: Mutex<HashMap<String, String>>,
+    pub(crate) network_connections: Mutex<Vec<ProcessSocketRecord>>,
+    pub(crate) list_net_conn_calls: AtomicUsize,
+    pub(crate) inspector_security_calls: AtomicUsize,
+    pub(crate) inspector_threads_calls: AtomicUsize,
+    pub(crate) inspector_modules_calls: AtomicUsize,
+    pub(crate) inspector_open_files_calls: AtomicUsize,
+    pub(crate) inspector_security_data: Mutex<ProcessSecurityInfo>,
+    pub(crate) inspector_threads_data: Mutex<Vec<ProcessThreadInfo>>,
+    pub(crate) inspector_modules_data: Mutex<Vec<ProcessModuleInfo>>,
+    pub(crate) inspector_open_files_data: Mutex<Vec<FileLockHolder>>,
+    pub(crate) inspector_slow_pid: Mutex<Option<u32>>,
+    pub(crate) inspector_slow_sleep: Duration,
+    pub(crate) slow_command_thread_names: Mutex<Vec<(String, String)>>,
 }
 
 impl MockState {
@@ -154,6 +196,7 @@ impl MockState {
     pub(crate) fn new_raw(procs: Vec<MockProcSpec>) -> Self {
         Self {
             procs,
+            dynamic_procs_override: Mutex::new(None),
             dynamic_mem_override: Mutex::new(HashMap::new()),
             current_ts: 100_000_000,
             ts_step_100ns: 2_500_000, // 250 ms per tick
@@ -205,6 +248,48 @@ impl MockState {
                 error: None,
             }),
             mgmt: MockMgmtState::default(),
+            cpu_interrupt_permille: Mutex::new(15),
+            cpu_dpc_permille: Mutex::new(25),
+            interrupts_per_sec: Mutex::new(12_000),
+            dpc_rate: Mutex::new(3_000),
+            cold_protection_by_key: Mutex::new(HashMap::new()),
+            cold_signature_by_key: Mutex::new(HashMap::new()),
+            io_priorities: Mutex::new(HashMap::new()),
+            page_priorities: Mutex::new(HashMap::new()),
+            efficiency_modes: Mutex::new(HashMap::new()),
+            affinities: Mutex::new(HashMap::new()),
+            set_priority_calls: AtomicUsize::new(0),
+            set_io_priority_calls: AtomicUsize::new(0),
+            set_page_priority_calls: AtomicUsize::new(0),
+            set_efficiency_calls: AtomicUsize::new(0),
+            set_affinity_calls: AtomicUsize::new(0),
+            io_priority_unsupported: AtomicBool::new(false),
+            page_priority_elevation_required: AtomicBool::new(false),
+            closed_windows: Mutex::new(Vec::new()),
+            restarted_processes: Mutex::new(Vec::new()),
+            force_closed_handles: Mutex::new(Vec::new()),
+            closed_tcp_connections: Mutex::new(Vec::new()),
+            suspended_threads: Mutex::new(Vec::new()),
+            resumed_threads: Mutex::new(Vec::new()),
+            purged_memory_lists: Mutex::new(Vec::new()),
+            window_pick_result: Mutex::new(None),
+            sha256_results: Mutex::new(HashMap::new()),
+            network_connections: Mutex::new(Vec::new()),
+            list_net_conn_calls: AtomicUsize::new(0),
+            inspector_security_calls: AtomicUsize::new(0),
+            inspector_threads_calls: AtomicUsize::new(0),
+            inspector_modules_calls: AtomicUsize::new(0),
+            inspector_open_files_calls: AtomicUsize::new(0),
+            inspector_security_data: Mutex::new(ProcessSecurityInfo {
+                integrity_level: IntegrityLevel::Medium,
+                ..ProcessSecurityInfo::default()
+            }),
+            inspector_threads_data: Mutex::new(Vec::new()),
+            inspector_modules_data: Mutex::new(Vec::new()),
+            inspector_open_files_data: Mutex::new(Vec::new()),
+            inspector_slow_pid: Mutex::new(None),
+            inspector_slow_sleep: Duration::ZERO,
+            slow_command_thread_names: Mutex::new(Vec::new()),
         }
     }
 }
@@ -266,18 +351,25 @@ impl FastSystemSampler for MockFastSampler {
         let ts = Timestamp100Ns::new(
             self.state.current_ts + tick * self.state.ts_step_100ns + extra_jump,
         );
+        let active_procs_owned = self.state.dynamic_procs_override.lock().clone();
+        let active_procs: &[MockProcSpec] =
+            active_procs_owned.as_deref().unwrap_or(&self.state.procs);
         scratch.perf = SystemPerfSample {
             timestamp: ts,
             logical_cpu_count: self.state.logical_cpus,
             physical_core_count: self.state.logical_cpus / 2,
-            process_count: self.state.procs.len() as u32,
+            process_count: active_procs.len() as u32,
             mem_total_bytes: self.state.mem_total_bytes,
             mem_used_bytes: self.state.mem_total_bytes / 4,
+            cpu_interrupt_permille: *self.state.cpu_interrupt_permille.lock(),
+            cpu_dpc_permille: *self.state.cpu_dpc_permille.lock(),
+            interrupts_per_sec: *self.state.interrupts_per_sec.lock(),
+            dpc_rate: *self.state.dpc_rate.lock(),
             ..SystemPerfSample::default()
         };
 
         let mem_overrides = self.state.dynamic_mem_override.lock().clone();
-        for spec in &self.state.procs {
+        for spec in active_procs {
             let (name_offset, name_len) = scratch.push_str(&spec.name);
             let (window_title_offset, window_title_len) = scratch.push_str(&spec.window_title);
             let cpu = spec.cpu_time_100ns + tick * spec.cpu_delta_per_tick;
@@ -341,6 +433,10 @@ impl FastSystemSampler for MockFastSampler {
             timestamp: ts,
             cpu_total_permille: 320,
             cpu_kernel_permille: 80,
+            cpu_interrupt_permille: *self.state.cpu_interrupt_permille.lock(),
+            cpu_dpc_permille: *self.state.cpu_dpc_permille.lock(),
+            interrupts_per_sec: *self.state.interrupts_per_sec.lock(),
+            dpc_rate: *self.state.dpc_rate.lock(),
             cpu_freq_mhz: 4200,
             cpu_base_freq_mhz: 3600,
             logical_cpu_count: self.state.logical_cpus,
@@ -433,9 +529,37 @@ impl SlowMetadataProber for MockSlowProber {
                 std::thread::sleep(self.state.slow_probe_sleep);
             }
         }
-        let (exe_opt, cmd_opt) = self.by_key.get(&key).cloned().unwrap_or((None, None));
+        let (exe_opt, cmd_opt) = self
+            .state
+            .dynamic_procs_override
+            .lock()
+            .as_ref()
+            .and_then(|list| {
+                list.iter()
+                    .find(|p| p.key == key)
+                    .map(|p| (p.exe_path.clone(), p.command_line.clone()))
+            })
+            .or_else(|| self.by_key.get(&key).cloned())
+            .unwrap_or((None, None));
         let exe_path = exe_opt.map(Arc::<str>::from);
         let command_line = Some(Arc::<str>::from(cmd_opt.as_deref().unwrap_or("--mock-arg")));
+        let protection = self
+            .state
+            .cold_protection_by_key
+            .lock()
+            .get(&key)
+            .copied()
+            .unwrap_or(ProcessProtectionLevel::None);
+        let (signature_status, signer_name) = self
+            .state
+            .cold_signature_by_key
+            .lock()
+            .get(&key)
+            .cloned()
+            .map(|(st, sn)| (st, sn.map(Arc::<str>::from)))
+            .unwrap_or((SignatureStatus::Unknown, None));
+        let io_priority = self.state.io_priorities.lock().get(&key).copied();
+        let page_priority = self.state.page_priorities.lock().get(&key).copied();
 
         Ok(ProcessColdMeta {
             key,
@@ -446,6 +570,11 @@ impl SlowMetadataProber for MockSlowProber {
             uac_virtualization: UacVirtualization::NotAllowed,
             efficiency_mode: false,
             is_elevated: self.state.is_elevated.load(Ordering::Acquire),
+            protection,
+            io_priority,
+            page_priority,
+            signature_status,
+            signer_name,
             app_group_id: None,
             asset: None,
         })
@@ -479,6 +608,7 @@ impl SlowMetadataProber for MockSlowProber {
                 rgba: Arc::from(vec![255u8; 20 * 20 * 4]),
             }),
             is_network_path: false,
+            ..ExeStaticAsset::default()
         })
     }
 
@@ -529,6 +659,83 @@ impl SlowMetadataProber for MockSlowProber {
     fn list_listening_ports(&self) -> Result<Vec<ProcessSocketRecord>, PalError> {
         self.state.list_ports_calls.fetch_add(1, Ordering::AcqRel);
         Ok(self.state.listening_ports.lock().clone())
+    }
+
+    fn list_network_connections(
+        &self,
+        pid_filter: Option<u32>,
+    ) -> Result<Vec<ProcessSocketRecord>, PalError> {
+        self.state
+            .list_net_conn_calls
+            .fetch_add(1, Ordering::AcqRel);
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_owned();
+        self.state
+            .slow_command_thread_names
+            .lock()
+            .push(("list_network_connections".to_owned(), thread_name));
+        let all = self.state.network_connections.lock().clone();
+        Ok(match pid_filter {
+            Some(pid) => all.into_iter().filter(|c| c.pid == pid).collect(),
+            None => all,
+        })
+    }
+
+    fn compute_file_sha256(&self, path: &str) -> Result<String, PalError> {
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_owned();
+        self.state
+            .slow_command_thread_names
+            .lock()
+            .push(("compute_file_sha256".to_owned(), thread_name));
+        self.state
+            .sha256_results
+            .lock()
+            .get(path)
+            .cloned()
+            .ok_or_else(|| PalError::InvalidArgument(format!("no mock sha256 for {path}")))
+    }
+
+    fn probe_process_security(&self, _key: ProcessKey) -> Result<ProcessSecurityInfo, PalError> {
+        self.state
+            .inspector_security_calls
+            .fetch_add(1, Ordering::AcqRel);
+        Ok(self.state.inspector_security_data.lock().clone())
+    }
+
+    fn list_process_threads(&self, key: ProcessKey) -> Result<Vec<ProcessThreadInfo>, PalError> {
+        self.state
+            .inspector_threads_calls
+            .fetch_add(1, Ordering::AcqRel);
+        if *self.state.inspector_slow_pid.lock() == Some(key.pid)
+            && !self.state.inspector_slow_sleep.is_zero()
+        {
+            std::thread::sleep(self.state.inspector_slow_sleep);
+        }
+        Ok(self.state.inspector_threads_data.lock().clone())
+    }
+
+    fn list_process_modules(&self, key: ProcessKey) -> Result<Vec<ProcessModuleInfo>, PalError> {
+        self.state
+            .inspector_modules_calls
+            .fetch_add(1, Ordering::AcqRel);
+        if *self.state.inspector_slow_pid.lock() == Some(key.pid)
+            && !self.state.inspector_slow_sleep.is_zero()
+        {
+            std::thread::sleep(self.state.inspector_slow_sleep);
+        }
+        Ok(self.state.inspector_modules_data.lock().clone())
+    }
+
+    fn list_process_open_files(&self, _key: ProcessKey) -> Result<Vec<FileLockHolder>, PalError> {
+        self.state
+            .inspector_open_files_calls
+            .fetch_add(1, Ordering::AcqRel);
+        Ok(self.state.inspector_open_files_data.lock().clone())
     }
 }
 
@@ -732,17 +939,24 @@ impl SystemOperator for MockOperator {
         Ok(TreeKillReport { root, items })
     }
 
-    fn set_efficiency_mode(&self, _key: ProcessKey, _enabled: bool) -> Result<(), PalError> {
+    fn set_efficiency_mode(&self, key: ProcessKey, enabled: bool) -> Result<(), PalError> {
+        self.state
+            .set_efficiency_calls
+            .fetch_add(1, Ordering::AcqRel);
+        self.state.efficiency_modes.lock().insert(key, enabled);
         Ok(())
     }
     fn set_priority(&self, key: ProcessKey, priority: ProcessPriority) -> Result<(), PalError> {
+        self.state.set_priority_calls.fetch_add(1, Ordering::AcqRel);
         self.state.priorities.lock().insert(key, priority);
         Ok(())
     }
     fn get_affinity(&self, _key: ProcessKey) -> Result<CpuAffinityMask, PalError> {
         Ok(CpuAffinityMask::all(self.state.logical_cpus))
     }
-    fn set_affinity(&self, _key: ProcessKey, _mask: &CpuAffinityMask) -> Result<(), PalError> {
+    fn set_affinity(&self, key: ProcessKey, mask: &CpuAffinityMask) -> Result<(), PalError> {
+        self.state.set_affinity_calls.fetch_add(1, Ordering::AcqRel);
+        self.state.affinities.lock().insert(key, mask.clone());
         Ok(())
     }
     fn set_uac_virtualization(&self, _key: ProcessKey, _enabled: bool) -> Result<(), PalError> {
@@ -831,6 +1045,164 @@ impl SystemOperator for MockOperator {
     }
     fn logical_cpu_count(&self) -> u32 {
         self.state.logical_cpus
+    }
+    fn pick_window_at_cursor(&self) -> Result<Option<WindowPickResult>, PalError> {
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_owned();
+        self.state
+            .slow_command_thread_names
+            .lock()
+            .push(("pick_window_at_cursor".to_owned(), thread_name));
+        Ok(self.state.window_pick_result.lock().clone())
+    }
+    fn close_process_window(&self, key: ProcessKey) -> Result<(), PalError> {
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_owned();
+        self.state
+            .slow_command_thread_names
+            .lock()
+            .push(("close_process_window".to_owned(), thread_name));
+        self.state.closed_windows.lock().push(key);
+        Ok(())
+    }
+    fn restart_process(
+        &self,
+        key: ProcessKey,
+        exe_path: &str,
+        command_line: &str,
+    ) -> Result<(), PalError> {
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_owned();
+        self.state
+            .slow_command_thread_names
+            .lock()
+            .push(("restart_process".to_owned(), thread_name));
+        self.state.restarted_processes.lock().push((
+            key,
+            exe_path.to_owned(),
+            command_line.to_owned(),
+        ));
+        Ok(())
+    }
+    fn set_io_priority(&self, key: ProcessKey, priority: IoPriority) -> Result<(), PalError> {
+        self.state
+            .set_io_priority_calls
+            .fetch_add(1, Ordering::AcqRel);
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_owned();
+        self.state
+            .slow_command_thread_names
+            .lock()
+            .push(("set_io_priority".to_owned(), thread_name));
+        if self.state.io_priority_unsupported.load(Ordering::Acquire) {
+            return Err(PalError::Unsupported("mock io priority unsupported"));
+        }
+        self.state.io_priorities.lock().insert(key, priority);
+        Ok(())
+    }
+    fn set_page_priority(&self, key: ProcessKey, priority: PagePriority) -> Result<(), PalError> {
+        self.state
+            .set_page_priority_calls
+            .fetch_add(1, Ordering::AcqRel);
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_owned();
+        self.state
+            .slow_command_thread_names
+            .lock()
+            .push(("set_page_priority".to_owned(), thread_name));
+        if self
+            .state
+            .page_priority_elevation_required
+            .load(Ordering::Acquire)
+        {
+            return Err(PalError::ElevationRequired);
+        }
+        self.state.page_priorities.lock().insert(key, priority);
+        Ok(())
+    }
+    fn force_close_handle(&self, pid: u32, handle_value: usize) -> Result<(), PalError> {
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_owned();
+        self.state
+            .slow_command_thread_names
+            .lock()
+            .push(("force_close_handle".to_owned(), thread_name));
+        self.state
+            .force_closed_handles
+            .lock()
+            .push((pid, handle_value));
+        Ok(())
+    }
+    fn close_tcp_connection(
+        &self,
+        local_addr: &str,
+        local_port: u16,
+        remote_addr: &str,
+        remote_port: u16,
+    ) -> Result<(), PalError> {
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_owned();
+        self.state
+            .slow_command_thread_names
+            .lock()
+            .push(("close_tcp_connection".to_owned(), thread_name));
+        self.state.closed_tcp_connections.lock().push((
+            local_addr.to_owned(),
+            local_port,
+            remote_addr.to_owned(),
+            remote_port,
+        ));
+        Ok(())
+    }
+    fn suspend_thread(&self, tid: u32) -> Result<(), PalError> {
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_owned();
+        self.state
+            .slow_command_thread_names
+            .lock()
+            .push(("suspend_thread".to_owned(), thread_name));
+        self.state.suspended_threads.lock().push(tid);
+        Ok(())
+    }
+    fn resume_thread(&self, tid: u32) -> Result<(), PalError> {
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_owned();
+        self.state
+            .slow_command_thread_names
+            .lock()
+            .push(("resume_thread".to_owned(), thread_name));
+        self.state.resumed_threads.lock().push(tid);
+        Ok(())
+    }
+    fn purge_memory_list(&self, kind: MemoryPurgeKind) -> Result<(), PalError> {
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_owned();
+        self.state
+            .slow_command_thread_names
+            .lock()
+            .push(("purge_memory_list".to_owned(), thread_name));
+        self.state.purged_memory_lists.lock().push(kind);
+        Ok(())
     }
 }
 

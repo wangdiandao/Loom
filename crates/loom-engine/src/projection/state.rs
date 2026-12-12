@@ -6,9 +6,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use loom_types::{
-    DetailsSortColumn, DetailsViewMode, LeakWarning, ProcessArch, ProcessCategory, ProcessKey,
-    ProcessPriority, ProcessSortColumn, ProcessStatusFlags, ProcessViewMode, SortDirection,
-    Timestamp100Ns, UacVirtualization,
+    DetailsSortColumn, DetailsViewMode, ExeStaticAsset, LeakWarning, ProcessArch, ProcessCategory,
+    ProcessColdMeta, ProcessKey, ProcessLifecycleState, ProcessPriority, ProcessSortColumn,
+    ProcessStatusFlags, ProcessViewMode, SignatureStatus, SortDirection, Timestamp100Ns,
+    UacVirtualization,
 };
 
 use super::deadband_sort::DenseDeadbandEntry;
@@ -189,6 +190,45 @@ pub(super) struct ComputedProcess {
     pub(super) status: ProcessStatusFlags,
     pub(super) name: Arc<str>,
     pub(super) window_title: Option<Arc<str>>,
+}
+
+/// Exited process retained briefly as a `Terminated` ghost row when lifecycle highlighting is active.
+#[derive(Debug, Clone)]
+pub(super) struct TerminatedGhost {
+    pub(super) proc: ComputedProcess,
+    pub(super) expires_at: Timestamp100Ns,
+}
+
+/// Resolves the effective Authenticode signature status and signer name from per-process cold
+/// metadata and its deduplicated Level-2 executable asset.
+#[inline]
+pub(super) fn resolve_signature(
+    cold: Option<&ProcessColdMeta>,
+    asset: Option<&ExeStaticAsset>,
+) -> (SignatureStatus, Option<Arc<str>>) {
+    let status = cold
+        .map(|m| m.signature_status)
+        .filter(|&s| s != SignatureStatus::Unknown)
+        .or_else(|| asset.map(|a| a.signature_status))
+        .unwrap_or(SignatureStatus::Unknown);
+    let signer = cold
+        .and_then(|m| m.signer_name.clone())
+        .or_else(|| asset.and_then(|a| a.signer_name.clone()));
+    (status, signer)
+}
+
+/// Resolves the transient [`ProcessLifecycleState`] for a live process key.
+#[inline]
+pub(super) fn live_lifecycle_state(
+    highlight_enabled: bool,
+    lifecycle_new_until: &HashMap<ProcessKey, Timestamp100Ns, FastBuildHasher>,
+    key: ProcessKey,
+) -> ProcessLifecycleState {
+    if highlight_enabled && lifecycle_new_until.contains_key(&key) {
+        ProcessLifecycleState::New
+    } else {
+        ProcessLifecycleState::Normal
+    }
 }
 
 /// Aggregated metrics and rolled-up flags for a collapsible Windows app or section group.

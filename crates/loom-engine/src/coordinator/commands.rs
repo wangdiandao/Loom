@@ -1,10 +1,13 @@
 //! Incoming [`EngineCommand`] batching, view-state mutations, and fast/slow dispatch.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
 use loom_pal_api::{PalError, PlatformBackend, SystemOperator};
-use loom_types::{BackgroundPerfSampling, MonitorDomain, ProcessKey, RefreshSpeed};
+use loom_types::{
+    BackgroundPerfSampling, MonitorDomain, ProcessInspectorSlice, ProcessKey, RefreshSpeed,
+};
 
 use super::runner::FastLaneRunner;
 use super::{SliceUpdateMask, push_ack, send_ack};
@@ -150,6 +153,7 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                 self.refresh_speed = speed;
                 if was_paused && speed != RefreshSpeed::Paused {
                     self.pending_history_gap = true;
+                    self.projection.reset_lifecycle_baseline();
                 }
                 self.schedule_after_tick(false);
                 push_ack(kind, reply, pending_acks);
@@ -290,9 +294,11 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                     if !was_dormant {
                         self.dormant_perf_ticks = 0;
                     }
+                    self.next_inspector_tick = None;
                     *need_sample_tick = false;
                     self.schedule_after_tick(false);
                 } else if was_dormant {
+                    self.projection.reset_lifecycle_baseline();
                     if self.background_perf_sampling == BackgroundPerfSampling::Off {
                         // With background performance sampling disabled, always start with clean
                         // empty charts on restore rather than splicing stale pre-tray curves with
@@ -433,7 +439,10 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                 self.temp_frozen = frozen;
                 if frozen {
                     self.next_tick = None;
+                    self.next_inspector_tick = None;
                 } else if was_frozen && !self.window_dormant {
+                    self.projection.reset_lifecycle_baseline();
+                    self.sync_inspector_state(Instant::now());
                     if self.refresh_speed != RefreshSpeed::Paused {
                         *need_sample_tick = true;
                     } else {
@@ -447,6 +456,9 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                 push_ack(kind, reply, pending_acks);
             }
             EngineCommand::TerminateProcess(key) => {
+                if self.reject_if_terminated_ghost(kind, key, &reply) {
+                    return false;
+                }
                 let outcome = match self.backend.operator().terminate_process(key) {
                     Ok(()) => CommandOutcome::Ok(CommandSuccess::Ack),
                     Err(err) => CommandOutcome::err(err),
@@ -455,6 +467,9 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                     .emit(CommandEvent::new(kind, Some(key), outcome), reply);
             }
             EngineCommand::TerminateProcessTree(root_key) => {
+                if self.reject_if_terminated_ghost(kind, root_key, &reply) {
+                    return false;
+                }
                 let targets = collect_bottom_up_kill_order(self.projection.latest_tree(), root_key);
                 let outcome = match self.backend.operator().terminate_process_tree(&targets) {
                     Ok(report) => CommandOutcome::Ok(CommandSuccess::ProcessTreeTerminated(report)),
@@ -464,6 +479,9 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                     .emit(CommandEvent::new(kind, Some(root_key), outcome), reply);
             }
             EngineCommand::SuspendProcess(key) => {
+                if self.reject_if_terminated_ghost(kind, key, &reply) {
+                    return false;
+                }
                 match self.backend.operator().suspend_process(key) {
                     Ok(()) => {
                         *need_sample_tick = true;
@@ -485,6 +503,9 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                 }
             }
             EngineCommand::ResumeProcess(key) => {
+                if self.reject_if_terminated_ghost(kind, key, &reply) {
+                    return false;
+                }
                 match self.backend.operator().resume_process(key) {
                     Ok(()) => {
                         *need_sample_tick = true;
@@ -598,6 +619,9 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                 push_ack(kind, reply, pending_acks);
             }
             EngineCommand::SetEfficiencyMode { key, enabled } => {
+                if self.reject_if_terminated_ghost(kind, key, &reply) {
+                    return false;
+                }
                 match self.backend.operator().set_efficiency_mode(key, enabled) {
                     Ok(()) => {
                         self.cold_cache.set_efficiency_mode(key, enabled);
@@ -621,6 +645,9 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                 }
             }
             EngineCommand::SetPriority { key, priority } => {
+                if self.reject_if_terminated_ghost(kind, key, &reply) {
+                    return false;
+                }
                 match self.backend.operator().set_priority(key, priority) {
                     Ok(()) => {
                         *need_sample_tick = true;
@@ -642,6 +669,9 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                 }
             }
             EngineCommand::GetAffinity(key) => {
+                if self.reject_if_terminated_ghost(kind, key, &reply) {
+                    return false;
+                }
                 let outcome = match self.backend.operator().get_affinity(key) {
                     Ok(mask) => CommandOutcome::Ok(CommandSuccess::Affinity(mask)),
                     Err(err) => CommandOutcome::err(err),
@@ -650,6 +680,9 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                     .emit(CommandEvent::new(kind, Some(key), outcome), reply);
             }
             EngineCommand::SetAffinity { key, mask } => {
+                if self.reject_if_terminated_ghost(kind, key, &reply) {
+                    return false;
+                }
                 let outcome = match self.backend.operator().set_affinity(key, &mask) {
                     Ok(()) => CommandOutcome::Ok(CommandSuccess::Ack),
                     Err(err) => CommandOutcome::err(err),
@@ -658,6 +691,9 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                     .emit(CommandEvent::new(kind, Some(key), outcome), reply);
             }
             EngineCommand::SetUacVirtualization { key, enabled } => {
+                if self.reject_if_terminated_ghost(kind, key, &reply) {
+                    return false;
+                }
                 match self.backend.operator().set_uac_virtualization(key, enabled) {
                     Ok(()) => {
                         self.cold_cache.set_uac_virtualization(key, enabled);
@@ -756,9 +792,211 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
             EngineCommand::ClearAppHistory => {
                 self.dispatch_slow_mgmt_op(kind, SlowMgmtOp::ClearAppHistory, reply);
             }
+            EngineCommand::SetHighlightProcessLifecycle(enabled) => {
+                if self.view_config.highlight_process_lifecycle != enabled {
+                    self.view_config.highlight_process_lifecycle = enabled;
+                    self.projection.set_lifecycle_tracking_enabled(enabled);
+                    dirty.processes = true;
+                    dirty.details = true;
+                }
+                push_ack(kind, reply, pending_acks);
+            }
+            EngineCommand::SetProcessRules(rules) => {
+                self.process_rules = rules;
+                self.rules_revision = self.rules_revision.saturating_add(1);
+                // Do not retroactively apply updated rules to processes already present;
+                // callers invoke `ReapplyProcessRules` explicitly when desired.
+                for key in self.projection.live_keys() {
+                    self.rule_applied_revision.insert(key, self.rules_revision);
+                }
+                push_ack(kind, reply, pending_acks);
+            }
+            EngineCommand::ReapplyProcessRules => {
+                self.rules_revision = self.rules_revision.saturating_add(1);
+                let live_with_paths: Vec<(ProcessKey, Arc<str>)> = self
+                    .projection
+                    .live_keys()
+                    .filter_map(|key| {
+                        let exe = self.cold_cache.get_process(key)?.exe_path.as_ref()?;
+                        Some((key, Arc::clone(exe)))
+                    })
+                    .collect();
+                for (key, exe) in live_with_paths {
+                    self.maybe_apply_process_rule(key, Some(&exe));
+                }
+                push_ack(kind, reply, pending_acks);
+            }
+            EngineCommand::SetInspectedProcess(target) => {
+                if self.inspected_process != target {
+                    self.inspected_process = target;
+                    self.inspector_security_loaded = false;
+                    self.inspector_heavy_loaded = false;
+                    self.last_inspector_dynamic_poll = None;
+                    self.next_inspector_tick = None;
+                    self.inspector_slice = ProcessInspectorSlice {
+                        target,
+                        ..ProcessInspectorSlice::default()
+                    };
+                    if self.leases.is_active(MonitorDomain::ProcessInspector) {
+                        self.publish_inspector_slice();
+                        self.sync_inspector_state(Instant::now());
+                    }
+                } else if self.leases.is_active(MonitorDomain::ProcessInspector) {
+                    self.sync_inspector_state(Instant::now());
+                }
+                push_ack(kind, reply, pending_acks);
+            }
+            EngineCommand::RefreshProcessInspector {
+                include_modules_and_files,
+            } => {
+                if self.leases.is_active(MonitorDomain::ProcessInspector)
+                    && self.inspected_process.is_some()
+                {
+                    self.inspector_security_loaded = false;
+                    self.last_inspector_dynamic_poll = None;
+                    if include_modules_and_files {
+                        self.inspector_heavy_loaded = false;
+                    }
+                    self.sync_inspector_state(Instant::now());
+                }
+                push_ack(kind, reply, pending_acks);
+            }
+            EngineCommand::SetIoPriority { key, priority } => {
+                if self.reject_if_terminated_ghost(kind, key, &reply) {
+                    return false;
+                }
+                self.dispatch_slow_shell_op(
+                    kind,
+                    Some(key),
+                    SlowShellOp::SetIoPriority { key, priority },
+                    reply,
+                );
+            }
+            EngineCommand::SetPagePriority { key, priority } => {
+                if self.reject_if_terminated_ghost(kind, key, &reply) {
+                    return false;
+                }
+                self.dispatch_slow_shell_op(
+                    kind,
+                    Some(key),
+                    SlowShellOp::SetPagePriority { key, priority },
+                    reply,
+                );
+            }
+            EngineCommand::CloseProcessWindow(key) => {
+                if self.reject_if_terminated_ghost(kind, key, &reply) {
+                    return false;
+                }
+                self.dispatch_slow_shell_op(
+                    kind,
+                    Some(key),
+                    SlowShellOp::CloseProcessWindow(key),
+                    reply,
+                );
+            }
+            EngineCommand::RestartProcess(key) => {
+                if self.reject_if_terminated_ghost(kind, key, &reply) {
+                    return false;
+                }
+                let cold = self.cold_cache.get_process(key);
+                let exe_path = cold.and_then(|m| m.exe_path.clone());
+                let command_line = cold.and_then(|m| m.command_line.clone());
+                self.dispatch_slow_shell_op(
+                    kind,
+                    Some(key),
+                    SlowShellOp::RestartProcess {
+                        key,
+                        exe_path,
+                        command_line,
+                    },
+                    reply,
+                );
+            }
+            EngineCommand::ForceCloseHandle { pid, handle_value } => {
+                self.dispatch_slow_shell_op(
+                    kind,
+                    None,
+                    SlowShellOp::ForceCloseHandle { pid, handle_value },
+                    reply,
+                );
+            }
+            EngineCommand::CloseTcpConnection {
+                local_addr,
+                local_port,
+                remote_addr,
+                remote_port,
+            } => {
+                self.dispatch_slow_shell_op(
+                    kind,
+                    None,
+                    SlowShellOp::CloseTcpConnection {
+                        local_addr,
+                        local_port,
+                        remote_addr,
+                        remote_port,
+                    },
+                    reply,
+                );
+            }
+            EngineCommand::SuspendThread(tid) => {
+                self.dispatch_slow_shell_op(kind, None, SlowShellOp::SuspendThread(tid), reply);
+            }
+            EngineCommand::ResumeThread(tid) => {
+                self.dispatch_slow_shell_op(kind, None, SlowShellOp::ResumeThread(tid), reply);
+            }
+            EngineCommand::PurgeMemoryList(purge_kind) => {
+                self.dispatch_slow_shell_op(
+                    kind,
+                    None,
+                    SlowShellOp::PurgeMemoryList(purge_kind),
+                    reply,
+                );
+            }
+            EngineCommand::PickWindowAtCursor => {
+                self.dispatch_slow_shell_op(kind, None, SlowShellOp::PickWindowAtCursor, reply);
+            }
+            EngineCommand::ComputeFileSha256 { request_id, path } => {
+                self.dispatch_slow_shell_op(
+                    kind,
+                    None,
+                    SlowShellOp::ComputeFileSha256 { request_id, path },
+                    reply,
+                );
+            }
+            EngineCommand::ListNetworkConnections { pid_filter } => {
+                self.dispatch_slow_shell_op(
+                    kind,
+                    None,
+                    SlowShellOp::ListNetworkConnections { pid_filter },
+                    reply,
+                );
+            }
         }
 
         false
+    }
+
+    /// Rejects control commands aimed at a recently exited `Terminated` ghost row without
+    /// touching the OS backend, emitting `PalError::ProcessNotFound(key)`.
+    fn reject_if_terminated_ghost(
+        &self,
+        kind: CommandKind,
+        key: ProcessKey,
+        reply: &Option<Sender<CommandEvent>>,
+    ) -> bool {
+        if self.projection.is_terminated_ghost(key) {
+            self.events.emit(
+                CommandEvent::new(
+                    kind,
+                    Some(key),
+                    CommandOutcome::err(PalError::ProcessNotFound(key)),
+                ),
+                reply.clone(),
+            );
+            true
+        } else {
+            false
+        }
     }
 
     fn dispatch_slow_shell_op(

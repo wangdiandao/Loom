@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::{
     FileLockHolder, IntegrityLevel, IoPriority, PagePriority, ProcessKey, ProcessProtectionLevel,
-    ProcessSocketRecord, SignatureStatus, ThreadState,
+    ProcessSocketRecord, SignatureStatus, ThreadState, Timestamp100Ns,
 };
 
 /// Security, token, priority, protection, and Authenticode summary for a single process.
@@ -88,4 +88,56 @@ pub struct ProcessInspectorSnapshot {
     pub modules: Vec<ProcessModuleInfo>,
     /// Open file handles held by the process.
     pub open_files: Vec<FileLockHolder>,
+}
+
+/// Load state of a single Process Inspector section (tab data source).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InspectorSectionState {
+    /// The section has not been fetched yet (or was released with its lease).
+    #[default]
+    NotLoaded,
+    /// The section data was fetched successfully and is current.
+    Loaded,
+    /// The active platform backend does not support this section.
+    Unsupported,
+    /// Access to the target process was denied (elevation may be required).
+    AccessDenied,
+    /// Fetching the section failed for another reason (e.g., process exited, timeout).
+    Failed,
+}
+
+impl InspectorSectionState {
+    /// Returns `true` if the section holds freshly loaded data.
+    #[inline]
+    pub const fn is_loaded(self) -> bool {
+        matches!(self, Self::Loaded)
+    }
+}
+
+/// Published snapshot slice for the on-demand Process Inspector.
+///
+/// Populated strictly while a [`crate::MonitorDomain::ProcessInspector`] lease is held
+/// and an inspection target is set; reset to [`Default`] when the lease is released.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ProcessInspectorSlice {
+    /// Monotonic revision number of this slice.
+    pub revision: u64,
+    /// Timestamp of the most recent section refresh.
+    pub timestamp: Timestamp100Ns,
+    /// Currently inspected process (`None` when nothing is inspected).
+    pub target: Option<ProcessKey>,
+    /// Whether the inspected process has exited (polling stops; last data is retained).
+    pub target_exited: bool,
+    /// Aggregated inspector data for [`Self::target`].
+    pub data: ProcessInspectorSnapshot,
+    /// Load state of [`ProcessInspectorSnapshot::security`].
+    pub security_state: InspectorSectionState,
+    /// Load state of [`ProcessInspectorSnapshot::threads`].
+    pub threads_state: InspectorSectionState,
+    /// Load state of [`ProcessInspectorSnapshot::connections`].
+    pub connections_state: InspectorSectionState,
+    /// Load state of [`ProcessInspectorSnapshot::modules`].
+    pub modules_state: InspectorSectionState,
+    /// Load state of [`ProcessInspectorSnapshot::open_files`].
+    pub open_files_state: InspectorSectionState,
 }

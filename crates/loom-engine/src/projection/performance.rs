@@ -18,6 +18,8 @@ impl ProjectionEngine {
     pub fn push_performance_gap(&mut self) {
         push_history_gap_if_needed(&mut self.cpu_history);
         push_history_gap_if_needed(&mut self.cpu_kernel_history);
+        push_history_gap_if_needed(&mut self.cpu_interrupt_history);
+        push_history_gap_if_needed(&mut self.cpu_dpc_history);
         push_history_gap_if_needed(&mut self.mem_history);
         for ring in &mut self.per_core_history {
             push_history_gap_if_needed(ring);
@@ -52,6 +54,8 @@ impl ProjectionEngine {
     pub fn clear_performance_history(&mut self) {
         self.cpu_history.clear();
         self.cpu_kernel_history.clear();
+        self.cpu_interrupt_history.clear();
+        self.cpu_dpc_history.clear();
         self.mem_history.clear();
         for ring in &mut self.per_core_history {
             ring.clear();
@@ -120,6 +124,10 @@ impl ProjectionEngine {
         self.cpu_history.push(self.latest_perf.cpu_total_permille);
         self.cpu_kernel_history
             .push(self.latest_perf.cpu_kernel_permille);
+        self.cpu_interrupt_history
+            .push(self.latest_perf.cpu_interrupt_permille.min(1_000));
+        self.cpu_dpc_history
+            .push(self.latest_perf.cpu_dpc_permille.min(1_000));
         self.mem_history.push(self.latest_perf.mem_util_permille());
 
         if let Some(cores) = per_core {
@@ -347,6 +355,8 @@ impl ProjectionEngine {
             latest: self.latest_perf,
             cpu_history: self.cpu_history,
             cpu_kernel_history: self.cpu_kernel_history,
+            cpu_interrupt_history: self.cpu_interrupt_history,
+            cpu_dpc_history: self.cpu_dpc_history,
             mem_history: self.mem_history,
             per_core_permille: if include_per_core {
                 self.per_core_permille.clone()

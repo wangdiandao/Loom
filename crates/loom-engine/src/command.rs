@@ -8,10 +8,11 @@ use crossbeam_channel::Sender;
 use loom_pal_api::PalError;
 use loom_types::{
     AdminStartupStatus, AppHistorySortColumn, BackgroundPerfSampling, CpuAffinityMask,
-    DetailsSortColumn, DetailsViewMode, FileLockHolder, LaunchAtStartupStatus, ProcessKey,
-    ProcessPriority, ProcessSortColumn, ProcessViewMode, RefreshSpeed, RunTaskRequest,
-    ServicesSortColumn, SortDirection, StartupSortColumn, TaskManagerReplacementStatus,
-    TreeKillReport, UsersSortColumn, WaitChainNode,
+    DetailsSortColumn, DetailsViewMode, FileLockHolder, IoPriority, LaunchAtStartupStatus,
+    MemoryPurgeKind, PagePriority, ProcessKey, ProcessPriority, ProcessRule, ProcessSocketRecord,
+    ProcessSortColumn, ProcessViewMode, RefreshSpeed, RunTaskRequest, ServicesSortColumn,
+    SortDirection, StartupSortColumn, TaskManagerReplacementStatus, TreeKillReport,
+    UsersSortColumn, WaitChainNode, WindowPickResult,
 };
 use parking_lot::Mutex;
 use thiserror::Error;
@@ -209,6 +210,76 @@ pub enum EngineCommand {
     QueryLaunchAtStartup,
     /// Enables or disables silent launch at OS sign-in on the slow lane.
     SetLaunchAtStartup(bool),
+    /// Enables or disables transient New/Terminated process lifecycle highlighting.
+    SetHighlightProcessLifecycle(bool),
+    /// Replaces the active per-executable process policy rules (does not retroactively apply
+    /// to processes already running prior to this update; use [`Self::ReapplyProcessRules`] for that).
+    SetProcessRules(Vec<ProcessRule>),
+    /// Re-evaluates active process policy rules against all currently live processes.
+    ReapplyProcessRules,
+    /// Sets or clears the target process for the lease-gated Process Inspector slice.
+    SetInspectedProcess(Option<ProcessKey>),
+    /// Explicitly refreshes the lease-gated Process Inspector slice for the active target.
+    RefreshProcessInspector {
+        /// When `true`, also re-queries loaded modules and open file handles.
+        include_modules_and_files: bool,
+    },
+    /// Changes the I/O scheduling priority of a process on the slow lane.
+    SetIoPriority {
+        /// Target process lifecycle key.
+        key: ProcessKey,
+        /// Target I/O priority.
+        priority: IoPriority,
+    },
+    /// Changes the memory page priority of a process on the slow lane.
+    SetPagePriority {
+        /// Target process lifecycle key.
+        key: ProcessKey,
+        /// Target memory page priority.
+        priority: PagePriority,
+    },
+    /// Gracefully requests a process's top-level windows to close asynchronously on the slow lane.
+    CloseProcessWindow(ProcessKey),
+    /// Terminates and relaunches a process using its cached executable path and command line on the slow lane.
+    RestartProcess(ProcessKey),
+    /// Force-closes a single remote handle held by `pid` on the slow lane.
+    ForceCloseHandle {
+        /// Numeric process ID holding the handle.
+        pid: u32,
+        /// OS handle value to close.
+        handle_value: usize,
+    },
+    /// Terminates a single TCP connection by its 4-tuple on the slow lane.
+    CloseTcpConnection {
+        /// Local IP address string.
+        local_addr: String,
+        /// Local TCP port.
+        local_port: u16,
+        /// Remote IP address string.
+        remote_addr: String,
+        /// Remote TCP port.
+        remote_port: u16,
+    },
+    /// Suspends a single OS thread by numeric thread ID on the slow lane.
+    SuspendThread(u32),
+    /// Resumes a single OS thread by numeric thread ID on the slow lane.
+    ResumeThread(u32),
+    /// Executes an on-demand OS memory list purge on the slow lane.
+    PurgeMemoryList(MemoryPurgeKind),
+    /// Identifies the desktop window under the cursor on the slow lane and resolves its owning [`ProcessKey`].
+    PickWindowAtCursor,
+    /// Computes the local SHA-256 hex digest of `path` on the slow lane, keyed by `request_id`.
+    ComputeFileSha256 {
+        /// Caller-assigned request identifier echoed in [`CommandSuccess::FileSha256`].
+        request_id: u64,
+        /// Filesystem path of the file to hash.
+        path: PathBuf,
+    },
+    /// Queries full-state TCP/UDP network connections (optionally filtered by PID) on the slow lane.
+    ListNetworkConnections {
+        /// Optional owning process ID filter (`None` lists all connections).
+        pid_filter: Option<u32>,
+    },
     /// Requests a clean shutdown of the engine coordinator threads.
     Shutdown,
 }
@@ -338,6 +409,40 @@ pub enum CommandKind {
     QueryLaunchAtStartup,
     /// [`EngineCommand::SetLaunchAtStartup`]
     SetLaunchAtStartup,
+    /// [`EngineCommand::SetHighlightProcessLifecycle`]
+    SetHighlightProcessLifecycle,
+    /// [`EngineCommand::SetProcessRules`]
+    SetProcessRules,
+    /// [`EngineCommand::ReapplyProcessRules`]
+    ReapplyProcessRules,
+    /// [`EngineCommand::SetInspectedProcess`]
+    SetInspectedProcess,
+    /// [`EngineCommand::RefreshProcessInspector`]
+    RefreshProcessInspector,
+    /// [`EngineCommand::SetIoPriority`]
+    SetIoPriority,
+    /// [`EngineCommand::SetPagePriority`]
+    SetPagePriority,
+    /// [`EngineCommand::CloseProcessWindow`]
+    CloseProcessWindow,
+    /// [`EngineCommand::RestartProcess`]
+    RestartProcess,
+    /// [`EngineCommand::ForceCloseHandle`]
+    ForceCloseHandle,
+    /// [`EngineCommand::CloseTcpConnection`]
+    CloseTcpConnection,
+    /// [`EngineCommand::SuspendThread`]
+    SuspendThread,
+    /// [`EngineCommand::ResumeThread`]
+    ResumeThread,
+    /// [`EngineCommand::PurgeMemoryList`]
+    PurgeMemoryList,
+    /// [`EngineCommand::PickWindowAtCursor`]
+    PickWindowAtCursor,
+    /// [`EngineCommand::ComputeFileSha256`]
+    ComputeFileSha256,
+    /// [`EngineCommand::ListNetworkConnections`]
+    ListNetworkConnections,
     /// [`EngineCommand::Shutdown`]
     Shutdown,
 }
@@ -408,9 +513,36 @@ impl EngineCommand {
             Self::SetAdminStartup(_) => CommandKind::SetAdminStartup,
             Self::QueryLaunchAtStartup => CommandKind::QueryLaunchAtStartup,
             Self::SetLaunchAtStartup(_) => CommandKind::SetLaunchAtStartup,
+            Self::SetHighlightProcessLifecycle(_) => CommandKind::SetHighlightProcessLifecycle,
+            Self::SetProcessRules(_) => CommandKind::SetProcessRules,
+            Self::ReapplyProcessRules => CommandKind::ReapplyProcessRules,
+            Self::SetInspectedProcess(_) => CommandKind::SetInspectedProcess,
+            Self::RefreshProcessInspector { .. } => CommandKind::RefreshProcessInspector,
+            Self::SetIoPriority { .. } => CommandKind::SetIoPriority,
+            Self::SetPagePriority { .. } => CommandKind::SetPagePriority,
+            Self::CloseProcessWindow(_) => CommandKind::CloseProcessWindow,
+            Self::RestartProcess(_) => CommandKind::RestartProcess,
+            Self::ForceCloseHandle { .. } => CommandKind::ForceCloseHandle,
+            Self::CloseTcpConnection { .. } => CommandKind::CloseTcpConnection,
+            Self::SuspendThread(_) => CommandKind::SuspendThread,
+            Self::ResumeThread(_) => CommandKind::ResumeThread,
+            Self::PurgeMemoryList(_) => CommandKind::PurgeMemoryList,
+            Self::PickWindowAtCursor => CommandKind::PickWindowAtCursor,
+            Self::ComputeFileSha256 { .. } => CommandKind::ComputeFileSha256,
+            Self::ListNetworkConnections { .. } => CommandKind::ListNetworkConnections,
             Self::Shutdown => CommandKind::Shutdown,
         }
     }
+}
+
+/// Result of [`EngineCommand::PickWindowAtCursor`] pairing the raw OS window pick
+/// with its resolved live [`ProcessKey`] for direct UI navigation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickedWindow {
+    /// Raw OS window metadata returned by [`loom_pal_api::SystemOperator::pick_window_at_cursor`].
+    pub window: WindowPickResult,
+    /// Live [`ProcessKey`] matching [`WindowPickResult::pid`] in the latest process sample, if found.
+    pub process_key: Option<ProcessKey>,
 }
 
 /// Successful payload returned by an executed [`EngineCommand`].
@@ -444,6 +576,19 @@ pub enum CommandSuccess {
     /// [`EngineCommand::QueryLaunchAtStartup`] or [`EngineCommand::SetLaunchAtStartup`]
     /// returned the verified silent launch-at-startup status.
     LaunchAtStartupStatus(LaunchAtStartupStatus),
+    /// [`EngineCommand::PickWindowAtCursor`] resolved the desktop window under the cursor.
+    WindowPicked(Option<PickedWindow>),
+    /// [`EngineCommand::ComputeFileSha256`] computed the local SHA-256 hex digest.
+    FileSha256 {
+        /// Request identifier echoed from [`EngineCommand::ComputeFileSha256`].
+        request_id: u64,
+        /// Hashed filesystem path.
+        path: PathBuf,
+        /// Lowercase hexadecimal SHA-256 digest.
+        sha256: String,
+    },
+    /// [`EngineCommand::ListNetworkConnections`] returned full-state TCP/UDP connections.
+    NetworkConnections(Vec<ProcessSocketRecord>),
 }
 
 /// Structured outcome of executing an [`EngineCommand`].

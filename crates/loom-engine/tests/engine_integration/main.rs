@@ -6,3 +6,4 @@ mod management_domains;
 mod mock_backend;
 mod startup_and_faults;
 mod stress;
+mod system_informer;

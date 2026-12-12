@@ -34,8 +34,9 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
     }
 
     pub(super) fn handle_lease_wakeup(&mut self) {
-        // Always reconcile ProcessNetwork ETW state immediately on lease edge (even if dormant).
+        // Always reconcile ProcessNetwork ETW and ProcessInspector lease edges immediately.
         self.sync_process_network_state();
+        self.sync_inspector_state(Instant::now());
 
         if self.window_dormant || self.temp_frozen || self.tick_count == 0 {
             return;
