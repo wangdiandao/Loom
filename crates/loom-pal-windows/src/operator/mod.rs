@@ -15,8 +15,8 @@ use std::sync::atomic::AtomicBool;
 
 use loom_pal_api::{PalError, SystemOperator};
 use loom_types::{
-    CpuAffinityMask, FileLockHolder, IoPriority, PagePriority, ProcessKey, ProcessPriority,
-    RunTaskRequest, TreeKillReport, WaitChainNode, WindowPickResult,
+    CpuAffinityMask, FileLockHolder, IoPriority, MemoryPurgeKind, PagePriority, ProcessKey,
+    ProcessPriority, RunTaskRequest, TreeKillReport, WaitChainNode, WindowPickResult,
 };
 
 use crate::fast_sampler::query_logical_cpu_count;
@@ -187,11 +187,29 @@ impl SystemOperator for WindowsSystemOperator {
         process::set_page_priority(key, priority)
     }
 
+    fn force_close_handle(&self, pid: u32, handle_value: usize) -> Result<(), PalError> {
+        crate::filelock::force_close_handle(pid, handle_value)
+    }
+
+    fn close_tcp_connection(
+        &self,
+        local_addr: &str,
+        local_port: u16,
+        remote_addr: &str,
+        remote_port: u16,
+    ) -> Result<(), PalError> {
+        crate::ports::close_tcp_connection(local_addr, local_port, remote_addr, remote_port)
+    }
+
     fn suspend_thread(&self, tid: u32) -> Result<(), PalError> {
         process::suspend_or_resume_thread(tid, true)
     }
 
     fn resume_thread(&self, tid: u32) -> Result<(), PalError> {
         process::suspend_or_resume_thread(tid, false)
+    }
+
+    fn purge_memory_list(&self, kind: MemoryPurgeKind) -> Result<(), PalError> {
+        crate::perf::memory_purge::purge_memory_list(kind)
     }
 }

@@ -31,9 +31,9 @@ use std::time::Instant;
 
 use loom_pal_api::{PalError, SlowMetadataProber};
 use loom_types::{
-    DiskDeviceSample, ExeStaticAsset, HardwareStaticInfo, ProcessArch, ProcessColdMeta, ProcessKey,
-    ProcessModuleInfo, ProcessProtectionLevel, ProcessSecurityInfo, ProcessSocketRecord,
-    ProcessThreadInfo, SignatureStatus, UacVirtualization,
+    DiskDeviceSample, ExeStaticAsset, FileLockHolder, HardwareStaticInfo, ProcessArch,
+    ProcessColdMeta, ProcessKey, ProcessModuleInfo, ProcessProtectionLevel, ProcessSecurityInfo,
+    ProcessSocketRecord, ProcessThreadInfo, SignatureStatus, UacVirtualization,
 };
 use parking_lot::RwLock;
 use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
@@ -766,6 +766,13 @@ impl SlowMetadataProber for WindowsSlowProber {
         crate::ports::list_listening_ports()
     }
 
+    fn list_network_connections(
+        &self,
+        pid_filter: Option<u32>,
+    ) -> Result<Vec<ProcessSocketRecord>, PalError> {
+        crate::ports::list_network_connections(pid_filter)
+    }
+
     fn compute_file_sha256(&self, path: &str) -> Result<String, PalError> {
         let trimmed = path.trim();
         if trimmed.is_empty() {
@@ -791,6 +798,10 @@ impl SlowMetadataProber for WindowsSlowProber {
 
     fn list_process_modules(&self, key: ProcessKey) -> Result<Vec<ProcessModuleInfo>, PalError> {
         inspector::list_process_modules(self, key)
+    }
+
+    fn list_process_open_files(&self, key: ProcessKey) -> Result<Vec<FileLockHolder>, PalError> {
+        crate::filelock::list_process_open_files(key)
     }
 }
 
