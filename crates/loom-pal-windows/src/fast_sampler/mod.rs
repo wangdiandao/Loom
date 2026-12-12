@@ -484,10 +484,10 @@ impl WindowsFastSampler {
 /// Summary totals produced while parsing a raw `SystemProcessInformation` /
 /// `SystemFullProcessInformation` kernel buffer.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ParsedProcessTotals {
-    pub(super) total_processes: u32,
-    pub(super) total_threads: u32,
-    pub(super) total_handles: u32,
+struct ParsedProcessTotals {
+    total_processes: u32,
+    total_threads: u32,
+    total_handles: u32,
 }
 
 /// Parses a raw `SystemProcessInformation (5)` or `SystemFullProcessInformation (148)` byte slice
@@ -496,7 +496,7 @@ pub(super) struct ParsedProcessTotals {
 /// Returns `Err(())` if `is_full_info` is `true` and any entry fails layout validation so the
 /// caller can permanently fall back to class `5`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn parse_raw_process_buffer(
+fn parse_raw_process_buffer(
     buf: &[u8],
     is_full_info: bool,
     window_map: &HashMap<u32, WindowSummary>,

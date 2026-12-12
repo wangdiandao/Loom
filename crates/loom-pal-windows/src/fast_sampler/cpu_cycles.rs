@@ -290,10 +290,7 @@ impl CpuCycleAccountant {
                 .checked_sub(old.interrupt_time)
                 .unwrap_or(0)
                 .max(0) as u64;
-            let d_interrupt_count = curr
-                .interrupt_count
-                .checked_sub(old.interrupt_count)
-                .unwrap_or(0);
+            let d_interrupt_count = curr.interrupt_count.saturating_sub(old.interrupt_count);
 
             let d_kernel_only = d_kernel_incl_idle.saturating_sub(d_idle);
             let d_total = d_kernel_incl_idle.saturating_add(d_user);
@@ -403,9 +400,7 @@ impl CpuCycleAccountant {
             let dpc_count_delta: u128 = curr_intr
                 .iter()
                 .zip(self.prev_interrupt.iter())
-                .map(|(curr, old)| {
-                    u128::from(curr.dpc_count.checked_sub(old.dpc_count).unwrap_or(0))
-                })
+                .map(|(curr, old)| u128::from(curr.dpc_count.saturating_sub(old.dpc_count)))
                 .sum();
             events_per_sec(dpc_count_delta, d_qpc, qpc_freq, avg_core_100ns)
         } else {
@@ -644,14 +639,17 @@ fn events_per_sec(delta: u128, d_qpc: Option<u128>, qpc_freq: u64, avg_core_100n
         return 0;
     }
     let rate = if let Some(dq) = d_qpc
-        && dq > 0
         && qpc_freq > 0
     {
-        delta.saturating_mul(u128::from(qpc_freq)) / dq
-    } else if avg_core_100ns > 0 {
-        delta.saturating_mul(10_000_000) / avg_core_100ns
+        delta
+            .saturating_mul(u128::from(qpc_freq))
+            .checked_div(dq)
+            .unwrap_or(0)
     } else {
-        0
+        delta
+            .saturating_mul(10_000_000)
+            .checked_div(avg_core_100ns)
+            .unwrap_or(0)
     };
     rate.min(u128::from(u64::MAX)) as u64
 }
@@ -711,10 +709,10 @@ fn query_idle_cycles<'a>(
 
 /// Queries per-logical-CPU DPC/interrupt counters via
 /// `NtQuerySystemInformation(SystemInterruptInformation = 23)` into `raw_interrupt_buf`.
-fn query_interrupt_info<'a>(
-    raw_interrupt_buf: &'a mut Vec<NtSystemInterruptInformation>,
+fn query_interrupt_info(
+    raw_interrupt_buf: &mut Vec<NtSystemInterruptInformation>,
     expected_total: usize,
-) -> Option<&'a [NtSystemInterruptInformation]> {
+) -> Option<&[NtSystemInterruptInformation]> {
     if expected_total == 0 {
         return None;
     }
