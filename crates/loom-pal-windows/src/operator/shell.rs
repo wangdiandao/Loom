@@ -434,7 +434,7 @@ pub(super) fn is_elevated() -> bool {
 }
 
 /// Duplicates the non-elevated desktop shell (`explorer.exe`) primary token via `GetShellWindow`.
-fn duplicate_shell_primary_token() -> Option<OwnedHandle> {
+pub(super) fn duplicate_shell_primary_token() -> Option<OwnedHandle> {
     // SAFETY: `GetShellWindow` takes no arguments and returns null if no shell window exists.
     let shell_hwnd = unsafe { GetShellWindow() };
     if shell_hwnd.is_null() {
@@ -486,12 +486,23 @@ fn duplicate_shell_primary_token() -> Option<OwnedHandle> {
 
 /// Spawns `command_line` under a duplicated primary user token via dynamically loaded
 /// `advapi32!CreateProcessWithTokenW`, returning the spawned PID on success.
-fn spawn_with_token(primary_token: &OwnedHandle, command_line: &str) -> Option<u32> {
+pub(super) fn spawn_with_token(primary_token: &OwnedHandle, command_line: &str) -> Option<u32> {
+    spawn_with_token_app(primary_token, None, command_line)
+}
+
+/// Spawns `app_name` + `command_line` under a duplicated primary user token via dynamically
+/// loaded `advapi32!CreateProcessWithTokenW`, returning the spawned PID on success.
+pub(super) fn spawn_with_token_app(
+    primary_token: &OwnedHandle,
+    app_name: Option<&str>,
+    command_line: &str,
+) -> Option<u32> {
     let advapi32 = OwnedModule::load("advapi32.dll").ok()?;
     let addr = advapi32.proc_addr(b"CreateProcessWithTokenW\0")?;
     // SAFETY: Signature matches `CreateProcessWithTokenW` in `winbase.h`.
     let create_proc_with_token: CreateProcessWithTokenWFn = unsafe { transmute(addr) };
 
+    let wide_app = app_name.map(to_wide_null);
     let mut wide_cmd = to_wide_null(command_line);
     // SAFETY: `STARTUPINFOW` and `PROCESS_INFORMATION` are plain C POD structs.
     let mut si: STARTUPINFOW = unsafe { zeroed() };
@@ -503,7 +514,7 @@ fn spawn_with_token(primary_token: &OwnedHandle, command_line: &str) -> Option<u
         create_proc_with_token(
             primary_token.as_raw(),
             LOGON_WITH_PROFILE,
-            null_wide_ptr(),
+            wide_app.as_ref().map_or_else(null_wide_ptr, |a| a.as_ptr()),
             wide_cmd.as_mut_ptr(),
             0,
             ptr::null(),

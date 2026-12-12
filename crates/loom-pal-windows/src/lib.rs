@@ -99,7 +99,15 @@ impl PlatformBackend for WindowsBackend {
         .union(CapabilityFlags::ADMIN_STARTUP)
         .union(CapabilityFlags::SHELL_RESTART)
         .union(CapabilityFlags::WEBVIEW2_GROUPING)
-        .union(CapabilityFlags::LAUNCH_AT_STARTUP);
+        .union(CapabilityFlags::LAUNCH_AT_STARTUP)
+        .union(CapabilityFlags::WINDOW_PICKER)
+        .union(CapabilityFlags::IO_PAGE_PRIORITY)
+        .union(CapabilityFlags::FORCE_CLOSE_HANDLE)
+        .union(CapabilityFlags::TCP_DISCONNECT)
+        .union(CapabilityFlags::PROCESS_INSPECTOR)
+        .union(CapabilityFlags::MEMORY_PURGE)
+        .union(CapabilityFlags::TRAY_MINI_GRAPH)
+        .union(CapabilityFlags::SIGNATURE_VERIFY);
 
     fn boost_self_priority() {
         fast_sampler::boost_self_priority();

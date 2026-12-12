@@ -13,15 +13,18 @@ use std::sync::OnceLock;
 
 use loom_pal_api::PalError;
 use loom_types::ProcessKey;
+use parking_lot::RwLock;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_ELEVATION_REQUIRED,
     ERROR_INVALID_PARAMETER, ERROR_SUCCESS, FALSE, FILETIME, FreeLibrary, GetLastError, HANDLE,
-    HMODULE, INVALID_HANDLE_VALUE, LUID, LocalFree, STATUS_SUCCESS,
+    HMODULE, INVALID_HANDLE_VALUE, LUID, LocalFree, STATUS_ACCESS_DENIED, STATUS_INVALID_CID,
+    STATUS_PRIVILEGE_NOT_HELD, STATUS_PROCESS_IS_TERMINATING, STATUS_SUCCESS,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_DEBUG_NAME,
     SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
+use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
@@ -42,6 +45,12 @@ type FnNtQueryInformationProcess = unsafe extern "system" fn(
     process_information: *mut c_void,
     process_information_length: u32,
     return_length: *mut u32,
+) -> i32;
+pub(crate) type FnNtSetInformationProcess = unsafe extern "system" fn(
+    process_handle: HANDLE,
+    process_information_class: i32,
+    process_information: *const c_void,
+    process_information_length: u32,
 ) -> i32;
 
 /// RAII owner of a Win32 kernel `HANDLE` that invokes `CloseHandle` on drop.
@@ -417,6 +426,211 @@ pub(crate) fn query_process_sequence_number(handle: HANDLE) -> Option<u64> {
     }
 }
 
+/// Maps a Windows `NTSTATUS` code into a structured [`PalError`].
+pub(crate) fn map_ntstatus_error(status: i32, key: Option<ProcessKey>, context: &str) -> PalError {
+    match status {
+        STATUS_ACCESS_DENIED | STATUS_PRIVILEGE_NOT_HELD => PalError::ElevationRequired,
+        STATUS_PROCESS_IS_TERMINATING | STATUS_INVALID_CID => match key {
+            Some(k) => PalError::ProcessNotFound(k),
+            None => PalError::InvalidArgument(format!(
+                "{context}: process not found (NTSTATUS 0x{:08X})",
+                status as u32
+            )),
+        },
+        _ => PalError::OsError {
+            code: status,
+            message: format!("{context} failed with NTSTATUS 0x{:08X}", status as u32),
+        },
+    }
+}
+
+/// Resolves `ntdll.dll!NtSetInformationProcess` once for kernel priority mutations.
+pub(crate) fn nt_set_information_process() -> Option<FnNtSetInformationProcess> {
+    static FN_PTR: OnceLock<Option<FnNtSetInformationProcess>> = OnceLock::new();
+    *FN_PTR.get_or_init(|| {
+        let ntdll_name = to_wide_null("ntdll.dll");
+        // SAFETY: `ntdll.dll` is permanently loaded in every Windows user-mode process.
+        let module = unsafe { GetModuleHandleW(ntdll_name.as_ptr()) };
+        if module.is_null() {
+            return None;
+        }
+        // SAFETY: Resolving documented `NtSetInformationProcess` export from `ntdll.dll`.
+        let proc_ptr =
+            unsafe { GetProcAddress(module, c"NtSetInformationProcess".as_ptr().cast()) }?;
+        // SAFETY: `FnNtSetInformationProcess` matches the exact NT syscall prototype.
+        Some(unsafe { transmute::<FarProc, FnNtSetInformationProcess>(proc_ptr) })
+    })
+}
+
+/// Cached NT device-object (`\Device\HarddiskVolumeN`) to DOS drive-letter (`C:`) lookup map.
+///
+/// Populated lazily via `QueryDosDeviceW` for `A:`..=`Z:` and refreshed on cache miss so newly
+/// mounted volumes or subst drives resolve without restarting Loom.
+#[derive(Debug, Default)]
+pub(crate) struct NtDosDriveMap {
+    /// Sorted by descending NT device prefix length so longest-prefix matches win.
+    entries: RwLock<Vec<(String, String)>>,
+}
+
+impl NtDosDriveMap {
+    /// Creates an empty map that populates lazily on first conversion.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Converts an NT device path (e.g., `\Device\HarddiskVolume3\Windows\System32\lsass.exe`)
+    /// into a Win32 DOS path (`C:\Windows\System32\lsass.exe`), refreshing the drive map once
+    /// on miss.
+    pub(crate) fn nt_to_dos(&self, nt_path: &str) -> Option<String> {
+        let trimmed = nt_path.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+
+        // Fast path for non-volume NT paths (`\SystemRoot\...`, `\Device\Mup\...`, or already DOS).
+        if let Some(special) = convert_special_nt_path(trimmed) {
+            return Some(special);
+        }
+
+        {
+            let guard = self.entries.read();
+            if !guard.is_empty()
+                && let Some(mapped) = convert_nt_path_with_table(trimmed, &guard)
+            {
+                return Some(mapped);
+            }
+        }
+
+        let refreshed = query_dos_device_table();
+        let mapped = convert_nt_path_with_table(trimmed, &refreshed);
+        *self.entries.write() = refreshed;
+        mapped
+    }
+}
+
+/// Converts special NT paths that do not depend on `QueryDosDeviceW` drive mappings.
+fn convert_special_nt_path(nt_path: &str) -> Option<String> {
+    if let Some(rest) = strip_ascii_prefix_ignore_case(nt_path, r"\Device\Mup\") {
+        return Some(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = strip_ascii_prefix_ignore_case(nt_path, r"\Device\LanmanRedirector\") {
+        // Format is typically `\;X:0\server\share\...` or `\server\share\...`.
+        let cleaned = if let Some(after_semi) = rest.strip_prefix(';') {
+            after_semi
+                .find('\\')
+                .map_or(rest, |idx| &after_semi[idx + 1..])
+        } else {
+            rest
+        };
+        return Some(format!(r"\\{cleaned}"));
+    }
+    if let Some(rest) = strip_ascii_prefix_ignore_case(nt_path, r"\SystemRoot\") {
+        let root = std::env::var("SystemRoot")
+            .or_else(|_| std::env::var("WINDIR"))
+            .unwrap_or_else(|_| r"C:\Windows".to_owned());
+        return Some(format!("{}\\{rest}", root.trim_end_matches('\\')));
+    }
+    if let Some(rest) = strip_ascii_prefix_ignore_case(nt_path, r"\??\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Some(rest.to_owned());
+        }
+    }
+    let bytes = nt_path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Some(nt_path.to_owned());
+    }
+    None
+}
+
+/// Pure helper converting an NT device path using an explicit `(nt_device_prefix, dos_drive)` table.
+///
+/// Matches case-insensitively on full path component boundaries (exact match or followed by `\`)
+/// so `\Device\HarddiskVolume1` never accidentally matches `\Device\HarddiskVolume10\...`.
+pub(crate) fn convert_nt_path_with_table(
+    nt_path: &str,
+    table: &[(String, String)],
+) -> Option<String> {
+    let trimmed = nt_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(special) = convert_special_nt_path(trimmed) {
+        return Some(special);
+    }
+
+    let mut best: Option<(&str, &str)> = None;
+    for (nt_prefix, dos_drive) in table {
+        let prefix = nt_prefix.trim_end_matches('\\');
+        if prefix.is_empty() {
+            continue;
+        }
+        let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, prefix) else {
+            continue;
+        };
+        if !rest.is_empty() && !rest.starts_with('\\') {
+            continue;
+        }
+        if best.is_none_or(|(best_prefix, _)| prefix.len() > best_prefix.len()) {
+            best = Some((prefix, dos_drive.as_str()));
+        }
+    }
+
+    let (matched_prefix, dos_drive) = best?;
+    let suffix = &trimmed[matched_prefix.len()..];
+    let drive = dos_drive.trim_end_matches('\\');
+    if suffix.is_empty() {
+        Some(format!("{drive}\\"))
+    } else {
+        Some(format!("{drive}{suffix}"))
+    }
+}
+
+#[inline]
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let prefix_len = prefix.len();
+    if s.len() < prefix_len || !s.is_char_boundary(prefix_len) {
+        return None;
+    }
+    if s[..prefix_len].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix_len..])
+    } else {
+        None
+    }
+}
+
+/// Queries `QueryDosDeviceW` for drive letters `A:` through `Z:` and returns
+/// `(nt_device_prefix, "X:")` pairs sorted by descending NT prefix length.
+fn query_dos_device_table() -> Vec<(String, String)> {
+    let mut table = Vec::with_capacity(8);
+    let mut target_buf = [0u16; 512];
+
+    for letter in b'A'..=b'Z' {
+        let device: [u16; 3] = [u16::from(letter), u16::from(b':'), 0];
+        // SAFETY: `device` is a valid NUL-terminated UTF-16 drive name (`"X:"`) and
+        // `target_buf` is writable for `target_buf.len()` UTF-16 code units.
+        let count = unsafe {
+            QueryDosDeviceW(
+                device.as_ptr(),
+                target_buf.as_mut_ptr(),
+                target_buf.len() as u32,
+            )
+        };
+        if count == 0 {
+            continue;
+        }
+        let end = (count as usize).min(target_buf.len());
+        let first_target = decode_wide_nul(&target_buf[..end]);
+        let trimmed = first_target.trim_end_matches('\\');
+        if !trimmed.is_empty() {
+            table.push((trimmed.to_owned(), format!("{}:", letter as char)));
+        }
+    }
+
+    table.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+    table
+}
+
 /// Helper returning a null raw pointer with explicit type inference for optional Win32 strings.
 #[inline]
 pub(crate) fn null_wide_ptr() -> *const u16 {
@@ -475,5 +689,64 @@ mod tests {
             current_system_time_100ns() > 0,
             "GetSystemTimeAsFileTime must return a non-zero FILETIME"
         );
+    }
+
+    #[test]
+    fn nt_device_path_conversion_respects_boundaries_and_special_prefixes() {
+        let table = vec![
+            (r"\Device\HarddiskVolume10".to_owned(), "D:".to_owned()),
+            (r"\Device\HarddiskVolume1".to_owned(), "C:".to_owned()),
+        ];
+
+        assert_eq!(
+            convert_nt_path_with_table(
+                r"\Device\HarddiskVolume1\Windows\System32\lsass.exe",
+                &table
+            ),
+            Some(r"C:\Windows\System32\lsass.exe".to_owned())
+        );
+        // Must not partially match `\Device\HarddiskVolume1` against `\Device\HarddiskVolume10`.
+        assert_eq!(
+            convert_nt_path_with_table(r"\Device\HarddiskVolume10\Apps\tool.exe", &table),
+            Some(r"D:\Apps\tool.exe".to_owned())
+        );
+        // Case-insensitive match and unmapped volume returns None.
+        assert_eq!(
+            convert_nt_path_with_table(r"\device\harddiskvolume1\foo.exe", &table),
+            Some(r"C:\foo.exe".to_owned())
+        );
+        assert_eq!(
+            convert_nt_path_with_table(r"\Device\HarddiskVolume12\bar.exe", &table),
+            None
+        );
+        // Special prefixes: MUP UNC, `\??\`, and `\SystemRoot\`.
+        assert_eq!(
+            convert_nt_path_with_table(r"\Device\Mup\fileserver\share\app.exe", &table),
+            Some(r"\\fileserver\share\app.exe".to_owned())
+        );
+        assert_eq!(
+            convert_nt_path_with_table(r"\??\E:\Tools\demo.exe", &table),
+            Some(r"E:\Tools\demo.exe".to_owned())
+        );
+        let sysroot = convert_nt_path_with_table(r"\SystemRoot\System32\ntdll.dll", &table)
+            .expect("SystemRoot should resolve");
+        assert!(sysroot.ends_with(r"\System32\ntdll.dll"));
+    }
+
+    #[test]
+    fn map_ntstatus_error_classifies_access_denied_and_terminating() {
+        let key = ProcessKey::new(42, 999);
+        assert!(matches!(
+            map_ntstatus_error(STATUS_ACCESS_DENIED, Some(key), "test"),
+            PalError::ElevationRequired
+        ));
+        assert!(matches!(
+            map_ntstatus_error(STATUS_PRIVILEGE_NOT_HELD, Some(key), "test"),
+            PalError::ElevationRequired
+        ));
+        assert!(matches!(
+            map_ntstatus_error(STATUS_PROCESS_IS_TERMINATING, Some(key), "test"),
+            PalError::ProcessNotFound(k) if k == key
+        ));
     }
 }

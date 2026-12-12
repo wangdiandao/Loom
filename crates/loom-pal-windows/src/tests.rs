@@ -494,6 +494,14 @@ fn windows_backend_advertises_platform_capabilities_and_kernel_process_flags() {
             | CapabilityFlags::PROCESS_SOCKETS
             | CapabilityFlags::ELEVATED_PROCESS_NET
             | CapabilityFlags::LAUNCH_AT_STARTUP
+            | CapabilityFlags::WINDOW_PICKER
+            | CapabilityFlags::IO_PAGE_PRIORITY
+            | CapabilityFlags::FORCE_CLOSE_HANDLE
+            | CapabilityFlags::TCP_DISCONNECT
+            | CapabilityFlags::PROCESS_INSPECTOR
+            | CapabilityFlags::MEMORY_PURGE
+            | CapabilityFlags::TRAY_MINI_GRAPH
+            | CapabilityFlags::SIGNATURE_VERIFY
     ));
 
     // Own-process window host helpers must safely no-op in a headless test binary.

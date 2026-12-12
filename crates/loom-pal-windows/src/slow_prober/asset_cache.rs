@@ -19,14 +19,14 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
-use loom_types::{ExeIconRgba, ExeStaticAsset};
+use loom_types::{ExeIconRgba, ExeStaticAsset, SignatureStatus};
 use parking_lot::{Mutex, RwLock};
 
 /// Binary format header magic (`LOOMICN1`).
 const CACHE_MAGIC: [u8; 8] = *b"LOOMICN1";
 
-/// Binary format schema version.
-const CACHE_VERSION: u16 = 1;
+/// Binary format schema version (v2 adds offline Authenticode signature status + signer CN).
+const CACHE_VERSION: u16 = 2;
 
 /// Maximum number of local executable asset entries retained on disk and in memory.
 pub(super) const MAX_DISK_CACHE_ENTRIES: usize = 512;
@@ -90,6 +90,8 @@ struct CachedEntry {
     publisher: Option<Arc<str>>,
     file_description: Option<Arc<str>>,
     icon: Option<ExeIconRgba>,
+    signature_status: SignatureStatus,
+    signer_name: Option<Arc<str>>,
     last_used: AtomicU64,
 }
 
@@ -108,7 +110,32 @@ struct DiskSnapshotRow {
     publisher: Option<Arc<str>>,
     file_description: Option<Arc<str>>,
     icon: Option<ExeIconRgba>,
+    signature_status: SignatureStatus,
+    signer_name: Option<Arc<str>>,
     last_used: u64,
+}
+
+#[inline]
+const fn encode_signature_status(status: SignatureStatus) -> u8 {
+    match status {
+        SignatureStatus::Unknown => 0,
+        SignatureStatus::Verified => 1,
+        SignatureStatus::Unsigned => 2,
+        SignatureStatus::Invalid => 3,
+        SignatureStatus::Distrusted => 4,
+    }
+}
+
+#[inline]
+const fn decode_signature_status(raw: u8) -> Option<SignatureStatus> {
+    match raw {
+        0 => Some(SignatureStatus::Unknown),
+        1 => Some(SignatureStatus::Verified),
+        2 => Some(SignatureStatus::Unsigned),
+        3 => Some(SignatureStatus::Invalid),
+        4 => Some(SignatureStatus::Distrusted),
+        _ => None,
+    }
 }
 
 /// Bounded persistent disk cache of local executable static assets.
@@ -150,6 +177,8 @@ impl AssetDiskCache {
                         publisher: row.publisher,
                         file_description: row.file_description,
                         icon: row.icon,
+                        signature_status: row.signature_status,
+                        signer_name: row.signer_name,
                         last_used: AtomicU64::new(seq),
                     },
                 );
@@ -189,7 +218,24 @@ impl AssetDiskCache {
             file_description: entry.file_description.clone(),
             icon: entry.icon.clone(),
             is_network_path: false,
+            signature_status: entry.signature_status,
+            signer_name: entry.signer_name.clone(),
         })
+    }
+
+    /// Lightweight read-only lookup of cached `(signature_status, signer_name)` matching `stamp`.
+    pub(super) fn lookup_signature(
+        &self,
+        exe_path: &str,
+        stamp: FileStamp,
+    ) -> Option<(SignatureStatus, Option<Arc<str>>)> {
+        let key = normalize_cache_key(exe_path);
+        let state = self.state.read();
+        let entry = state.entries.get(&key)?;
+        if entry.stamp != stamp {
+            return None;
+        }
+        Some((entry.signature_status, entry.signer_name.clone()))
     }
 
     /// Inserts or refreshes a local executable asset and triggers a debounced background flush
@@ -198,7 +244,11 @@ impl AssetDiskCache {
         if asset.is_network_path {
             return;
         }
-        if asset.icon.is_none() && asset.file_description.is_none() && asset.publisher.is_none() {
+        if asset.icon.is_none()
+            && asset.file_description.is_none()
+            && asset.publisher.is_none()
+            && asset.signature_status == SignatureStatus::Unknown
+        {
             return;
         }
         if let Some(ref icon) = asset.icon
@@ -222,6 +272,8 @@ impl AssetDiskCache {
                     publisher: asset.publisher.clone(),
                     file_description: asset.file_description.clone(),
                     icon: asset.icon.clone(),
+                    signature_status: asset.signature_status,
+                    signer_name: asset.signer_name.clone(),
                     last_used: AtomicU64::new(seq),
                 },
             );
@@ -261,6 +313,8 @@ impl AssetDiskCache {
                     publisher: v.publisher.clone(),
                     file_description: v.file_description.clone(),
                     icon: v.icon.clone(),
+                    signature_status: v.signature_status,
+                    signer_name: v.signer_name.clone(),
                     last_used: v.last_used.load(Ordering::Relaxed),
                 })
                 .collect();
@@ -360,6 +414,8 @@ fn serialize_rows(icon_dim: u16, rows: &[DiskSnapshotRow]) -> std::io::Result<Ve
             }
             None => raw.push(0),
         }
+        raw.push(encode_signature_status(row.signature_status));
+        write_opt_str(&mut raw, row.signer_name.as_deref());
     }
 
     let mut encoder = ZlibEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::fast());
@@ -475,6 +531,8 @@ fn load_cache_file(path: &Path, expected_icon_dim: u16) -> Option<Vec<DiskSnapsh
             }
             _ => return None,
         };
+        let signature_status = decode_signature_status(read_u8(&mut cur)?)?;
+        let signer_name = read_opt_str(&mut cur)?;
         rows.push(DiskSnapshotRow {
             path_key,
             stamp: FileStamp {
@@ -485,6 +543,8 @@ fn load_cache_file(path: &Path, expected_icon_dim: u16) -> Option<Vec<DiskSnapsh
             publisher,
             file_description,
             icon,
+            signature_status,
+            signer_name,
             last_used: idx as u64 + 1,
         });
     }
