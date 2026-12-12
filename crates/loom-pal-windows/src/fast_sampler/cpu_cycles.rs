@@ -1,11 +1,11 @@
-//! Per-group idle-cycle and performance-counter CPU utilization accounting.
+//! Per-group idle-cycle, performance-counter, and interrupt/DPC CPU utilization accounting.
 
 use std::ffi::c_void;
-use std::mem::{size_of, transmute};
+use std::mem::{offset_of, size_of, transmute};
 use std::sync::OnceLock;
 
 use windows_sys::Wdk::System::SystemInformation::{
-    NtQuerySystemInformation, SystemProcessorPerformanceInformation,
+    NtQuerySystemInformation, SystemInterruptInformation, SystemProcessorPerformanceInformation,
 };
 use windows_sys::Win32::Foundation::{STATUS_INFO_LENGTH_MISMATCH, STATUS_SUCCESS};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -21,6 +21,73 @@ const SYSTEM_PROCESSOR_IDLE_CYCLE_TIME_INFORMATION_CLASS: i32 = 83;
 const MIN_VALID_CYCLE_RATE_HZ: u64 = 10_000_000;
 /// Maximum plausible processor cycle frequency for QPC-validated idle-cycle accounting (20 GHz).
 const MAX_VALID_CYCLE_RATE_HZ: u64 = 20_000_000_000;
+
+/// Exact Windows NT `SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION` ABI layout (48 bytes).
+///
+/// `windows-sys` collapses `DpcTime`, `InterruptTime`, and `InterruptCount` into opaque
+/// `Reserved1`/`Reserved2` fields. We mirror the real NT layout and verify exact byte size
+/// and field offsets against `SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION` at compile time.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct NtSystemProcessorPerformanceInformation {
+    pub(super) idle_time: i64,
+    pub(super) kernel_time: i64,
+    pub(super) user_time: i64,
+    pub(super) dpc_time: i64,
+    pub(super) interrupt_time: i64,
+    pub(super) interrupt_count: u32,
+}
+
+const _: () = {
+    assert!(
+        size_of::<NtSystemProcessorPerformanceInformation>()
+            == size_of::<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>(),
+        "NtSystemProcessorPerformanceInformation size must match SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION"
+    );
+    assert!(size_of::<NtSystemProcessorPerformanceInformation>() == 48);
+    assert!(offset_of!(NtSystemProcessorPerformanceInformation, idle_time) == 0);
+    assert!(offset_of!(NtSystemProcessorPerformanceInformation, kernel_time) == 8);
+    assert!(offset_of!(NtSystemProcessorPerformanceInformation, user_time) == 16);
+    assert!(offset_of!(NtSystemProcessorPerformanceInformation, dpc_time) == 24);
+    assert!(offset_of!(NtSystemProcessorPerformanceInformation, interrupt_time) == 32);
+    assert!(offset_of!(NtSystemProcessorPerformanceInformation, interrupt_count) == 40);
+};
+
+/// Exact Windows NT `SYSTEM_INTERRUPT_INFORMATION` ABI layout (`SystemInterruptInformation = 23`,
+/// 24 bytes per logical processor).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(dead_code)] // Full 24-byte NT ABI layout preserved for per-CPU stride accuracy.
+pub(super) struct NtSystemInterruptInformation {
+    pub(super) context_switches: u32,
+    pub(super) dpc_count: u32,
+    pub(super) dpc_rate: u32,
+    pub(super) time_increment: u32,
+    pub(super) dpc_bypass_count: u32,
+    pub(super) apc_bypass_count: u32,
+}
+
+const _: () = {
+    assert!(size_of::<NtSystemInterruptInformation>() == 24);
+    assert!(offset_of!(NtSystemInterruptInformation, context_switches) == 0);
+    assert!(offset_of!(NtSystemInterruptInformation, dpc_count) == 4);
+    assert!(offset_of!(NtSystemInterruptInformation, dpc_rate) == 8);
+    assert!(offset_of!(NtSystemInterruptInformation, time_increment) == 12);
+    assert!(offset_of!(NtSystemInterruptInformation, dpc_bypass_count) == 16);
+    assert!(offset_of!(NtSystemInterruptInformation, apc_bypass_count) == 20);
+};
+
+/// Aggregate CPU utilization, interrupt/DPC time permille, and interrupt/DPC rates computed
+/// from a single fast-lane sample delta.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct CpuSampleMetrics {
+    pub(super) cpu_total_permille: u16,
+    pub(super) cpu_kernel_permille: u16,
+    pub(super) cpu_interrupt_permille: u16,
+    pub(super) cpu_dpc_permille: u16,
+    pub(super) interrupts_per_sec: u64,
+    pub(super) dpc_rate: u64,
+}
 
 type FarProc = unsafe extern "system" fn() -> isize;
 type FnNtQuerySystemInformationEx = unsafe extern "system" fn(
@@ -125,10 +192,11 @@ pub(super) fn query_processor_group_counts(total_logical: u32) -> Vec<u32> {
 /// Stateful per-stream CPU utilization accountant preferring
 /// `NtQuerySystemInformationEx(SystemProcessorIdleCycleTimeInformation = 83)` with
 /// QPC-validated per-group cycle baselines and clean fallback to
-/// `SystemProcessorPerformanceInformation`.
+/// `SystemProcessorPerformanceInformation`, plus Interrupt/DPC delta accounting.
 #[derive(Default)]
 pub(super) struct CpuCycleAccountant {
-    prev_perf: Vec<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>,
+    prev_perf: Vec<NtSystemProcessorPerformanceInformation>,
+    prev_interrupt: Vec<NtSystemInterruptInformation>,
     prev_idle_cycles: Vec<u64>,
     prev_qpc: Option<i64>,
     group_cycles_per_sec: Vec<Option<u64>>,
@@ -138,33 +206,41 @@ impl CpuCycleAccountant {
     pub(super) fn with_capacity(cpu_cap: usize, group_count: usize) -> Self {
         Self {
             prev_perf: Vec::with_capacity(cpu_cap),
+            prev_interrupt: Vec::with_capacity(cpu_cap),
             prev_idle_cycles: Vec::with_capacity(cpu_cap),
             prev_qpc: None,
             group_cycles_per_sec: vec![None; group_count.max(1)],
         }
     }
 
-    /// Computes `(cpu_total_permille, cpu_kernel_permille)` and optional `per_core_out` / `per_core_kernel_out`.
+    /// Computes aggregate CPU + Interrupt/DPC metrics and optional per-core utilization arrays.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn compute_delta(
         &mut self,
-        current_perf: &[SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION],
+        current_perf: &[NtSystemProcessorPerformanceInformation],
+        current_interrupt: Option<&[NtSystemInterruptInformation]>,
         current_idle_cycles: Option<&[u64]>,
         group_counts: &[u32],
         qpc_now: Option<i64>,
         qpc_freq: u64,
         mut per_core_out: Option<&mut Vec<u16>>,
         mut per_core_kernel_out: Option<&mut Vec<u16>>,
-    ) -> (u16, u16) {
+    ) -> CpuSampleMetrics {
         let count = current_perf.len();
         if count == 0 {
-            return (0, 0);
+            return CpuSampleMetrics::default();
         }
 
-        // Cold baseline sample: store initial counters and report 0 until next delta.
+        // Cold baseline sample: store initial counters and report zeros until next delta.
         if self.prev_perf.len() != count {
             self.prev_perf.clear();
             self.prev_perf.extend_from_slice(current_perf);
+            self.prev_interrupt.clear();
+            if let Some(intr) = current_interrupt
+                && intr.len() == count
+            {
+                self.prev_interrupt.extend_from_slice(intr);
+            }
             self.prev_idle_cycles.clear();
             if let Some(cycles) = current_idle_cycles
                 && cycles.len() == count
@@ -180,22 +256,45 @@ impl CpuCycleAccountant {
                 k_out.clear();
                 k_out.resize(count, 0);
             }
-            return (0, 0);
+            return CpuSampleMetrics::default();
         }
 
-        // Compute `SystemProcessorPerformanceInformation` totals (needed for kernel-time split
-        // and as our guaranteed fallback path).
+        // Compute `SystemProcessorPerformanceInformation` totals (needed for kernel/interrupt/DPC
+        // time splits and as our guaranteed fallback path).
         let mut perf_sum_busy: u128 = 0;
         let mut perf_sum_kernel: u128 = 0;
         let mut perf_sum_total: u128 = 0;
+        let mut perf_sum_dpc: u128 = 0;
+        let mut perf_sum_interrupt: u128 = 0;
+        let mut perf_sum_interrupt_count: u128 = 0;
+
         for (curr, old) in current_perf.iter().zip(self.prev_perf.iter()) {
-            let d_idle = curr.IdleTime.checked_sub(old.IdleTime).unwrap_or(0).max(0) as u64;
-            let d_kernel_incl_idle = curr
-                .KernelTime
-                .checked_sub(old.KernelTime)
+            let d_idle = curr
+                .idle_time
+                .checked_sub(old.idle_time)
                 .unwrap_or(0)
                 .max(0) as u64;
-            let d_user = curr.UserTime.checked_sub(old.UserTime).unwrap_or(0).max(0) as u64;
+            let d_kernel_incl_idle = curr
+                .kernel_time
+                .checked_sub(old.kernel_time)
+                .unwrap_or(0)
+                .max(0) as u64;
+            let d_user = curr
+                .user_time
+                .checked_sub(old.user_time)
+                .unwrap_or(0)
+                .max(0) as u64;
+            let d_dpc = curr.dpc_time.checked_sub(old.dpc_time).unwrap_or(0).max(0) as u64;
+            let d_interrupt = curr
+                .interrupt_time
+                .checked_sub(old.interrupt_time)
+                .unwrap_or(0)
+                .max(0) as u64;
+            let d_interrupt_count = curr
+                .interrupt_count
+                .checked_sub(old.interrupt_count)
+                .unwrap_or(0);
+
             let d_kernel_only = d_kernel_incl_idle.saturating_sub(d_idle);
             let d_total = d_kernel_incl_idle.saturating_add(d_user);
             let d_busy = d_kernel_only.saturating_add(d_user);
@@ -203,6 +302,9 @@ impl CpuCycleAccountant {
             perf_sum_busy += u128::from(d_busy);
             perf_sum_kernel += u128::from(d_kernel_only);
             perf_sum_total += u128::from(d_total);
+            perf_sum_dpc += u128::from(d_dpc);
+            perf_sum_interrupt += u128::from(d_interrupt);
+            perf_sum_interrupt_count += u128::from(d_interrupt_count);
         }
 
         let idle_result = self.try_compute_idle_cycle_delta(
@@ -217,7 +319,7 @@ impl CpuCycleAccountant {
             per_core_kernel_out.as_deref_mut(),
         );
 
-        let result = if let Some(pair) = idle_result {
+        let (cpu_total_permille, cpu_kernel_permille) = if let Some(pair) = idle_result {
             pair
         } else {
             // Fallback: compute per-core and aggregate utilization from
@@ -236,13 +338,21 @@ impl CpuCycleAccountant {
                     }
                 }
                 for (curr, old) in current_perf.iter().zip(self.prev_perf.iter()) {
-                    let d_idle = curr.IdleTime.checked_sub(old.IdleTime).unwrap_or(0).max(0) as u64;
-                    let d_kernel_incl_idle = curr
-                        .KernelTime
-                        .checked_sub(old.KernelTime)
+                    let d_idle = curr
+                        .idle_time
+                        .checked_sub(old.idle_time)
                         .unwrap_or(0)
                         .max(0) as u64;
-                    let d_user = curr.UserTime.checked_sub(old.UserTime).unwrap_or(0).max(0) as u64;
+                    let d_kernel_incl_idle = curr
+                        .kernel_time
+                        .checked_sub(old.kernel_time)
+                        .unwrap_or(0)
+                        .max(0) as u64;
+                    let d_user = curr
+                        .user_time
+                        .checked_sub(old.user_time)
+                        .unwrap_or(0)
+                        .max(0) as u64;
                     let d_kernel_only = d_kernel_incl_idle.saturating_sub(d_idle);
                     let d_total = d_kernel_incl_idle.saturating_add(d_user);
                     let d_busy = d_kernel_only.saturating_add(d_user);
@@ -270,9 +380,47 @@ impl CpuCycleAccountant {
             (cpu_total, cpu_kernel)
         };
 
+        let cpu_interrupt_permille = (perf_sum_interrupt * 1_000)
+            .checked_div(perf_sum_total)
+            .map_or(0, |v| v.min(1_000) as u16);
+        let cpu_dpc_permille = (perf_sum_dpc * 1_000)
+            .checked_div(perf_sum_total)
+            .map_or(0, |v| v.min(1_000) as u16);
+
+        let d_qpc = qpc_now
+            .and_then(|now| now.checked_sub(self.prev_qpc?))
+            .filter(|&d| d > 0)
+            .map(|d| d as u128);
+        let avg_core_100ns = perf_sum_total / (count as u128);
+
+        let interrupts_per_sec =
+            events_per_sec(perf_sum_interrupt_count, d_qpc, qpc_freq, avg_core_100ns);
+
+        let dpc_rate = if let Some(curr_intr) = current_interrupt
+            && curr_intr.len() == count
+            && self.prev_interrupt.len() == count
+        {
+            let dpc_count_delta: u128 = curr_intr
+                .iter()
+                .zip(self.prev_interrupt.iter())
+                .map(|(curr, old)| {
+                    u128::from(curr.dpc_count.checked_sub(old.dpc_count).unwrap_or(0))
+                })
+                .sum();
+            events_per_sec(dpc_count_delta, d_qpc, qpc_freq, avg_core_100ns)
+        } else {
+            0
+        };
+
         // Always refresh baseline buffers for the next tick.
         self.prev_perf.clear();
         self.prev_perf.extend_from_slice(current_perf);
+        self.prev_interrupt.clear();
+        if let Some(intr) = current_interrupt
+            && intr.len() == count
+        {
+            self.prev_interrupt.extend_from_slice(intr);
+        }
         self.prev_idle_cycles.clear();
         if let Some(cycles) = current_idle_cycles
             && cycles.len() == count
@@ -281,13 +429,20 @@ impl CpuCycleAccountant {
         }
         self.prev_qpc = qpc_now;
 
-        result
+        CpuSampleMetrics {
+            cpu_total_permille,
+            cpu_kernel_permille,
+            cpu_interrupt_permille,
+            cpu_dpc_permille,
+            interrupts_per_sec,
+            dpc_rate,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn try_compute_idle_cycle_delta(
         &mut self,
-        current_perf: &[SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION],
+        current_perf: &[NtSystemProcessorPerformanceInformation],
         current_idle_cycles: Option<&[u64]>,
         group_counts: &[u32],
         qpc_now: Option<i64>,
@@ -357,18 +512,18 @@ impl CpuCycleAccountant {
                 let curr_p = &current_perf[i];
                 let old_p = &self.prev_perf[i];
                 let d_idle_100ns = curr_p
-                    .IdleTime
-                    .checked_sub(old_p.IdleTime)
+                    .idle_time
+                    .checked_sub(old_p.idle_time)
                     .unwrap_or(0)
                     .max(0) as u64;
                 let d_kernel_incl = curr_p
-                    .KernelTime
-                    .checked_sub(old_p.KernelTime)
+                    .kernel_time
+                    .checked_sub(old_p.kernel_time)
                     .unwrap_or(0)
                     .max(0) as u64;
                 let d_user = curr_p
-                    .UserTime
-                    .checked_sub(old_p.UserTime)
+                    .user_time
+                    .checked_sub(old_p.user_time)
                     .unwrap_or(0)
                     .max(0) as u64;
                 let d_total = d_kernel_incl.saturating_add(d_user);
@@ -447,18 +602,18 @@ impl CpuCycleAccountant {
                     let curr_p = &current_perf[i];
                     let old_p = &self.prev_perf[i];
                     let d_idle_100ns = curr_p
-                        .IdleTime
-                        .checked_sub(old_p.IdleTime)
+                        .idle_time
+                        .checked_sub(old_p.idle_time)
                         .unwrap_or(0)
                         .max(0) as u64;
                     let d_kernel_incl = curr_p
-                        .KernelTime
-                        .checked_sub(old_p.KernelTime)
+                        .kernel_time
+                        .checked_sub(old_p.kernel_time)
                         .unwrap_or(0)
                         .max(0) as u64;
                     let d_user = curr_p
-                        .UserTime
-                        .checked_sub(old_p.UserTime)
+                        .user_time
+                        .checked_sub(old_p.user_time)
                         .unwrap_or(0)
                         .max(0) as u64;
                     let d_kernel_only = d_kernel_incl.saturating_sub(d_idle_100ns);
@@ -479,6 +634,26 @@ impl CpuCycleAccountant {
             .map_or(0, |v| v.min(u128::from(cpu_total)) as u16);
         Some((cpu_total, cpu_kernel))
     }
+}
+
+/// Converts a cumulative event delta into events-per-second using QPC wall-clock elapsed time
+/// when available, falling back to average per-core 100ns elapsed time.
+#[inline]
+fn events_per_sec(delta: u128, d_qpc: Option<u128>, qpc_freq: u64, avg_core_100ns: u128) -> u64 {
+    if delta == 0 {
+        return 0;
+    }
+    let rate = if let Some(dq) = d_qpc
+        && dq > 0
+        && qpc_freq > 0
+    {
+        delta.saturating_mul(u128::from(qpc_freq)) / dq
+    } else if avg_core_100ns > 0 {
+        delta.saturating_mul(10_000_000) / avg_core_100ns
+    } else {
+        0
+    };
+    rate.min(u128::from(u64::MAX)) as u64
 }
 
 /// Queries per-logical-CPU idle cycles via
@@ -534,22 +709,66 @@ fn query_idle_cycles<'a>(
     }
 }
 
-/// Queries per-logical-CPU performance and idle-cycle counters and computes aggregate
-/// total/kernel CPU permille (and optional per-core permille) against `accountant`.
+/// Queries per-logical-CPU DPC/interrupt counters via
+/// `NtQuerySystemInformation(SystemInterruptInformation = 23)` into `raw_interrupt_buf`.
+fn query_interrupt_info<'a>(
+    raw_interrupt_buf: &'a mut Vec<NtSystemInterruptInformation>,
+    expected_total: usize,
+) -> Option<&'a [NtSystemInterruptInformation]> {
+    if expected_total == 0 {
+        return None;
+    }
+    if raw_interrupt_buf.len() < expected_total {
+        raw_interrupt_buf.resize(expected_total, NtSystemInterruptInformation::default());
+    }
+
+    let entry_size = size_of::<NtSystemInterruptInformation>();
+    let mut return_len: u32 = 0;
+    for _ in 0..2 {
+        let buf_bytes = raw_interrupt_buf.len() * entry_size;
+        // SAFETY: `raw_interrupt_buf` is validly aligned and writable for `buf_bytes`.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SystemInterruptInformation,
+                raw_interrupt_buf.as_mut_ptr().cast::<c_void>(),
+                buf_bytes as u32,
+                &mut return_len,
+            )
+        };
+        if status == STATUS_SUCCESS {
+            let count = ((return_len as usize) / entry_size).min(raw_interrupt_buf.len());
+            return (count >= expected_total).then_some(&raw_interrupt_buf[..expected_total]);
+        }
+        if status == STATUS_INFO_LENGTH_MISMATCH {
+            let needed = (return_len as usize)
+                .div_ceil(entry_size)
+                .max(raw_interrupt_buf.len() * 2);
+            raw_interrupt_buf.resize(needed, NtSystemInterruptInformation::default());
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+/// Queries per-logical-CPU performance, interrupt/DPC, and idle-cycle counters and computes
+/// aggregate metrics (plus optional per-core permille) against `accountant`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sample_cpu_counters(
-    raw_cpu_buf: &mut Vec<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>,
+    raw_cpu_buf: &mut Vec<NtSystemProcessorPerformanceInformation>,
+    raw_interrupt_buf: &mut Vec<NtSystemInterruptInformation>,
     raw_idle_cycles_buf: &mut Vec<u64>,
     group_counts: &[u32],
     accountant: &mut CpuCycleAccountant,
     per_core_out: Option<&mut Vec<u16>>,
     per_core_kernel_out: Option<&mut Vec<u16>>,
-) -> (u16, u16) {
+) -> CpuSampleMetrics {
     if raw_cpu_buf.is_empty() {
-        raw_cpu_buf.resize(1, SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION::default());
+        raw_cpu_buf.resize(1, NtSystemProcessorPerformanceInformation::default());
     }
 
     let mut return_len: u32 = 0;
-    let entry_size = size_of::<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>();
+    let entry_size = size_of::<NtSystemProcessorPerformanceInformation>();
 
     for _ in 0..4 {
         let buf_bytes = raw_cpu_buf.len() * entry_size;
@@ -570,15 +789,15 @@ pub(super) fn sample_cpu_counters(
             let needed = (return_len as usize)
                 .div_ceil(entry_size)
                 .max(raw_cpu_buf.len() * 2);
-            raw_cpu_buf.resize(needed, SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION::default());
+            raw_cpu_buf.resize(needed, NtSystemProcessorPerformanceInformation::default());
             continue;
         }
-        return (0, 0);
+        return CpuSampleMetrics::default();
     }
 
     let count = ((return_len as usize) / entry_size).min(raw_cpu_buf.len());
     if count == 0 {
-        return (0, 0);
+        return CpuSampleMetrics::default();
     }
 
     let api = idle_cycle_api();
@@ -588,9 +807,11 @@ pub(super) fn sample_cpu_counters(
         (unsafe { qpc(&mut val) } != 0).then_some(val)
     });
     let idle_cycles = query_idle_cycles(raw_idle_cycles_buf, group_counts, count);
+    let interrupt_info = query_interrupt_info(raw_interrupt_buf, count);
 
     accountant.compute_delta(
         &raw_cpu_buf[..count],
+        interrupt_info,
         idle_cycles,
         group_counts,
         qpc_now,
