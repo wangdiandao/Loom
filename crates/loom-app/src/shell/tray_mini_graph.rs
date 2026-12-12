@@ -251,7 +251,11 @@ mod tests {
     use crate::shell::brand_icon;
 
     fn count_matching_pixels(rgba: &[u8], target: [u8; 4]) -> usize {
-        rgba.chunks_exact(4).filter(|px| *px == target).count()
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| **px == target)
+            .count()
     }
 
     #[test]

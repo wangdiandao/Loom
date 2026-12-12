@@ -35,7 +35,7 @@ pub(crate) fn memory_purge_kind_label(kind: MemoryPurgeKind) -> String {
     }
 }
 
-/// Opens a confirmation [`Dialog`] before manually dispatching [`UiCommands::purge_memory_list`].
+/// Opens a confirmation `Dialog` before manually dispatching [`UiCommands::purge_memory_list`].
 ///
 /// Memory purges are strictly manual, user-confirmed operations and are never auto-triggered.
 pub(crate) fn open_memory_purge_confirm_dialog(

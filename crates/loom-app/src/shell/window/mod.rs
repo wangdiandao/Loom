@@ -529,6 +529,11 @@ impl AppShell {
             NavigationIntent::JumpToProcess(key) => {
                 self.pending_jump_process = Some(key);
                 self.navigate_to(Route::Processes, None, None, window, cx);
+                if let ActivePage::Processes(processes) = &self.active_page {
+                    processes.update(cx, |view, cx| {
+                        view.set_highlighted_key(Some(key), cx);
+                    });
+                }
                 // Filter the Processes view to the picked PID so the target process is
                 // immediately visible and selectable even across large process trees.
                 let query = format!("pid:{}", key.pid);
@@ -548,9 +553,17 @@ impl AppShell {
             NavigationIntent::OpenProcessInspector(key) => {
                 self.inspected_process = Some(key);
                 UiCommands::set_inspected_process(&self.store, Some(key), cx);
+                let shell_handle = Self::make_shell_handle(cx);
                 if let Some(opener) = self.inspector_opener.clone() {
-                    let shell_handle = Self::make_shell_handle(cx);
                     opener(key, self.store.clone(), shell_handle, window, cx);
+                } else {
+                    crate::features::open_process_inspector_dialog(
+                        key,
+                        self.store.clone(),
+                        shell_handle,
+                        window,
+                        cx,
+                    );
                 }
                 cx.notify();
             }
