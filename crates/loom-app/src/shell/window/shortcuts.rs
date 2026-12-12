@@ -1,4 +1,4 @@
-//! Global desktop keyboard shortcuts and Hold-`Ctrl` temporary freeze handlers for [`AppShell`].
+//! Global desktop keyboard shortcuts and Hold-`Ctrl` row-order freeze handlers for [`AppShell`].
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{Context, Focusable as _, KeyDownEvent, Modifiers, ModifiersChangedEvent, Window};
@@ -23,14 +23,16 @@ pub(crate) fn route_for_ctrl_digit(key: &str) -> Option<Route> {
     }
 }
 
-/// Returns `true` when Hold-`Ctrl` temporary freeze should be active for `modifiers`.
+/// Returns `true` when Hold-`Ctrl` row-order freeze should be active for `modifiers` on `route`.
 #[inline]
 pub(crate) const fn should_hold_ctrl_freeze(
     modifiers: Modifiers,
     has_focused_input: bool,
     has_modal_overlay: bool,
+    route: Route,
 ) -> bool {
-    modifiers.control
+    route.supports_order_freeze()
+        && modifiers.control
         && !modifiers.alt
         && !modifiers.shift
         && !modifiers.platform
@@ -149,11 +151,21 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.last_modifiers = event.modifiers;
+        self.sync_order_freeze_for_current_state(window, cx);
+    }
+
+    pub(super) fn sync_order_freeze_for_current_state(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let has_modal = window.has_active_dialog(cx) || window.has_active_sheet(cx);
         let input_focused = window.has_focused_input(cx);
-        let freeze = should_hold_ctrl_freeze(event.modifiers, input_focused, has_modal);
-        let was_frozen = self.store.read(cx).is_temp_frozen();
-        UiCommands::set_temp_freeze(&self.store, freeze, cx);
+        let freeze =
+            should_hold_ctrl_freeze(self.last_modifiers, input_focused, has_modal, self.route);
+        let was_frozen = self.store.read(cx).is_order_frozen();
+        UiCommands::set_order_freeze(&self.store, freeze, cx);
         if was_frozen != freeze {
             cx.notify();
         }

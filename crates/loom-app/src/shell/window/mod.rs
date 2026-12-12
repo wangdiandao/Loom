@@ -1,5 +1,5 @@
 //! Main desktop window shell (`AppShell`) with TitleBar search, structured query syntax help,
-//! global keyboard shortcuts, Hold-`Ctrl` temporary freeze, shell tools menu, collapsible Sidebar,
+//! global keyboard shortcuts, Hold-`Ctrl` row-order freeze, shell tools menu, collapsible Sidebar,
 //! route outlet, on-demand elevation notifications, and window visibility/close hooks.
 
 mod chrome;
@@ -16,8 +16,9 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ModifiersChangedEvent, ParentElement as _,
-    Render, RenderImage, Styled as _, Subscription, Task, Window, WindowVisibility, div,
+    InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers, ModifiersChangedEvent,
+    ParentElement as _, Render, RenderImage, Styled as _, Subscription, Task, Window,
+    WindowVisibility, div,
 };
 use loom_types::{CapabilityFlags, LanguagePreference, ProcessKey, ThemePreference};
 use loom_ui_kit::CachedSemanticColors;
@@ -70,6 +71,7 @@ pub(crate) struct AppShell {
     search_input: Entity<InputState>,
     search_debounce_task: Option<Task<()>>,
     syntax_help_open: bool,
+    last_modifiers: Modifiers,
     last_locale: LanguagePreference,
     last_elevated: bool,
     last_system_accent: Option<(u8, u8, u8)>,
@@ -220,11 +222,12 @@ impl AppShell {
             }
         }));
 
-        // Release Hold-Ctrl temporary freeze on focus loss and sync OS accent color on re-focus.
+        // Release Hold-Ctrl row-order freeze on focus loss and sync OS accent color on re-focus.
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
-                if this.store.read(cx).is_temp_frozen() {
-                    UiCommands::set_temp_freeze(&this.store, false, cx);
+                this.last_modifiers = Modifiers::default();
+                if this.store.read(cx).is_order_frozen() {
+                    UiCommands::set_order_freeze(&this.store, false, cx);
                     cx.notify();
                 }
             } else {
@@ -308,6 +311,7 @@ impl AppShell {
             search_input,
             search_debounce_task: None,
             syntax_help_open: false,
+            last_modifiers: Modifiers::default(),
             last_locale: initial_settings.language,
             last_elevated: initial_elevated,
             last_system_accent: initial_system_accent,
@@ -440,6 +444,7 @@ impl AppShell {
         self.active_page =
             Self::mount_route(&self.store, &self.updater, intent, shell_handle, window, cx);
         bootstrap::record_active_route(route, cx);
+        self.sync_order_freeze_for_current_state(window, cx);
         cx.notify();
     }
 
@@ -472,6 +477,10 @@ impl AppShell {
 
     fn focus_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_input.focus_handle(cx).focus(window, cx);
+        if self.store.read(cx).is_order_frozen() {
+            UiCommands::set_order_freeze(&self.store, false, cx);
+            cx.notify();
+        }
     }
 
     fn apply_search_example(&mut self, example: &str, window: &mut Window, cx: &mut Context<Self>) {

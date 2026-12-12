@@ -527,7 +527,7 @@ app_history:
   empty: "未找到匹配当前筛选条件的应用历史记录。"
 
 shell_hotkeys:
-  frozen_badge: "已冻结 (Ctrl)"
+  frozen_badge: "排序冻结 (Ctrl)"
   paused_badge: "已暂停"
   paused_tooltip: "更新已暂停 — 点击或按空格键恢复"
   tools_tooltip: "工具与快捷操作"

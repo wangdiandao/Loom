@@ -4,6 +4,10 @@ See [versioning and releases](docs/release.md) for the versioning policy and rel
 
 ## Unreleased
 
+### Fixed
+
+- Changed Hold-`Ctrl` from pausing all background sampling to freezing table row order across live tables (`Processes`, `Details`, `Users`, and `App History`) so real-time metrics and Performance charts continue refreshing normally while row ordering stays locked.
+
 ## 0.1.5 - 2026-12-08
 
 Changes since [v0.1.4](https://github.com/wangdiandao/Loom/releases/tag/v0.1.4).

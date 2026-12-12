@@ -98,13 +98,19 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
         if mask.processes {
             let rev = self.current_snapshot.revisions.processes.saturating_add(1);
             self.current_snapshot.revisions.processes = rev;
-            self.current_snapshot.processes =
-                Arc::new(self.projection.project_processes_with_query(
-                    &self.view_config,
-                    &self.parsed_query,
-                    &self.cold_cache,
-                    rev,
-                ));
+            let slice = self.projection.project_processes_with_query(
+                &self.view_config,
+                &self.parsed_query,
+                &self.cold_cache,
+                rev,
+            );
+            if self.view_config.process_order_frozen
+                && self.view_config.frozen_process_order.is_empty()
+                && !slice.rows.is_empty()
+            {
+                self.view_config.freeze_process_order(&slice.rows);
+            }
+            self.current_snapshot.processes = Arc::new(slice);
             self.last_processes_projected_tick = self.tick_count;
             any_updated = true;
         }
@@ -112,12 +118,19 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
         if mask.details {
             let rev = self.current_snapshot.revisions.details.saturating_add(1);
             self.current_snapshot.revisions.details = rev;
-            self.current_snapshot.details = Arc::new(self.projection.project_details_with_query(
+            let slice = self.projection.project_details_with_query(
                 &self.view_config,
                 &self.parsed_query,
                 &self.cold_cache,
                 rev,
-            ));
+            );
+            if self.view_config.details_order_frozen
+                && self.view_config.frozen_details_order.is_empty()
+                && !slice.rows.is_empty()
+            {
+                self.view_config.freeze_details_order(&slice.rows);
+            }
+            self.current_snapshot.details = Arc::new(slice);
             self.last_details_projected_tick = self.tick_count;
             any_updated = true;
         }
@@ -171,12 +184,19 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
         {
             let users_rev = self.current_snapshot.revisions.users.saturating_add(1);
             self.current_snapshot.revisions.users = users_rev;
-            self.current_snapshot.users = Arc::new(self.projection.project_users(
+            let slice = self.projection.project_users(
                 &self.cached_user_sessions,
                 &self.view_config,
                 &self.cold_cache,
                 users_rev,
-            ));
+            );
+            if self.view_config.users_order_frozen
+                && self.view_config.frozen_users_session_order.is_empty()
+                && !slice.rows.is_empty()
+            {
+                self.view_config.freeze_users_order(&slice.rows);
+            }
+            self.current_snapshot.users = Arc::new(slice);
             self.users_projection_dirty = false;
             any_updated = true;
         }
@@ -191,12 +211,19 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                 .app_history
                 .saturating_add(1);
             self.current_snapshot.revisions.app_history = hist_rev;
-            self.current_snapshot.app_history = Arc::new(self.projection.project_app_history(
+            let slice = self.projection.project_app_history(
                 self.persisted_app_history_since,
                 &self.persisted_app_history,
                 &self.view_config,
                 hist_rev,
-            ));
+            );
+            if self.view_config.app_history_order_frozen
+                && self.view_config.frozen_app_history_order.is_empty()
+                && !slice.visible_indices.is_empty()
+            {
+                self.view_config.freeze_app_history_order(&slice);
+            }
+            self.current_snapshot.app_history = Arc::new(slice);
             self.app_history_projection_dirty = false;
             any_updated = true;
         }

@@ -47,7 +47,7 @@ pub(crate) struct UiStore {
     config_store: ConfigStore,
     settings: AppSettings,
     last_active_refresh_speed: RefreshSpeed,
-    temp_frozen: bool,
+    order_frozen: bool,
     snapshot: Arc<AppSnapshot>,
     last_revisions: DomainRevisions,
     search_query: String,
@@ -98,7 +98,7 @@ impl UiStore {
             config_store,
             settings,
             last_active_refresh_speed,
-            temp_frozen: false,
+            order_frozen: false,
             snapshot,
             last_revisions,
             search_query: String::new(),
@@ -155,20 +155,28 @@ impl UiStore {
         &self.settings
     }
 
-    /// Returns `true` while temporary freeze (e.g., Hold `Ctrl`) is active.
+    /// Returns `true` while Hold-`Ctrl` table row-order freeze is active.
     #[inline]
-    pub(crate) const fn is_temp_frozen(&self) -> bool {
-        self.temp_frozen
+    pub(crate) const fn is_order_frozen(&self) -> bool {
+        self.order_frozen
     }
 
-    /// Enables or disables temporary engine freeze without mutating persisted `RefreshSpeed`.
-    pub(crate) fn set_temp_frozen(&mut self, frozen: bool, cx: &mut Context<Self>) {
-        if self.temp_frozen == frozen {
+    /// Freezes or unfreezes live table row order (`Processes`, `Details`, `Users`, `AppHistory`)
+    /// without pausing background sampling or mutating persisted `RefreshSpeed`.
+    pub(crate) fn set_order_frozen(&mut self, frozen: bool, cx: &mut Context<Self>) {
+        if self.order_frozen == frozen {
             return;
         }
-        self.temp_frozen = frozen;
-        let _ = self.dispatch_command(EngineCommand::SetTempFreeze(frozen));
+        self.order_frozen = frozen;
+        self.dispatch_order_freeze(frozen);
         cx.notify();
+    }
+
+    fn dispatch_order_freeze(&self, frozen: bool) {
+        let _ = self.dispatch_command(EngineCommand::SetProcessOrderFreeze(frozen));
+        let _ = self.dispatch_command(EngineCommand::SetDetailsOrderFreeze(frozen));
+        let _ = self.dispatch_command(EngineCommand::SetUsersOrderFreeze(frozen));
+        let _ = self.dispatch_command(EngineCommand::SetAppHistoryOrderFreeze(frozen));
     }
 
     /// Records the last non-paused [`RefreshSpeed`] so pause/resume restores it cleanly.
@@ -286,9 +294,9 @@ impl UiStore {
             return;
         }
         self.dormant = dormant;
-        if dormant && self.temp_frozen {
-            self.temp_frozen = false;
-            let _ = self.dispatch_command(EngineCommand::SetTempFreeze(false));
+        if dormant && self.order_frozen {
+            self.order_frozen = false;
+            self.dispatch_order_freeze(false);
         }
         let _ = self.dispatch_command(EngineCommand::SetWindowDormant(dormant));
 

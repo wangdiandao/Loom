@@ -103,28 +103,12 @@ impl UiCommands {
         let _ = store.read(cx).dispatch_command(EngineCommand::ForceRefresh);
     }
 
-    /// Temporarily freezes or unfreezes live snapshot updates (e.g., Hold `Ctrl`)
-    /// without altering the user's persisted [`RefreshSpeed`].
-    pub(crate) fn set_temp_freeze(store: &Entity<UiStore>, frozen: bool, cx: &mut App) {
+    /// Freezes or unfreezes live table row order (e.g., Hold `Ctrl`) while background
+    /// sampling and metrics keep refreshing normally without altering [`RefreshSpeed`].
+    pub(crate) fn set_order_freeze(store: &Entity<UiStore>, frozen: bool, cx: &mut App) {
         store.update(cx, |store, cx| {
-            store.set_temp_frozen(frozen, cx);
+            store.set_order_frozen(frozen, cx);
         });
-    }
-
-    /// Freezes or unfreezes displayed row order in the Processes view while live metrics keep updating.
-    #[allow(dead_code)]
-    pub(crate) fn set_process_order_freeze(store: &Entity<UiStore>, frozen: bool, cx: &mut App) {
-        let _ = store
-            .read(cx)
-            .dispatch_command(EngineCommand::SetProcessOrderFreeze(frozen));
-    }
-
-    /// Freezes or unfreezes displayed row order in the Details view while live metrics keep updating.
-    #[allow(dead_code)]
-    pub(crate) fn set_details_order_freeze(store: &Entity<UiStore>, frozen: bool, cx: &mut App) {
-        let _ = store
-            .read(cx)
-            .dispatch_command(EngineCommand::SetDetailsOrderFreeze(frozen));
     }
 
     /// Updates and immediately applies the application theme preference (`System` / `Light` / `Dark`).

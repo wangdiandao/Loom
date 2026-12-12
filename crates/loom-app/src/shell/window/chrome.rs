@@ -263,7 +263,7 @@ impl AppShell {
         let store_ref = self.store.read(cx);
         let collapsed = store_ref.settings().sidebar_collapsed;
         let is_paused = store_ref.settings().refresh_speed == RefreshSpeed::Paused;
-        let is_temp_frozen = store_ref.is_temp_frozen();
+        let is_order_frozen = store_ref.is_order_frozen();
         let snapshot = store_ref.snapshot().clone();
         let supports_file_locks = snapshot.capabilities.contains(CapabilityFlags::FILE_LOCKS);
         let supports_shell_restart = snapshot
@@ -311,11 +311,11 @@ impl AppShell {
 
         let right_slot = h_flex()
             .flex_1()
-            .min_w(px(148.))
+            .min_w(px(164.))
             .items_center()
             .justify_end()
             .gap_1p5()
-            .when(is_temp_frozen, |this| {
+            .when(is_order_frozen, |this| {
                 this.child(
                     div()
                         .flex_shrink_0()
@@ -332,7 +332,7 @@ impl AppShell {
                         .child(i18n::tr("shell_hotkeys.frozen_badge")),
                 )
             })
-            .when(is_paused && !is_temp_frozen, |this| {
+            .when(is_paused && !is_order_frozen, |this| {
                 this.child(
                     div()
                         .flex_shrink_0()

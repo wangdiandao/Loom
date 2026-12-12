@@ -245,7 +245,7 @@ pub(crate) fn active_gpu_engine_indices(
 /// Tracks discrete sample arrivals via [`Timestamp100Ns`] and advances a continuous display
 /// viewport lagging ~1.5 samples behind the newest slot so both endpoint cubic tangents are
 /// finalized before entering the right edge (preventing C1 shape pops) and automatically stops
-/// moving when paused, frozen, or idle (zero wasted animation frames).
+/// moving when paused or idle (zero wasted animation frames).
 #[derive(Debug, Clone)]
 pub(crate) struct SmoothScrollClock {
     latest_seq: u64,
@@ -282,14 +282,13 @@ impl SmoothScrollClock {
         &mut self,
         timestamp: Timestamp100Ns,
         interval_ms: Option<u64>,
-        temp_frozen: bool,
         now: Instant,
     ) {
         if let Some(ms) = interval_ms {
             self.interval_secs = (ms as f64 / 1000.0).max(0.1);
         }
         let was_paused = self.paused;
-        self.paused = interval_ms.is_none() || temp_frozen;
+        self.paused = interval_ms.is_none();
         if was_paused && !self.paused {
             self.last_frame_at = now;
         }
@@ -758,15 +757,15 @@ mod tests {
         let mut clock = SmoothScrollClock::default();
 
         // Startup (< 3 samples): returns full window and is not moving until >= 2 samples.
-        clock.on_snapshot(Timestamp100Ns::new(10_000_000), Some(1000), false, t0);
+        clock.on_snapshot(Timestamp100Ns::new(10_000_000), Some(1000), t0);
         assert_eq!(clock.advance_frame(t0, 1), (0.0, 59.0));
         assert!(!clock.is_moving());
 
         // Second & third samples arrive -> gliding begins smoothly.
         let t1 = t0 + Duration::from_secs(1);
-        clock.on_snapshot(Timestamp100Ns::new(20_000_000), Some(1000), false, t1);
+        clock.on_snapshot(Timestamp100Ns::new(20_000_000), Some(1000), t1);
         let t2 = t1 + Duration::from_secs(1);
-        clock.on_snapshot(Timestamp100Ns::new(30_000_000), Some(1000), false, t2);
+        clock.on_snapshot(Timestamp100Ns::new(30_000_000), Some(1000), t2);
         let (l0, r0) = clock.advance_frame(t2, 3);
         assert!(clock.is_moving());
 
@@ -780,7 +779,6 @@ mod tests {
         clock.on_snapshot(
             Timestamp100Ns::new(30_000_000),
             None,
-            false,
             t2 + Duration::from_millis(50),
         );
         assert!(!clock.is_moving());
@@ -789,7 +787,7 @@ mod tests {
 
         // Unpausing and letting time pass without new samples eventually hits hard_limit and idles.
         let mut t_cur = t2 + Duration::from_millis(100);
-        clock.on_snapshot(Timestamp100Ns::new(30_000_000), Some(1000), false, t_cur);
+        clock.on_snapshot(Timestamp100Ns::new(30_000_000), Some(1000), t_cur);
         for _ in 0..40 {
             t_cur += Duration::from_millis(100);
             let _ = clock.advance_frame(t_cur, 10);

@@ -66,11 +66,63 @@ fn ctrl_digit_mapping_and_hold_ctrl_freeze_guards() {
         shift: true,
         ..Modifiers::default()
     };
-    assert!(should_hold_ctrl_freeze(ctrl, false, false));
-    assert!(!should_hold_ctrl_freeze(ctrl, true, false));
-    assert!(!should_hold_ctrl_freeze(ctrl, false, true));
-    assert!(!should_hold_ctrl_freeze(ctrl_shift, false, false));
-    assert!(!should_hold_ctrl_freeze(Modifiers::default(), false, false));
+    assert!(should_hold_ctrl_freeze(
+        ctrl,
+        false,
+        false,
+        Route::Processes
+    ));
+    assert!(should_hold_ctrl_freeze(ctrl, false, false, Route::Details));
+    assert!(should_hold_ctrl_freeze(ctrl, false, false, Route::Users));
+    assert!(should_hold_ctrl_freeze(
+        ctrl,
+        false,
+        false,
+        Route::AppHistory
+    ));
+    assert!(!should_hold_ctrl_freeze(
+        ctrl,
+        false,
+        false,
+        Route::Performance
+    ));
+    assert!(!should_hold_ctrl_freeze(ctrl, false, false, Route::Startup));
+    assert!(!should_hold_ctrl_freeze(
+        ctrl,
+        false,
+        false,
+        Route::Services
+    ));
+    assert!(!should_hold_ctrl_freeze(
+        ctrl,
+        false,
+        false,
+        Route::Settings
+    ));
+    assert!(!should_hold_ctrl_freeze(
+        ctrl,
+        true,
+        false,
+        Route::Processes
+    ));
+    assert!(!should_hold_ctrl_freeze(
+        ctrl,
+        false,
+        true,
+        Route::Processes
+    ));
+    assert!(!should_hold_ctrl_freeze(
+        ctrl_shift,
+        false,
+        false,
+        Route::Processes
+    ));
+    assert!(!should_hold_ctrl_freeze(
+        Modifiers::default(),
+        false,
+        false,
+        Route::Processes
+    ));
 }
 
 #[gpui_kit::test]
@@ -180,6 +232,9 @@ fn shell_hotkeys_route_navigation_pause_search_esc_and_ctrl_freeze(cx: &mut Test
         Route::Processes
     );
 
+    let snap_before_ctrl = coordinator.snapshot();
+    let perf_rev_before_ctrl = snap_before_ctrl.revisions.performance;
+    let proc_ts_before_ctrl = snap_before_ctrl.processes.timestamp;
     vcx.update(|window, cx| {
         window.dispatch_event(
             PlatformInput::ModifiersChanged(ModifiersChangedEvent {
@@ -192,7 +247,46 @@ fn shell_hotkeys_route_navigation_pause_search_esc_and_ctrl_freeze(cx: &mut Test
             cx,
         );
     });
-    assert!(store.read_with(&vcx, |s, _| s.is_temp_frozen()));
+    assert!(store.read_with(&vcx, |s, _| s.is_order_frozen()));
+
+    // Holding Ctrl must only freeze sort order; live background sampling must keep advancing.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut advanced = false;
+    while std::time::Instant::now() < deadline {
+        let snap = coordinator.snapshot();
+        if snap.revisions.performance > perf_rev_before_ctrl
+            && snap.processes.timestamp > proc_ts_before_ctrl
+        {
+            advanced = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        advanced,
+        "live process & performance snapshots must keep sampling while Ctrl holds sort order frozen"
+    );
+
+    // Navigating to a non-table route (Performance) while holding Ctrl immediately clears order freeze.
+    vcx.simulate_keystrokes("ctrl-2");
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(
+        shell.read_with(&vcx, |s, _| s.current_route()),
+        Route::Performance
+    );
+    assert!(
+        !store.read_with(&vcx, |s, _| s.is_order_frozen()),
+        "Performance view must not hold sort-order freeze active"
+    );
+
+    // Navigating back to Processes while Ctrl is still held re-engages sort-order freeze.
+    vcx.simulate_keystrokes("ctrl-1");
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(
+        shell.read_with(&vcx, |s, _| s.current_route()),
+        Route::Processes
+    );
+    assert!(store.read_with(&vcx, |s, _| s.is_order_frozen()));
 
     vcx.update(|window, cx| {
         window.dispatch_event(
@@ -203,7 +297,7 @@ fn shell_hotkeys_route_navigation_pause_search_esc_and_ctrl_freeze(cx: &mut Test
             cx,
         );
     });
-    assert!(!store.read_with(&vcx, |s, _| s.is_temp_frozen()));
+    assert!(!store.read_with(&vcx, |s, _| s.is_order_frozen()));
 
     vcx.simulate_keystrokes("/");
     vcx.update(|window, cx| {
@@ -288,7 +382,7 @@ fn titlebar_search_box_position_stays_fixed_during_ctrl_freeze_and_pause(cx: &mu
             "right TitleBar slot ({right_bounds:?}) must leave room for Windows caption controls at window width {width}"
         );
 
-        // Hold Ctrl -> shows `Frozen (Ctrl)` badge in the right TitleBar slot.
+        // Hold Ctrl -> shows `Sort frozen (Ctrl)` badge in the right TitleBar slot.
         vcx.update(|window, cx| {
             window.dispatch_event(
                 PlatformInput::ModifiersChanged(ModifiersChangedEvent {
@@ -302,7 +396,7 @@ fn titlebar_search_box_position_stays_fixed_during_ctrl_freeze_and_pause(cx: &mu
             );
             window.draw(cx).clear(cx);
         });
-        assert!(store.read_with(&vcx, |s, _| s.is_temp_frozen()));
+        assert!(store.read_with(&vcx, |s, _| s.is_order_frozen()));
         let frozen_bounds = shell.read_with(&vcx, |s, _| s.search_input_bounds.get());
         assert_eq!(
             frozen_bounds, baseline,

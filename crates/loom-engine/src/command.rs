@@ -90,7 +90,11 @@ pub enum EngineCommand {
     SetProcessOrderFreeze(bool),
     /// Freezes or unfreezes displayed [`ProcessKey`] row order in the Details view while live metrics keep updating.
     SetDetailsOrderFreeze(bool),
-    /// Temporarily pauses snapshot updates (e.g., while holding `Ctrl`) without altering `RefreshSpeed`.
+    /// Freezes or unfreezes displayed session and child-process row order in the Users view while live metrics keep updating.
+    SetUsersOrderFreeze(bool),
+    /// Freezes or unfreezes displayed application row order in the App History view while cumulative usage keeps updating.
+    SetAppHistoryOrderFreeze(bool),
+    /// Temporarily pauses snapshot updates without altering `RefreshSpeed`.
     SetTempFreeze(bool),
     /// Triggers an immediate sampling and projection pass even when paused.
     ForceRefresh,
@@ -250,6 +254,10 @@ pub enum CommandKind {
     SetProcessOrderFreeze,
     /// [`EngineCommand::SetDetailsOrderFreeze`]
     SetDetailsOrderFreeze,
+    /// [`EngineCommand::SetUsersOrderFreeze`]
+    SetUsersOrderFreeze,
+    /// [`EngineCommand::SetAppHistoryOrderFreeze`]
+    SetAppHistoryOrderFreeze,
     /// [`EngineCommand::SetTempFreeze`]
     SetTempFreeze,
     /// [`EngineCommand::ForceRefresh`]
@@ -358,6 +366,8 @@ impl EngineCommand {
             Self::TrimDormantMemory => CommandKind::TrimDormantMemory,
             Self::SetProcessOrderFreeze(_) => CommandKind::SetProcessOrderFreeze,
             Self::SetDetailsOrderFreeze(_) => CommandKind::SetDetailsOrderFreeze,
+            Self::SetUsersOrderFreeze(_) => CommandKind::SetUsersOrderFreeze,
+            Self::SetAppHistoryOrderFreeze(_) => CommandKind::SetAppHistoryOrderFreeze,
             Self::SetTempFreeze(_) => CommandKind::SetTempFreeze,
             Self::ForceRefresh => CommandKind::ForceRefresh,
             Self::RunNewTask(_) => CommandKind::RunNewTask,
