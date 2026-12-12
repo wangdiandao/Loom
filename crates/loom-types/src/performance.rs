@@ -18,6 +18,14 @@ pub struct SystemPerfSample {
     pub cpu_total_permille: u16,
     /// Kernel-mode CPU utilization in permille (`0..=1000`).
     pub cpu_kernel_permille: u16,
+    /// Hardware interrupt CPU utilization in permille (`0..=1000`).
+    pub cpu_interrupt_permille: u16,
+    /// Deferred Procedure Call (DPC) CPU utilization in permille (`0..=1000`).
+    pub cpu_dpc_permille: u16,
+    /// System-wide hardware interrupts processed per second.
+    pub interrupts_per_sec: u64,
+    /// System-wide Deferred Procedure Calls (DPCs) queued/executed per second.
+    pub dpc_rate: u64,
     /// Current dynamic CPU frequency in MHz (`0` if unavailable).
     pub cpu_freq_mhz: u32,
     /// Nominal base CPU frequency in MHz (`0` if unavailable).
@@ -402,6 +410,10 @@ pub struct PerformanceSlice {
     pub cpu_history: HistoryRing<60>,
     /// 60-point kernel CPU utilization history (`0..=1000` permille).
     pub cpu_kernel_history: HistoryRing<60>,
+    /// 60-point hardware interrupt CPU utilization history (`0..=1000` permille).
+    pub cpu_interrupt_history: HistoryRing<60>,
+    /// 60-point DPC CPU utilization history (`0..=1000` permille).
+    pub cpu_dpc_history: HistoryRing<60>,
     /// 60-point physical memory utilization history (`0..=1000` permille).
     pub mem_history: HistoryRing<60>,
     /// Latest per-logical-CPU utilization in permille (populated when `PerCoreCpu` lease is held).

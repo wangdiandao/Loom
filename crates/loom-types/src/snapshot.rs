@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AppHistorySortColumn, CapabilityFlags, DetailsSortColumn, DetailsViewMode, ExeIconRgba,
-    LeakWarning, PerformanceSlice, PlatformProfile, ProcessArch, ProcessCategory, ProcessKey,
-    ProcessPriority, ProcessSortColumn, ProcessStatusFlags, ProcessViewMode, ServicesSortColumn,
+    IoPriority, LeakWarning, PagePriority, PerformanceSlice, PlatformProfile, ProcessArch,
+    ProcessCategory, ProcessKey, ProcessLifecycleState, ProcessPriority, ProcessProtectionLevel,
+    ProcessSortColumn, ProcessStatusFlags, ProcessViewMode, ServicesSortColumn, SignatureStatus,
     SortDirection, StartupSortColumn, Timestamp100Ns, UacVirtualization, UsersSortColumn,
 };
 
@@ -35,11 +36,13 @@ pub enum MonitorDomain {
     ProcessNetwork,
     /// Processes overview table projection (ProcessTableSlice).
     Processes,
+    /// On-demand 4-tab Process Inspector (security, threads, network, modules/files).
+    ProcessInspector,
 }
 
 impl MonitorDomain {
     /// Total number of [`MonitorDomain`] variants.
-    pub const COUNT: usize = 9;
+    pub const COUNT: usize = 10;
 
     /// Returns a dense array index in `0..Self::COUNT` for lock-free lease tables.
     #[inline]
@@ -54,6 +57,7 @@ impl MonitorDomain {
             Self::PerCoreCpu => 6,
             Self::ProcessNetwork => 7,
             Self::Processes => 8,
+            Self::ProcessInspector => 9,
         }
     }
 }
@@ -156,6 +160,14 @@ pub struct ProcessRowProjection {
     pub parent_key: Option<ProcessKey>,
     /// Optional advisory resource-leak warning attached to this process.
     pub leak_warning: Option<LeakWarning>,
+    /// Transient process lifecycle state (`Normal`, `New`, or `Terminated`).
+    pub lifecycle: ProcessLifecycleState,
+    /// Kernel process protection level (`None`, PPL, or full Protected Process).
+    pub protection: ProcessProtectionLevel,
+    /// Offline Authenticode / catalog signature verification status.
+    pub signature_status: SignatureStatus,
+    /// Verified certificate subject / signer display name, if signed.
+    pub signer_name: Option<Arc<str>>,
 }
 
 /// Pre-computed row projection for O(1) virtualized rendering in the Details table.
@@ -217,6 +229,18 @@ pub struct DetailsRowProjection {
     pub command_line: Option<Arc<str>>,
     /// Optional advisory resource-leak warning attached to this process.
     pub leak_warning: Option<LeakWarning>,
+    /// Transient process lifecycle state (`Normal`, `New`, or `Terminated`).
+    pub lifecycle: ProcessLifecycleState,
+    /// Kernel process protection level (`None`, PPL, or full Protected Process).
+    pub protection: ProcessProtectionLevel,
+    /// Current I/O scheduling priority hint, if readable.
+    pub io_priority: Option<IoPriority>,
+    /// Current memory page priority, if readable.
+    pub page_priority: Option<PagePriority>,
+    /// Offline Authenticode / catalog signature verification status.
+    pub signature_status: SignatureStatus,
+    /// Verified certificate subject / signer display name, if signed.
+    pub signer_name: Option<Arc<str>>,
 }
 
 /// Published snapshot slice for the Processes view.

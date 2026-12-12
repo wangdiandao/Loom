@@ -138,6 +138,380 @@ pub enum ProcessPriority {
     Realtime,
 }
 
+/// Signer category embedded inside a kernel-protected process level (Windows `PS_PROTECTED_SIGNER`).
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[repr(u8)]
+pub enum ProcessProtectionSigner {
+    /// No protection signer.
+    #[default]
+    None = 0,
+    /// Authenticode-signed protected process.
+    Authenticode = 1,
+    /// Code generation protected process.
+    CodeGen = 2,
+    /// Antimalware / security agent (e.g., Windows Defender `MsMpEng.exe`).
+    Antimalware = 3,
+    /// Local Security Authority (`lsass.exe`).
+    Lsa = 4,
+    /// Core Windows OS component.
+    Windows = 5,
+    /// Windows Trusted Computing Base (`csrss.exe`, `services.exe`, `wininit.exe`).
+    WinTcb = 6,
+    /// Windows System / kernel-adjacent process.
+    WinSystem = 7,
+    /// Protected store / packaged application.
+    App = 8,
+    /// Unrecognized non-zero protection signer value.
+    Other = 255,
+}
+
+impl ProcessProtectionSigner {
+    /// Decodes a raw Windows `PS_PROTECTED_SIGNER` nibble (`0..=15`) into a typed signer.
+    #[inline]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::None,
+            1 => Self::Authenticode,
+            2 => Self::CodeGen,
+            3 => Self::Antimalware,
+            4 => Self::Lsa,
+            5 => Self::Windows,
+            6 => Self::WinTcb,
+            7 => Self::WinSystem,
+            8 => Self::App,
+            _ => Self::Other,
+        }
+    }
+
+    /// Returns a concise human-readable signer label suitable for UI badges.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Authenticode => "Authenticode",
+            Self::CodeGen => "CodeGen",
+            Self::Antimalware => "Antimalware",
+            Self::Lsa => "Lsa",
+            Self::Windows => "Windows",
+            Self::WinTcb => "WinTcb",
+            Self::WinSystem => "WinSystem",
+            Self::App => "App",
+            Self::Other => "Other",
+        }
+    }
+}
+
+/// Kernel process protection level reported by OS protection queries
+/// (e.g., Windows `NtQueryInformationProcess(ProcessProtectionInformation)`).
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum ProcessProtectionLevel {
+    /// Standard unprotected user-mode process.
+    #[default]
+    None,
+    /// Protected Process Light (PPL) with the associated kernel signer tier.
+    ProtectedLight(ProcessProtectionSigner),
+    /// Full Protected Process (PP) with the associated kernel signer tier.
+    Protected(ProcessProtectionSigner),
+}
+
+impl ProcessProtectionLevel {
+    /// Decodes the packed Windows `PS_PROTECTION.Level` byte (`type` in bits `0..3`, `signer` in bits `4..8`).
+    #[inline]
+    pub const fn from_ps_protection_byte(level: u8) -> Self {
+        let prot_type = level & 0x07;
+        let signer = ProcessProtectionSigner::from_raw(level >> 4);
+        match prot_type {
+            1 => Self::ProtectedLight(signer),
+            2 => Self::Protected(signer),
+            _ => Self::None,
+        }
+    }
+
+    /// Returns `true` when the process is OS-protected (either PPL or full Protected Process).
+    ///
+    /// Upper layers use this helper to display protection badges and suppress futile UAC
+    /// elevation prompts for processes that even an Administrator token cannot modify.
+    #[inline]
+    pub const fn is_protected(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Returns `true` specifically for Protected Process Light (PPL) processes.
+    #[inline]
+    pub const fn is_ppl(self) -> bool {
+        matches!(self, Self::ProtectedLight(_))
+    }
+
+    /// Returns the protection signer when protected, or `None` for unprotected processes.
+    #[inline]
+    pub const fn signer(self) -> Option<ProcessProtectionSigner> {
+        match self {
+            Self::None => None,
+            Self::ProtectedLight(signer) | Self::Protected(signer) => Some(signer),
+        }
+    }
+
+    /// Returns a compact badge prefix (`"PPL"` or `"PP"`) when protected.
+    #[inline]
+    pub const fn kind_label(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::ProtectedLight(_) => Some("PPL"),
+            Self::Protected(_) => Some("PP"),
+        }
+    }
+}
+
+/// Transient lifecycle highlight state for a process row in the Processes/Details tables.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProcessLifecycleState {
+    /// Steady-state live process.
+    #[default]
+    Normal,
+    /// Newly spawned process currently within the creation highlight window.
+    New,
+    /// Recently exited process retained briefly as a ghost row before removal.
+    Terminated,
+}
+
+/// Process I/O scheduling priority hint (maps to Windows `IO_PRIORITY_HINT`).
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[repr(u8)]
+pub enum IoPriority {
+    /// Background / lowest I/O priority (`IoPriorityVeryLow = 0`).
+    VeryLow = 0,
+    /// Below-normal I/O priority (`IoPriorityLow = 1`).
+    Low = 1,
+    /// Standard default I/O priority (`IoPriorityNormal = 2`).
+    #[default]
+    Normal = 2,
+    /// Elevated I/O priority (`IoPriorityHigh = 3`, typically requires elevation).
+    High = 3,
+}
+
+impl IoPriority {
+    /// Converts a raw OS `IO_PRIORITY_HINT` integer (`0..=3`) into an [`IoPriority`].
+    #[inline]
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::VeryLow),
+            1 => Some(Self::Low),
+            2 => Some(Self::Normal),
+            3 => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    /// Returns the raw OS `IO_PRIORITY_HINT` integer value (`0..=3`).
+    #[inline]
+    pub const fn as_raw(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Process memory page priority level (maps to Windows `MEMORY_PRIORITY_*`, `0..=5`).
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[repr(u8)]
+pub enum PagePriority {
+    /// Lowest page priority (`0`).
+    Lowest = 0,
+    /// Very low page priority (`MEMORY_PRIORITY_VERY_LOW = 1`).
+    VeryLow = 1,
+    /// Low page priority (`MEMORY_PRIORITY_LOW = 2`).
+    Low = 2,
+    /// Medium page priority (`MEMORY_PRIORITY_MEDIUM = 3`).
+    Medium = 3,
+    /// Below-normal page priority (`MEMORY_PRIORITY_BELOW_NORMAL = 4`).
+    BelowNormal = 4,
+    /// Standard default page priority (`MEMORY_PRIORITY_NORMAL = 5`).
+    #[default]
+    Normal = 5,
+}
+
+impl PagePriority {
+    /// Converts a raw OS `MEMORY_PRIORITY_*` integer (`0..=5`) into a [`PagePriority`].
+    #[inline]
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Lowest),
+            1 => Some(Self::VeryLow),
+            2 => Some(Self::Low),
+            3 => Some(Self::Medium),
+            4 => Some(Self::BelowNormal),
+            5 => Some(Self::Normal),
+            _ => None,
+        }
+    }
+
+    /// Returns the raw OS `MEMORY_PRIORITY_*` integer value (`0..=5`).
+    #[inline]
+    pub const fn as_raw(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Offline Authenticode / catalog binary signature verification outcome.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SignatureStatus {
+    /// Signature has not yet been probed or offline verification is unsupported.
+    #[default]
+    Unknown,
+    /// Embedded or catalog signature verified against the local trust store without network I/O.
+    Verified,
+    /// Binary has no embedded or catalog Authenticode signature.
+    Unsigned,
+    /// Binary signature is malformed, corrupted, or failed cryptographic verification.
+    Invalid,
+    /// Binary certificate is revoked or explicitly distrusted by local policy.
+    Distrusted,
+}
+
+impl SignatureStatus {
+    /// Returns `true` when the binary passed local offline signature verification.
+    #[inline]
+    pub const fn is_verified(self) -> bool {
+        matches!(self, Self::Verified)
+    }
+}
+
+/// Mandatory token integrity level for a running process.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum IntegrityLevel {
+    /// Integrity level could not be queried or is unavailable.
+    #[default]
+    Unknown,
+    /// Untrusted integrity level (`S-1-16-0`).
+    Untrusted,
+    /// Low integrity level (`S-1-16-4096`, e.g., browser renderers / sandboxes).
+    Low,
+    /// Standard medium integrity level (`S-1-16-8192`).
+    Medium,
+    /// Medium-plus integrity level (`S-1-16-8448`, UIAccess).
+    MediumPlus,
+    /// High / elevated administrator integrity level (`S-1-16-12288`).
+    High,
+    /// System integrity level (`S-1-16-16384`).
+    System,
+    /// Protected process integrity level (`S-1-16-20480`).
+    Protected,
+}
+
+/// Kernel scheduler state of an individual OS thread.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ThreadState {
+    /// Thread has been created and initialized (`0`).
+    Initialized,
+    /// Thread is ready to run on a processor (`1`).
+    Ready,
+    /// Thread is actively executing on a processor (`2`).
+    Running,
+    /// Thread has been selected to run next on a specific processor (`3`).
+    Standby,
+    /// Thread execution has terminated (`4`).
+    Terminated,
+    /// Thread is blocked waiting on a kernel dispatcher object (`5`).
+    Waiting,
+    /// Thread is waiting for its kernel stack to be paged in (`6`).
+    Transition,
+    /// Thread is queued on a deferred ready list (`7`).
+    DeferredReady,
+    /// Thread is waiting on a kernel gate (`8`).
+    GateWait,
+    /// Thread state is unmapped or unavailable.
+    #[default]
+    Unknown,
+}
+
+impl ThreadState {
+    /// Decodes a raw Windows `KTHREAD_STATE` value (`0..=8`) into a [`ThreadState`].
+    #[inline]
+    pub const fn from_kthread_state(raw: u32) -> Self {
+        match raw {
+            0 => Self::Initialized,
+            1 => Self::Ready,
+            2 => Self::Running,
+            3 => Self::Standby,
+            4 => Self::Terminated,
+            5 => Self::Waiting,
+            6 => Self::Transition,
+            7 => Self::DeferredReady,
+            8 => Self::GateWait,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[inline]
+const fn default_rule_enabled() -> bool {
+    true
+}
+
+/// Persistent per-process policy rule (lightweight UserNotes) stored in `settings.toml`
+/// and automatically applied when a matching process is observed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessRule {
+    /// Executable image name (e.g., `"ffmpeg.exe"`) or full normalized path to match.
+    pub exe_name_or_path: String,
+    /// Optional CPU scheduling priority override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<ProcessPriority>,
+    /// Optional I/O scheduling priority override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_priority: Option<IoPriority>,
+    /// Optional memory page priority override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_priority: Option<PagePriority>,
+    /// Optional Efficiency Mode (`EcoQoS`) override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efficiency_mode: Option<bool>,
+    /// Optional 64-bit CPU affinity mask override (group 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity_mask: Option<u64>,
+    /// Optional user-defined annotation/note attached to this executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Whether this rule is actively enforced on process launch.
+    #[serde(default = "default_rule_enabled")]
+    pub enabled: bool,
+}
+
+impl Default for ProcessRule {
+    fn default() -> Self {
+        Self {
+            exe_name_or_path: String::new(),
+            priority: None,
+            io_priority: None,
+            page_priority: None,
+            efficiency_mode: None,
+            affinity_mask: None,
+            note: None,
+            enabled: true,
+        }
+    }
+}
+
+impl ProcessRule {
+    /// Returns `true` if at least one runtime enforcement action is configured on this rule.
+    #[inline]
+    pub const fn has_actions(&self) -> bool {
+        self.priority.is_some()
+            || self.io_priority.is_some()
+            || self.page_priority.is_some()
+            || self.efficiency_mode.is_some()
+            || self.affinity_mask.is_some()
+    }
+}
+
 /// Multi-group CPU affinity bitmask supporting systems with more than 64 logical CPUs.
 ///
 /// Bits are organized in 64-CPU groups (`groups[cpu_idx / 64]`, bit `cpu_idx % 64`).
@@ -312,7 +686,7 @@ pub struct ExeIconRgba {
 ///
 /// Probed asynchronously on the slow-lane bulkhead pool and shared via `Arc`
 /// across all process instances launched from the same normalized path.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ExeStaticAsset {
     /// Normalized canonical executable path used as the cache key.
     pub normalized_path: Arc<str>,
@@ -324,10 +698,14 @@ pub struct ExeStaticAsset {
     pub icon: Option<ExeIconRgba>,
     /// `true` if the binary resides on a UNC or network-mapped drive and bypassed deep I/O.
     pub is_network_path: bool,
+    /// Offline Authenticode / catalog signature verification status for the binary.
+    pub signature_status: SignatureStatus,
+    /// Verified certificate subject / signer display name, if signed.
+    pub signer_name: Option<Arc<str>>,
 }
 
 /// Infrequently changing per-process metadata resolved asynchronously on the slow lane.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ProcessColdMeta {
     /// Process lifecycle key this metadata belongs to.
     pub key: ProcessKey,
@@ -345,6 +723,16 @@ pub struct ProcessColdMeta {
     pub efficiency_mode: bool,
     /// Whether the process token is elevated (Administrator / root).
     pub is_elevated: bool,
+    /// Kernel process protection level (`None`, PPL, or full Protected Process).
+    pub protection: ProcessProtectionLevel,
+    /// Current process I/O priority hint, if readable.
+    pub io_priority: Option<IoPriority>,
+    /// Current process memory page priority, if readable.
+    pub page_priority: Option<PagePriority>,
+    /// Offline Authenticode / catalog signature verification status.
+    pub signature_status: SignatureStatus,
+    /// Verified certificate subject / signer display name, if signed.
+    pub signer_name: Option<Arc<str>>,
     /// Optional platform application package/group identity (e.g., Windows MSIX/UWP
     /// Package Family Name), used to group multi-process packaged apps together.
     pub app_group_id: Option<Arc<str>>,

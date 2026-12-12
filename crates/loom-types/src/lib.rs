@@ -7,6 +7,7 @@
 
 pub mod control;
 pub mod history;
+pub mod inspector;
 pub mod performance;
 pub mod platform;
 pub mod prefs;
@@ -16,11 +17,15 @@ pub mod time;
 pub mod update;
 
 pub use control::{
-    AdminStartupStatus, CapabilityFlags, FileLockHolder, LaunchAtStartupStatus,
+    AdminStartupStatus, CapabilityFlags, FileLockHolder, LaunchAtStartupStatus, MemoryPurgeKind,
     ProcessSocketRecord, RunTaskRequest, SocketProtocol, TaskManagerReplacementState,
-    TaskManagerReplacementStatus, TreeKillItem, TreeKillReport, WaitChainNode,
+    TaskManagerReplacementStatus, TcpConnectionState, TreeKillItem, TreeKillReport, WaitChainNode,
+    WindowPickResult,
 };
 pub use history::{HistoryRing, HistoryRingIter, ThroughputRing, ThroughputRingIter};
+pub use inspector::{
+    ProcessInspectorSnapshot, ProcessModuleInfo, ProcessSecurityInfo, ProcessThreadInfo,
+};
 pub use performance::{
     CpuCoreKind, CpuStaticInfo, DiskDeviceSample, DiskDeviceSlice, DiskMediaType, GpuAdapterSample,
     GpuAdapterSlice, GpuEngineSample, GpuEngineSlice, HardwareStaticInfo, MemoryHardwareInfo,
@@ -31,12 +36,14 @@ pub use prefs::{
     AccentColorPreference, AppHistorySortColumn, BackgroundPerfSampling, DetailsSortColumn,
     DetailsViewMode, LanguagePreference, PerformanceChartMode, ProcessSortColumn, ProcessViewMode,
     RefreshSpeed, ResourceDisplayMode, ServicesSortColumn, SortDirection, StartupPage,
-    StartupSortColumn, ThemePreference, UsersSortColumn,
+    StartupSortColumn, ThemePreference, TrayMiniGraphMode, UsersSortColumn,
 };
 pub use process::{
-    CpuAffinityMask, ExeIconRgba, ExeStaticAsset, LeakKind, LeakWarning, ProcessArch,
-    ProcessCategory, ProcessColdMeta, ProcessHotSample, ProcessKey, ProcessPriority,
-    ProcessStatusFlags, UacVirtualization,
+    CpuAffinityMask, ExeIconRgba, ExeStaticAsset, IntegrityLevel, IoPriority, LeakKind,
+    LeakWarning, PagePriority, ProcessArch, ProcessCategory, ProcessColdMeta, ProcessHotSample,
+    ProcessKey, ProcessLifecycleState, ProcessPriority, ProcessProtectionLevel,
+    ProcessProtectionSigner, ProcessRule, ProcessStatusFlags, SignatureStatus, ThreadState,
+    UacVirtualization,
 };
 pub use snapshot::{
     AppHistoryRecord, AppHistorySlice, AppSnapshot, DetailsRowProjection, DetailsTableSlice,
@@ -252,9 +259,128 @@ mod tests {
         assert_eq!(CapabilityFlags::PROCESS_SOCKETS.bits(), 1 << 16);
         assert_eq!(CapabilityFlags::ELEVATED_PROCESS_NET.bits(), 1 << 17);
         assert_eq!(CapabilityFlags::ELEVATED_PROCESS_DISK.bits(), 1 << 20);
-        assert_eq!(MonitorDomain::COUNT, 9);
+        assert_eq!(CapabilityFlags::WINDOW_PICKER.bits(), 1 << 24);
+        assert_eq!(CapabilityFlags::IO_PAGE_PRIORITY.bits(), 1 << 25);
+        assert_eq!(CapabilityFlags::FORCE_CLOSE_HANDLE.bits(), 1 << 26);
+        assert_eq!(CapabilityFlags::TCP_DISCONNECT.bits(), 1 << 27);
+        assert_eq!(CapabilityFlags::PROCESS_INSPECTOR.bits(), 1 << 28);
+        assert_eq!(CapabilityFlags::MEMORY_PURGE.bits(), 1 << 29);
+        assert_eq!(CapabilityFlags::TRAY_MINI_GRAPH.bits(), 1 << 30);
+        assert_eq!(CapabilityFlags::SIGNATURE_VERIFY.bits(), 1 << 31);
+        assert_eq!(MonitorDomain::COUNT, 10);
         assert_eq!(MonitorDomain::ProcessNetwork.index(), 7);
         assert_eq!(MonitorDomain::Processes.index(), 8);
+        assert_eq!(MonitorDomain::ProcessInspector.index(), 9);
+    }
+
+    #[test]
+    fn system_informer_domain_enums_and_helpers_behave_consistently() {
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<ProcessProtectionSigner>();
+        assert_copy::<ProcessProtectionLevel>();
+        assert_copy::<ProcessLifecycleState>();
+        assert_copy::<IoPriority>();
+        assert_copy::<PagePriority>();
+        assert_copy::<SignatureStatus>();
+        assert_copy::<IntegrityLevel>();
+        assert_copy::<ThreadState>();
+        assert_copy::<TcpConnectionState>();
+        assert_copy::<MemoryPurgeKind>();
+        assert_copy::<TrayMiniGraphMode>();
+
+        // PS_PROTECTION byte decoding: low 3 bits = type (1=PPL, 2=PP), upper 4 bits = signer.
+        assert_eq!(
+            ProcessProtectionLevel::from_ps_protection_byte(0x00),
+            ProcessProtectionLevel::None
+        );
+        assert!(!ProcessProtectionLevel::None.is_protected());
+        assert_eq!(ProcessProtectionLevel::None.signer(), None);
+        assert_eq!(ProcessProtectionLevel::None.kind_label(), None);
+
+        let ppl_am = ProcessProtectionLevel::from_ps_protection_byte((3 << 4) | 1);
+        assert_eq!(
+            ppl_am,
+            ProcessProtectionLevel::ProtectedLight(ProcessProtectionSigner::Antimalware)
+        );
+        assert!(ppl_am.is_protected());
+        assert!(ppl_am.is_ppl());
+        assert_eq!(ppl_am.signer(), Some(ProcessProtectionSigner::Antimalware));
+        assert_eq!(ppl_am.kind_label(), Some("PPL"));
+
+        let pp_tcb = ProcessProtectionLevel::from_ps_protection_byte((6 << 4) | 2);
+        assert_eq!(
+            pp_tcb,
+            ProcessProtectionLevel::Protected(ProcessProtectionSigner::WinTcb)
+        );
+        assert!(pp_tcb.is_protected());
+        assert!(!pp_tcb.is_ppl());
+        assert_eq!(pp_tcb.kind_label(), Some("PP"));
+
+        // IoPriority & PagePriority raw conversions.
+        assert_eq!(IoPriority::from_raw(0), Some(IoPriority::VeryLow));
+        assert_eq!(IoPriority::from_raw(2), Some(IoPriority::Normal));
+        assert_eq!(IoPriority::from_raw(3), Some(IoPriority::High));
+        assert_eq!(IoPriority::from_raw(4), None);
+        assert_eq!(IoPriority::Normal.as_raw(), 2);
+
+        assert_eq!(PagePriority::from_raw(0), Some(PagePriority::Lowest));
+        assert_eq!(PagePriority::from_raw(1), Some(PagePriority::VeryLow));
+        assert_eq!(PagePriority::from_raw(5), Some(PagePriority::Normal));
+        assert_eq!(PagePriority::from_raw(6), None);
+        assert_eq!(PagePriority::Normal.as_raw(), 5);
+
+        // SignatureStatus & ThreadState & TcpConnectionState.
+        assert!(SignatureStatus::Verified.is_verified());
+        assert!(!SignatureStatus::Unsigned.is_verified());
+        assert_eq!(ThreadState::from_kthread_state(5), ThreadState::Waiting);
+        assert_eq!(ThreadState::from_kthread_state(99), ThreadState::Unknown);
+
+        assert_eq!(
+            TcpConnectionState::from_mib_state(5),
+            TcpConnectionState::Established
+        );
+        assert_eq!(TcpConnectionState::Established.as_str(), "ESTABLISHED");
+        assert!(TcpConnectionState::Established.can_disconnect());
+        assert!(!TcpConnectionState::Listen.can_disconnect());
+        assert!(!TcpConnectionState::Udp.can_disconnect());
+
+        let estab = ProcessSocketRecord {
+            protocol: SocketProtocol::Tcp,
+            local_addr: std::sync::Arc::from("127.0.0.1"),
+            local_port: 50000,
+            remote_addr: Some(std::sync::Arc::from("93.184.216.34")),
+            remote_port: Some(443),
+            state: std::sync::Arc::from("ESTABLISHED"),
+            pid: 42,
+        };
+        assert_eq!(estab.tcp_state(), TcpConnectionState::Established);
+        assert!(estab.can_disconnect());
+
+        let listener = ProcessSocketRecord {
+            protocol: SocketProtocol::Tcp,
+            local_addr: std::sync::Arc::from("0.0.0.0"),
+            local_port: 80,
+            remote_addr: None,
+            remote_port: None,
+            state: std::sync::Arc::from("LISTEN"),
+            pid: 42,
+        };
+        assert_eq!(listener.tcp_state(), TcpConnectionState::Listen);
+        assert!(!listener.can_disconnect());
+
+        // ProcessRule defaults & action check.
+        let mut rule = ProcessRule::default();
+        assert!(rule.enabled);
+        assert!(!rule.has_actions());
+        rule.io_priority = Some(IoPriority::Low);
+        assert!(rule.has_actions());
+
+        // SystemPerfSample interrupt/DPC fields remain Copy & Default.
+        let perf = SystemPerfSample::default();
+        assert_eq!(perf.cpu_interrupt_permille, 0);
+        assert_eq!(perf.cpu_dpc_permille, 0);
+        assert_eq!(perf.interrupts_per_sec, 0);
+        assert_eq!(perf.dpc_rate, 0);
     }
 
     #[test]
