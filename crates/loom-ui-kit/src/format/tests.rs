@@ -617,3 +617,40 @@ fn chunked_tenths_and_signed_delta_tables_cover_ranges_and_fallbacks() {
     assert_eq!(huge.value.as_ref(), "+250.0");
     assert_eq!(huge.unit, " MB");
 }
+
+#[test]
+fn system_informer_metric_and_badge_formatters() {
+    use loom_types::{ProcessProtectionLevel, ProcessProtectionSigner};
+
+    assert_eq!(format_rate_per_sec(0), "0 /s");
+    assert_eq!(format_rate_per_sec(999), "999 /s");
+    assert_eq!(format_rate_per_sec(1_250), "1.2 K/s");
+    assert_eq!(format_rate_per_sec(48_200), "48.2 K/s");
+    assert_eq!(format_rate_per_sec(1_500_000), "1.5 M/s");
+
+    assert_eq!(format_protection_badge(ProcessProtectionLevel::None), None);
+    assert_eq!(
+        format_protection_badge(ProcessProtectionLevel::ProtectedLight(
+            ProcessProtectionSigner::None
+        )),
+        Some("PPL".to_owned())
+    );
+    assert_eq!(
+        format_protection_badge(ProcessProtectionLevel::ProtectedLight(
+            ProcessProtectionSigner::WinTcb
+        )),
+        Some("PPL (WinTcb)".to_owned())
+    );
+    assert_eq!(
+        format_protection_badge(ProcessProtectionLevel::Protected(
+            ProcessProtectionSigner::Antimalware
+        )),
+        Some("PP (Antimalware)".to_owned())
+    );
+
+    assert_eq!(
+        format_hex_address(0x0000_7FF7_A1B2_0000),
+        "0x00007FF7A1B20000"
+    );
+    assert_eq!(format_handle_value(0x1A4), "0x1A4");
+}

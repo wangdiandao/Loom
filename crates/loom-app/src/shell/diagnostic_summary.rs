@@ -172,6 +172,10 @@ mod tests {
                     gpu_dedicated_bytes: 0,
                     parent_key: None,
                     leak_warning: None,
+                    lifecycle: Default::default(),
+                    protection: Default::default(),
+                    signature_status: Default::default(),
+                    signer_name: None,
                 }],
                 ..ProcessTableSlice::default()
             }),
@@ -205,6 +209,12 @@ mod tests {
                     exe_path: Some(Arc::from(r"C:\Users\alice.smith\secret_app.exe")),
                     command_line: Some(Arc::from("--password=do-not-leak")),
                     leak_warning: None,
+                    lifecycle: Default::default(),
+                    protection: Default::default(),
+                    io_priority: None,
+                    page_priority: None,
+                    signature_status: Default::default(),
+                    signer_name: None,
                 }],
                 ..DetailsTableSlice::default()
             }),

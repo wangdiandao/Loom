@@ -1,7 +1,7 @@
 //! Resource, sensor, duration, and adaptive chart scale formatters and quantization keys.
 
 use gpui_kit::SharedString;
-use loom_types::ResourceDisplayMode;
+use loom_types::{ProcessProtectionLevel, ProcessProtectionSigner, ResourceDisplayMode};
 
 use super::MetricDisplay;
 use super::tables::{
@@ -542,6 +542,53 @@ pub fn format_latency_us(us: u64) -> String {
     } else {
         format!("{:.2} s", us as f64 / 1_000_000.0)
     }
+}
+
+/// Formats an event rate per second (e.g. interrupts/sec or DPC/sec) concisely
+/// (`"0 /s"`, `"842 /s"`, `"12.4 K/s"`, `"1.2 M/s"`).
+pub fn format_rate_per_sec(rate: u64) -> String {
+    if rate < 1_000 {
+        format!("{rate} /s")
+    } else if rate < 1_000_000 {
+        format!("{:.1} K/s", rate as f64 / 1_000.0)
+    } else {
+        format!("{:.1} M/s", rate as f64 / 1_000_000.0)
+    }
+}
+
+/// Formats a compact badge label for a Windows protected process level
+/// (e.g. `"PPL (WinTcb)"`, `"PP (Antimalware)"`), or `None` when unprotected.
+pub fn format_protection_badge(level: ProcessProtectionLevel) -> Option<String> {
+    match level {
+        ProcessProtectionLevel::None => None,
+        ProcessProtectionLevel::ProtectedLight(signer) => {
+            if signer == ProcessProtectionSigner::None {
+                Some(String::from("PPL"))
+            } else {
+                Some(format!("PPL ({})", signer.as_str()))
+            }
+        }
+        ProcessProtectionLevel::Protected(signer) => {
+            if signer == ProcessProtectionSigner::None {
+                Some(String::from("PP"))
+            } else {
+                Some(format!("PP ({})", signer.as_str()))
+            }
+        }
+    }
+}
+
+/// Formats a 64-bit virtual address as an uppercase 16-digit hex string
+/// (`"0x00007FF7A1B20000"`).
+#[inline]
+pub fn format_hex_address(addr: u64) -> String {
+    format!("0x{addr:016X}")
+}
+
+/// Formats an OS handle value as an uppercase hexadecimal string (`"0x1A4"`).
+#[inline]
+pub fn format_handle_value(handle: usize) -> String {
+    format!("0x{handle:X}")
 }
 
 /// Computes a discrete, jitter-resistant Y-axis ceiling (in bytes per second) and

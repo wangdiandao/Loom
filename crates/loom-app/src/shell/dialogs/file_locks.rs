@@ -18,6 +18,7 @@ use gpui_kit::{
 };
 use loom_engine::{CommandEvent, CommandOutcome, CommandSuccess};
 use loom_types::{AppSnapshot, CapabilityFlags, FileLockHolder, ProcessKey, ProcessRowKind};
+use loom_ui_kit::format_handle_value;
 
 use crate::bootstrap;
 use crate::bridge::{UiCommands, UiStore};
@@ -87,6 +88,7 @@ struct FileLocksDialogView {
     browsing: bool,
     browse_task: Option<Task<()>>,
     query_task: Option<Task<()>>,
+    unlock_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -127,6 +129,7 @@ impl FileLocksDialogView {
             browsing: false,
             browse_task: None,
             query_task: None,
+            unlock_task: None,
             _subscriptions: vec![input_sub],
         }
     }
@@ -215,6 +218,126 @@ impl FileLocksDialogView {
             let _ = weak.update(cx, |this, cx| {
                 this.query_task = None;
                 this.state = next_state;
+                cx.notify();
+            });
+        }));
+    }
+
+    fn confirm_force_unlock(
+        &mut self,
+        pid: u32,
+        handle_value: usize,
+        process_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let handle_hex = format_handle_value(handle_value);
+        let msg = rust_i18n::t!(
+            "file_locks.force_unlock_confirm_message",
+            handle = handle_hex.as_str(),
+            name = process_name.as_str(),
+            pid = pid
+        )
+        .into_owned();
+        let weak = cx.entity().downgrade();
+
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let theme = cx.theme();
+            let fg = theme.foreground;
+            let danger = theme.danger;
+            let radius = theme.radius;
+            let body_msg = msg.clone();
+            let weak_confirm = weak.clone();
+
+            dialog
+                .w(px(460.))
+                .centered()
+                .title(i18n::tr("file_locks.force_unlock_confirm_title"))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_start()
+                        .gap_2p5()
+                        .p_3()
+                        .rounded(radius)
+                        .bg(danger.opacity(0.10))
+                        .border_1()
+                        .border_color(danger.opacity(0.35))
+                        .child(
+                            div().flex_shrink_0().mt_0p5().child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .small()
+                                    .text_color(danger),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_sm()
+                                .text_color(fg)
+                                .child(body_msg),
+                        ),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("file-locks-unlock-cancel")
+                                .outline()
+                                .label(i18n::tr("common.cancel"))
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("file-locks-unlock-confirm")
+                                .danger()
+                                .label(i18n::tr("file_locks.force_unlock_confirm_action"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = weak_confirm.update(cx, |view, cx| {
+                                        view.execute_force_unlock(pid, handle_value, window, cx);
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn execute_force_unlock(
+        &mut self,
+        pid: u32,
+        handle_value: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(rx) = UiCommands::force_close_handle_async(&self.store, pid, handle_value, cx)
+        else {
+            return;
+        };
+        let handle_hex = format_handle_value(handle_value);
+        self.unlock_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            let reply = cx
+                .background_executor()
+                .spawn(async move { rx.recv().ok() })
+                .await;
+
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.unlock_task = None;
+                if let Some(event) = reply
+                    && event.is_ok()
+                {
+                    let msg = rust_i18n::t!(
+                        "file_locks.force_unlock_success",
+                        handle = handle_hex.as_str(),
+                        pid = pid
+                    )
+                    .into_owned();
+                    window.push_notification(Notification::success(msg), cx);
+                    this.start_search(window, cx);
+                }
                 cx.notify();
             });
         }));
@@ -376,6 +499,9 @@ impl Render for FileLocksDialogView {
                 let store_for_explorer = self.store.clone();
                 let snapshot = self.store.read(cx).snapshot().clone();
                 let has_explorer = has_restartable_desktop_shell(holders, snapshot.capabilities);
+                let supports_force_close = snapshot
+                    .capabilities
+                    .contains(CapabilityFlags::FORCE_CLOSE_HANDLE);
 
                 Some(
                     v_flex()
@@ -458,6 +584,15 @@ impl Render for FileLocksDialogView {
                                             .into_owned();
                                     let service_name = holder.service_name.clone();
                                     let restartable = holder.restartable;
+                                    let unlock_handle = if supports_force_close
+                                        && holder.can_force_close
+                                    {
+                                        holder.handle_value
+                                    } else {
+                                        None
+                                    };
+                                    let holder_pid = holder.pid;
+                                    let unlock_name = display_name.clone();
 
                                     h_flex()
                                         .w_full()
@@ -498,6 +633,26 @@ impl Render for FileLocksDialogView {
                                                                 .font_family(mono_font.clone())
                                                                 .text_color(muted_fg)
                                                                 .child(pid_badge),
+                                                        )
+                                                        .when_some(
+                                                            holder.handle_value,
+                                                            |row, hv| {
+                                                                row.child(
+                                                                    div()
+                                                                        .px_1p5()
+                                                                        .py_0p5()
+                                                                        .rounded(radius)
+                                                                        .bg(muted_bg)
+                                                                        .text_xs()
+                                                                        .font_family(
+                                                                            mono_font.clone(),
+                                                                        )
+                                                                        .text_color(muted_fg)
+                                                                        .child(format_handle_value(
+                                                                            hv,
+                                                                        )),
+                                                                )
+                                                            },
                                                         ),
                                                 )
                                                 .when(
@@ -548,14 +703,45 @@ impl Render for FileLocksDialogView {
                                                 ),
                                         )
                                         .child(
-                                            Button::new(("file-locks-jump-details", stable_id))
-                                                .xsmall()
-                                                .outline()
-                                                .label(i18n::tr("file_locks.go_to_details"))
-                                                .on_click(move |_, window, cx| {
-                                                    window.close_dialog(cx);
-                                                    shell.jump_to_details(key, window, cx);
-                                                }),
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .when_some(unlock_handle, |actions, hv| {
+                                                    actions.child(
+                                                        Button::new((
+                                                            "file-locks-force-unlock",
+                                                            stable_id,
+                                                        ))
+                                                        .xsmall()
+                                                        .danger()
+                                                        .label(i18n::tr("file_locks.force_unlock"))
+                                                        .on_click(cx.listener(
+                                                            move |view, _, window, cx| {
+                                                                view.confirm_force_unlock(
+                                                                    holder_pid,
+                                                                    hv,
+                                                                    unlock_name.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new((
+                                                        "file-locks-jump-details",
+                                                        stable_id,
+                                                    ))
+                                                    .xsmall()
+                                                    .outline()
+                                                    .label(i18n::tr("file_locks.go_to_details"))
+                                                    .on_click(move |_, window, cx| {
+                                                        window.close_dialog(cx);
+                                                        shell.jump_to_details(key, window, cx);
+                                                    }),
+                                                ),
                                         )
                                 })),
                         )
@@ -691,6 +877,7 @@ mod tests {
             app_type: Arc::from("Explorer"),
             restartable: true,
             is_desktop_shell: true,
+            ..FileLockHolder::default()
         };
         assert!(has_restartable_desktop_shell(
             std::slice::from_ref(&shell_holder),
@@ -708,6 +895,7 @@ mod tests {
             app_type: Arc::from("MainWindow"),
             restartable: true,
             is_desktop_shell: false,
+            ..FileLockHolder::default()
         };
         assert!(!has_restartable_desktop_shell(
             &[notepad],
@@ -745,6 +933,10 @@ mod tests {
                     gpu_dedicated_bytes: 0,
                     parent_key: None,
                     leak_warning: None,
+                    lifecycle: Default::default(),
+                    protection: Default::default(),
+                    signature_status: Default::default(),
+                    signer_name: None,
                 }],
                 ..ProcessTableSlice::default()
             }),
@@ -805,6 +997,8 @@ mod tests {
                         app_type: Arc::from("Explorer"),
                         restartable: true,
                         is_desktop_shell: true,
+                        handle_value: Some(0x1A4),
+                        can_force_close: true,
                     }]),
                     cx,
                 );
