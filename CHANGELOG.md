@@ -4,6 +4,19 @@ See [versioning and releases](docs/release.md) for the versioning policy and rel
 
 ## Unreleased
 
+### Added
+
+- **Process security & protection visibility**: Added `ProcessProtectionInformation` (class `61`) detection to display Protected Process Light (`PPL`) badges and suppress futile UAC elevation prompts on kernel-protected processes, plus local offline Authenticode signature verification (`WinVerifyTrust` / `CryptCATAdmin*` with mandatory `WTD_CACHE_ONLY_URL_RETRIEVAL`, cached in the slow-lane executable asset cache) to distinguish verified signers from unverified PE `CompanyName`.
+- **Interactive Find Window picker & process lifecycle highlights**: Added a **Find Window** crosshair picker (`WindowFromPoint` + `GetWindowThreadProcessId`) to locate and focus any visible desktop window's owning process, and an optional **Highlight new and terminated processes** toggle (brief green highlight for newly spawned processes and brief red ghost retention for exited processes).
+- **Expanded process controls & persistent policy rules**: Added graceful asynchronous **Close window** (`PostMessageW(WM_CLOSE)`), **Restart process**, **I/O priority** (`ProcessIoPriority`) and **Page priority** (`ProcessPagePriority`) controls, local Windows CNG **Copy SHA-256** executable hashing with user-triggered external browser lookup links (VirusTotal / web search, zero background uploads), and persistent per-executable **Process Rules** (remembering CPU/I/O/Page priority, CPU affinity, EcoQoS, and user notes in `settings.toml` and auto-applying on launch).
+- **On-demand 4-tab Process Inspector**: Added a lightweight, RAII `MonitorLease`-gated **Process Inspector** covering **General & Security**, **Threads** (with per-thread suspend/resume), **Network** (full-state TCP/UDP connection listing and single-connection TCP disconnect via `SetTcpEntry`), and **Modules & Open Files** (loaded DLLs and open file handles).
+- **File lock Force Unlock Handle**: Added high-risk confirmation-gated **Force Unlock Handle** (`DuplicateHandle(..., DUPLICATE_CLOSE_SOURCE)`) to **Find file locks** and the Process Inspector, alongside an expanded blocking named-pipe `GrantedAccess` filter list for safer elevated handle scanning.
+- **CPU Interrupts/DPC telemetry, manual Memory List Purge & optional Tray Mini-Graph**: Added live CPU **Interrupts & DPC** time metrics to **Performance -> CPU**, strictly manual confirmation-gated **Memory List Purge** (Standby List / Modified Page List / Empty Working Sets via `NtSetSystemInformation(SystemMemoryListInformation)`) to **Performance -> Memory**, and an optional CPU-only `16×16`/`32×32` `HICON` **Tray Mini-Graph** dynamic icon (default `Off`, zero GPU overhead when tray background performance sampling is enabled).
+
+### Improved
+
+- Added handle-free image path fallback via `NtQuerySystemInformation(SystemProcessIdInformation)` (class `88`) with cached NT volume-to-DOS drive mapping so protected and elevated processes retain accurate paths and icons without `OpenProcess`, and upgraded elevated fast-lane sweeps to `SystemFullProcessInformation` (class `148`) with automatic fallback to `SystemProcessInformation` (class `5`).
+
 ### Fixed
 
 - Changed Hold-`Ctrl` from pausing all background sampling to freezing table row order across live tables (`Processes`, `Details`, `Users`, and `App History`) so real-time metrics and Performance charts continue refreshing normally while row ordering stays locked.
