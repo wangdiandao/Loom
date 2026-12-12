@@ -24,7 +24,8 @@ pub use control::{
 };
 pub use history::{HistoryRing, HistoryRingIter, ThroughputRing, ThroughputRingIter};
 pub use inspector::{
-    ProcessInspectorSnapshot, ProcessModuleInfo, ProcessSecurityInfo, ProcessThreadInfo,
+    InspectorSectionState, ProcessInspectorSlice, ProcessInspectorSnapshot, ProcessModuleInfo,
+    ProcessSecurityInfo, ProcessThreadInfo,
 };
 pub use performance::{
     CpuCoreKind, CpuStaticInfo, DiskDeviceSample, DiskDeviceSlice, DiskMediaType, GpuAdapterSample,
