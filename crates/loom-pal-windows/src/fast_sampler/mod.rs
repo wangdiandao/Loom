@@ -15,7 +15,7 @@ mod windows_enum;
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::mem::{size_of, zeroed};
+use std::mem::{align_of, offset_of, size_of, zeroed};
 use std::ptr;
 
 use loom_pal_api::{
@@ -44,7 +44,7 @@ use windows_sys::Win32::System::Threading::{
     ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
 };
 use windows_sys::Win32::System::WindowsProgramming::{
-    SYSTEM_PROCESS_INFORMATION, SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION, SYSTEM_THREAD_INFORMATION,
+    SYSTEM_PROCESS_INFORMATION, SYSTEM_THREAD_INFORMATION,
 };
 
 use crate::etw_net::EtwProcessIoCollector;
@@ -54,12 +54,17 @@ use crate::perf::cpu::{populate_memory_list_composition, sample_cpu_frequencies}
 use crate::perf::gpu::GpuPerfSampler;
 use crate::perf::net::NetworkPerfSampler;
 
-use self::cpu_cycles::{CpuCycleAccountant, query_processor_group_counts, sample_cpu_counters};
+use self::cpu_cycles::{
+    CpuCycleAccountant, NtSystemInterruptInformation, NtSystemProcessorPerformanceInformation,
+    query_processor_group_counts, sample_cpu_counters,
+};
 use self::windows_enum::{
     MAX_WINDOW_TITLE_CHARS, WindowSummary, collect_visible_windows, push_utf16_into_scratch,
     slice_str,
 };
 
+/// NT `SYSTEM_INFORMATION_CLASS::SystemFullProcessInformation` (`148`, Windows 10+).
+const SYSTEM_FULL_PROCESS_INFORMATION_CLASS: i32 = 148;
 /// Initial size of the reusable `SystemProcessInformation` buffer (512 KiB).
 const INITIAL_PROC_BUF_BYTES: usize = 512 * 1024;
 /// Maximum number of retry attempts when growing the kernel buffer on `STATUS_INFO_LENGTH_MISMATCH`.
@@ -137,6 +142,79 @@ const _: () = {
     );
 };
 
+/// NT `SYSTEM_EXTENDED_THREAD_INFORMATION` emitted per thread by
+/// `SystemExtendedProcessInformation (57)` and `SystemFullProcessInformation (148)`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // Full NT ABI layout preserved for stride and alignment assertions.
+pub(super) struct NtSystemExtendedThreadInformation {
+    pub(super) thread_info: SYSTEM_THREAD_INFORMATION,
+    pub(super) stack_base: *mut c_void,
+    pub(super) stack_limit: *mut c_void,
+    pub(super) win32_start_address: *mut c_void,
+    pub(super) teb_base: *mut c_void,
+    pub(super) reserved2: usize,
+    pub(super) reserved3: usize,
+    pub(super) reserved4: usize,
+}
+
+/// NT `PROCESS_DISK_COUNTERS` embedded at the start of `SYSTEM_PROCESS_INFORMATION_EXTENSION`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+#[allow(dead_code)] // Full NT ABI layout preserved for extension field offset accuracy.
+pub(super) struct NtProcessDiskCounters {
+    pub(super) bytes_read: u64,
+    pub(super) bytes_written: u64,
+    pub(super) read_operation_count: u64,
+    pub(super) write_operation_count: u64,
+    pub(super) flush_operation_count: u64,
+}
+
+/// Stable Windows 10/11 prefix of `SYSTEM_PROCESS_INFORMATION_EXTENSION` placed immediately
+/// after the `NtSystemExtendedThreadInformation` array in `SystemFullProcessInformation (148)`.
+///
+/// Maps only the version-invariant prefix preceding `PROCESS_ENERGY_VALUES` so parsing stays
+/// ABI-safe across Windows 10 and Windows 11 builds.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+#[allow(dead_code)] // Leading NT ABI fields preserved for `flags` and `user_sid_offset` offsets.
+pub(super) struct NtSystemProcessInformationExtensionPrefix {
+    pub(super) disk_counters: NtProcessDiskCounters,
+    pub(super) context_switches: u64,
+    /// Bit 0: `HasStrongId`; bits 1..=4: `SYSTEM_PROCESS_CLASSIFICATION`;
+    /// bit 5: `BackgroundActivityModerated`.
+    pub(super) flags: u32,
+    pub(super) user_sid_offset: u32,
+}
+
+const _: () = {
+    assert!(offset_of!(NtSystemExtendedThreadInformation, thread_info) == 0);
+    assert!(
+        size_of::<NtSystemExtendedThreadInformation>()
+            == size_of::<SYSTEM_THREAD_INFORMATION>() + 7 * size_of::<usize>(),
+        "NtSystemExtendedThreadInformation size must match NT ABI"
+    );
+    assert!(size_of::<NtProcessDiskCounters>() == 40);
+    assert!(size_of::<NtSystemProcessInformationExtensionPrefix>() == 56);
+    assert!(offset_of!(NtSystemProcessInformationExtensionPrefix, disk_counters) == 0);
+    assert!(offset_of!(NtSystemProcessInformationExtensionPrefix, context_switches) == 40);
+    assert!(offset_of!(NtSystemProcessInformationExtensionPrefix, flags) == 48);
+    assert!(offset_of!(NtSystemProcessInformationExtensionPrefix, user_sid_offset) == 52);
+};
+
+/// Bitfield extraction for `SYSTEM_PROCESS_INFORMATION_EXTENSION::Classification` (`bits 1..=4`).
+#[inline]
+const fn extension_classification(flags: u32) -> u32 {
+    (flags >> 1) & 0x0F
+}
+
+/// Returns `true` when `classification` identifies a kernel-managed system process
+/// (`System=1`, `SecureSystem=2`, `MemCompression=3`, `Registry=4`).
+#[inline]
+const fn is_kernel_process_classification(classification: u32) -> bool {
+    matches!(classification, 1..=4)
+}
+
 /// Boosts the current Loom process priority to `HIGH_PRIORITY_CLASS` early during startup
 /// so sampling and UI responsiveness survive 100% host CPU contention.
 pub fn boost_self_priority() {
@@ -199,10 +277,15 @@ pub fn trim_self_working_set() {
 /// Owns pre-allocated, 8-byte aligned buffers reused across every tick to achieve
 /// sub-millisecond scans with zero steady-state heap allocations.
 pub struct WindowsFastSampler {
-    /// 8-byte aligned backing storage for `NtQuerySystemInformation(SystemProcessInformation)`.
+    /// 8-byte aligned backing storage for `NtQuerySystemInformation(SystemFullProcessInformation / SystemProcessInformation)`.
     raw_proc_buf: Vec<u64>,
+    /// Whether elevated `SystemFullProcessInformation (148)` is active; flips permanently to
+    /// `false` on any OS error or layout mismatch so class `5` is used for the rest of the session.
+    use_full_process_info: bool,
     /// Reusable buffer for `NtQuerySystemInformation(SystemProcessorPerformanceInformation)`.
-    raw_cpu_buf: Vec<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>,
+    raw_cpu_buf: Vec<NtSystemProcessorPerformanceInformation>,
+    /// Reusable buffer for `NtQuerySystemInformation(SystemInterruptInformation = 23)`.
+    raw_interrupt_buf: Vec<NtSystemInterruptInformation>,
     /// Reusable buffer for `NtQuerySystemInformationEx(SystemProcessorIdleCycleTimeInformation)`.
     raw_idle_cycles_buf: Vec<u64>,
     /// Active logical processor counts per Windows processor group (`0..N`).
@@ -276,9 +359,12 @@ impl WindowsFastSampler {
         let cpu_cap = (logical_cpu_count as usize).max(1);
         let group_counts = query_processor_group_counts(logical_cpu_count);
         let group_len = group_counts.len();
+        let use_full_process_info = WindowsSystemOperator::new().is_elevated();
         Self {
             raw_proc_buf: vec![0u64; INITIAL_PROC_BUF_BYTES / size_of::<u64>()],
-            raw_cpu_buf: vec![SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION::default(); cpu_cap],
+            use_full_process_info,
+            raw_cpu_buf: vec![NtSystemProcessorPerformanceInformation::default(); cpu_cap],
+            raw_interrupt_buf: vec![NtSystemInterruptInformation::default(); cpu_cap],
             raw_idle_cycles_buf: vec![0u64; cpu_cap],
             group_counts,
             proc_cpu_accountant: CpuCycleAccountant::with_capacity(cpu_cap, group_len),
@@ -326,9 +412,36 @@ impl WindowsFastSampler {
         }
     }
 
-    /// Queries `SystemProcessInformation` into `self.raw_proc_buf`, growing the buffer
-    /// only when needed, and returns the exact byte length written by the kernel.
-    fn query_raw_processes(&mut self) -> Result<usize, PalError> {
+    /// Queries `SystemFullProcessInformation (148)` when enabled and elevated, permanently
+    /// falling back to `SystemProcessInformation (5)` for the remainder of the session on any
+    /// non-buffer-size failure. Returns `(used_bytes, is_full_info)`.
+    fn query_raw_processes(&mut self) -> Result<(usize, bool), PalError> {
+        if self.use_full_process_info {
+            match self.query_process_info_class(SYSTEM_FULL_PROCESS_INFORMATION_CLASS) {
+                Ok(used) => return Ok((used, true)),
+                Err(status) => {
+                    tracing::debug!(
+                        ntstatus = format_args!("0x{:08X}", status as u32),
+                        "SystemFullProcessInformation (148) unavailable; permanently falling back to class 5"
+                    );
+                    self.use_full_process_info = false;
+                }
+            }
+        }
+        self.query_process_info_class(SystemProcessInformation)
+            .map(|used| (used, false))
+            .map_err(|status| PalError::OsError {
+                code: status,
+                message: format!(
+                    "NtQuerySystemInformation(SystemProcessInformation) failed: 0x{:08X}",
+                    status as u32
+                ),
+            })
+    }
+
+    /// Queries a single process-enumeration `SYSTEM_INFORMATION_CLASS` into `self.raw_proc_buf`,
+    /// growing the buffer only on `STATUS_INFO_LENGTH_MISMATCH`.
+    fn query_process_info_class(&mut self, info_class: i32) -> Result<usize, i32> {
         for _ in 0..MAX_QUERY_RETRIES {
             let buf_bytes = self.raw_proc_buf.len() * size_of::<u64>();
             let mut return_len: u32 = 0;
@@ -336,7 +449,7 @@ impl WindowsFastSampler {
             // SAFETY: `self.raw_proc_buf` is 8-byte aligned and writable for `buf_bytes`.
             let status = unsafe {
                 NtQuerySystemInformation(
-                    SystemProcessInformation,
+                    info_class,
                     self.raw_proc_buf.as_mut_ptr().cast::<c_void>(),
                     buf_bytes as u32,
                     &mut return_len,
@@ -361,22 +474,270 @@ impl WindowsFastSampler {
                 continue;
             }
 
-            return Err(PalError::OsError {
-                code: status,
-                message: format!(
-                    "NtQuerySystemInformation(SystemProcessInformation) failed: 0x{:08X}",
-                    status as u32
-                ),
-            });
+            return Err(status);
         }
 
-        Err(PalError::OsError {
-            code: STATUS_INFO_LENGTH_MISMATCH,
-            message:
-                "NtQuerySystemInformation(SystemProcessInformation) exceeded buffer growth retries"
-                    .into(),
-        })
+        Err(STATUS_INFO_LENGTH_MISMATCH)
     }
+}
+
+/// Summary totals produced while parsing a raw `SystemProcessInformation` /
+/// `SystemFullProcessInformation` kernel buffer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ParsedProcessTotals {
+    pub(super) total_processes: u32,
+    pub(super) total_threads: u32,
+    pub(super) total_handles: u32,
+}
+
+/// Parses a raw `SystemProcessInformation (5)` or `SystemFullProcessInformation (148)` byte slice
+/// directly into `scratch` with zero intermediate heap allocations.
+///
+/// Returns `Err(())` if `is_full_info` is `true` and any entry fails layout validation so the
+/// caller can permanently fall back to class `5`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn parse_raw_process_buffer(
+    buf: &[u8],
+    is_full_info: bool,
+    window_map: &HashMap<u32, WindowSummary>,
+    window_titles: &str,
+    etw_net_totals: Option<&HashMap<u32, (u64, u64)>>,
+    etw_disk_totals: Option<&HashMap<u32, (u64, u64)>>,
+    mut tid_to_pid_out: Option<&mut HashMap<u32, u32>>,
+    scratch: &mut ProcessSampleScratch<()>,
+) -> Result<ParsedProcessTotals, ()> {
+    let used_bytes = buf.len();
+    let base_ptr = buf.as_ptr();
+    let base_addr = base_ptr as usize;
+    let end_addr = base_addr.saturating_add(used_bytes);
+    let proc_hdr_size = size_of::<NtSystemProcessInformation>();
+    let thread_stride = if is_full_info {
+        size_of::<NtSystemExtendedThreadInformation>()
+    } else {
+        size_of::<SYSTEM_THREAD_INFORMATION>()
+    };
+    let ext_size = size_of::<NtSystemProcessInformationExtensionPrefix>();
+    let ext_align = align_of::<NtSystemProcessInformationExtensionPrefix>();
+
+    let mut offset: usize = 0;
+    let mut totals = ParsedProcessTotals::default();
+
+    while offset.saturating_add(proc_hdr_size) <= used_bytes {
+        // SAFETY: `offset + proc_hdr_size <= used_bytes` and `buf` is valid for `used_bytes`.
+        let entry = unsafe {
+            ptr::read_unaligned(base_ptr.add(offset).cast::<NtSystemProcessInformation>())
+        };
+
+        let entry_end = if entry.next_entry_offset == 0 {
+            used_bytes
+        } else {
+            let next = offset.saturating_add(entry.next_entry_offset as usize);
+            if next <= offset || next > used_bytes {
+                if is_full_info {
+                    return Err(());
+                }
+                used_bytes
+            } else {
+                next
+            }
+        };
+
+        let threads_offset = offset.saturating_add(proc_hdr_size);
+        let threads_bytes = (entry.number_of_threads as usize).saturating_mul(thread_stride);
+        let threads_end = threads_offset.saturating_add(threads_bytes);
+
+        let ext_prefix = if is_full_info {
+            if threads_end > entry_end {
+                return Err(());
+            }
+            // Align to `NtSystemProcessInformationExtensionPrefix` (8 bytes; already aligned on x64).
+            let Some(ext_offset) = threads_end.checked_next_multiple_of(ext_align) else {
+                return Err(());
+            };
+            if ext_offset.saturating_add(ext_size) > entry_end {
+                return Err(());
+            }
+            // SAFETY: `ext_offset + ext_size <= entry_end <= used_bytes`.
+            let ext = unsafe {
+                ptr::read_unaligned(
+                    base_ptr
+                        .add(ext_offset)
+                        .cast::<NtSystemProcessInformationExtensionPrefix>(),
+                )
+            };
+            if ext.user_sid_offset != 0
+                && ext_offset.saturating_add(ext.user_sid_offset as usize) >= entry_end
+            {
+                return Err(());
+            }
+            Some(ext)
+        } else {
+            None
+        };
+
+        let pid = entry.unique_process_id as usize as u32;
+        let parent_pid = entry.inherited_from_unique_process_id as usize as u32;
+        let create_time_100ns = entry.create_time.max(0) as u64;
+
+        let mut status = ProcessStatusFlags::empty();
+        if pid == 0 {
+            status |= ProcessStatusFlags::SYSTEM_IDLE
+                | ProcessStatusFlags::KERNEL
+                | ProcessStatusFlags::PROTECTED
+                | ProcessStatusFlags::CRITICAL;
+        } else if pid == 4 {
+            status |= ProcessStatusFlags::KERNEL
+                | ProcessStatusFlags::PROTECTED
+                | ProcessStatusFlags::CRITICAL;
+        }
+
+        let kernel_classified = ext_prefix
+            .map(|ext| is_kernel_process_classification(extension_classification(ext.flags)))
+            .unwrap_or(false);
+        if kernel_classified {
+            status |= ProcessStatusFlags::KERNEL;
+        }
+
+        // Push UTF-16 image name directly into `scratch.string_buf` without intermediate allocation.
+        let (name_offset, name_len) = if pid == 0 {
+            scratch.push_str("System Idle Process")
+        } else if entry.image_name.Length > 0 && !entry.image_name.Buffer.is_null() {
+            let name_ptr = entry.image_name.Buffer as usize;
+            let byte_len = usize::from(entry.image_name.Length);
+            if name_ptr >= base_addr && name_ptr.saturating_add(byte_len) <= end_addr {
+                let code_units = byte_len / size_of::<u16>();
+                // SAFETY: Verified `name_ptr..name_ptr + byte_len` lies strictly inside `buf`.
+                let wide_slice =
+                    unsafe { std::slice::from_raw_parts(entry.image_name.Buffer, code_units) };
+                push_utf16_into_scratch(scratch, wide_slice)
+            } else {
+                (0, 0)
+            }
+        } else if pid == 4 {
+            scratch.push_str("System")
+        } else {
+            (0, 0)
+        };
+
+        // Detect SUSPENDED state (and refresh TID->PID map when ETW Disk is active) from the
+        // inline thread array (`SYSTEM_THREAD_INFORMATION` for class 5, or the leading
+        // `thread_info` field of `NtSystemExtendedThreadInformation` for class 148).
+        if pid != 0 && entry.number_of_threads > 0 && threads_end <= entry_end {
+            let mut all_suspended = true;
+            let need_tids = tid_to_pid_out.is_some();
+            for i in 0..(entry.number_of_threads as usize) {
+                let t_off = threads_offset + i * thread_stride;
+                // SAFETY: `t_off + size_of::<SYSTEM_THREAD_INFORMATION>() <= threads_end <= entry_end <= used_bytes`
+                // and `NtSystemExtendedThreadInformation` begins at offset 0 with `SYSTEM_THREAD_INFORMATION`.
+                let thread = unsafe {
+                    ptr::read_unaligned(base_ptr.add(t_off).cast::<SYSTEM_THREAD_INFORMATION>())
+                };
+                if let Some(tid_map) = tid_to_pid_out.as_deref_mut() {
+                    let tid = thread.ClientId.UniqueThread as usize as u32;
+                    if tid != 0 {
+                        tid_map.insert(tid, pid);
+                    }
+                }
+                if all_suspended && !is_thread_suspended(thread.ThreadState, thread.WaitReason) {
+                    all_suspended = false;
+                    if !need_tids {
+                        break;
+                    }
+                }
+            }
+            if all_suspended {
+                status |= ProcessStatusFlags::SUSPENDED;
+            }
+        }
+
+        // Stamp platform-specific semantic status flags (critical compositor, restartable
+        // desktop shell, and interactive shell exemptions) so upper layers never hardcode
+        // Windows image names.
+        status |= windows_image_status_flags(scratch.str_slice(name_offset, name_len));
+
+        // Classify process and copy primary window title if present (single hash lookup).
+        let (category, window_title_offset, window_title_len) = if pid != 0
+            && pid != 4
+            && let Some(&win) = window_map.get(&pid)
+        {
+            if win.is_hung {
+                status |= ProcessStatusFlags::NOT_RESPONDING;
+            }
+            let title = slice_str(window_titles, win.title_offset, win.title_len);
+            let (t_off, t_len) = scratch.push_str(title);
+            (ProcessCategory::App, t_off, t_len)
+        } else {
+            let image_name = scratch.str_slice(name_offset, name_len);
+            let cat = if kernel_classified
+                || is_windows_system_process(pid, entry.session_id, image_name)
+            {
+                ProcessCategory::System
+            } else {
+                ProcessCategory::Background
+            };
+            (cat, 0, 0)
+        };
+
+        let (disk_read_bytes, disk_write_bytes) = if let Some(etw_disk) = etw_disk_totals {
+            etw_disk.get(&pid).copied().unwrap_or((0, 0))
+        } else {
+            (
+                entry.read_transfer_count.max(0) as u64,
+                entry.write_transfer_count.max(0) as u64,
+            )
+        };
+
+        let (net_recv_bytes, net_sent_bytes) = if let Some(etw_net) = etw_net_totals {
+            etw_net.get(&pid).copied().unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+
+        let sample = ProcessHotSample {
+            key: ProcessKey::new(pid, create_time_100ns),
+            parent_pid,
+            session_id: entry.session_id,
+            thread_count: entry.number_of_threads,
+            handle_count: entry.handle_count,
+            kernel_time_100ns: entry.kernel_time.max(0) as u64,
+            user_time_100ns: entry.user_time.max(0) as u64,
+            private_working_set_bytes: entry.working_set_private_size.max(0) as u64,
+            working_set_bytes: entry.working_set_size as u64,
+            commit_bytes: entry.private_page_count as u64,
+            disk_read_bytes,
+            disk_write_bytes,
+            net_recv_bytes,
+            net_sent_bytes,
+            gpu_dedicated_bytes: 0,
+            gpu_shared_bytes: 0,
+            gpu_util_permille: 0,
+            priority: map_base_priority(entry.base_priority),
+            category,
+            status,
+            name_offset,
+            name_len,
+            window_title_offset,
+            window_title_len,
+            ext: (),
+        };
+
+        scratch.samples.push(sample);
+
+        totals.total_processes = totals.total_processes.saturating_add(1);
+        totals.total_threads = totals.total_threads.saturating_add(entry.number_of_threads);
+        totals.total_handles = totals.total_handles.saturating_add(entry.handle_count);
+
+        if entry.next_entry_offset == 0 {
+            break;
+        }
+        let next = offset.saturating_add(entry.next_entry_offset as usize);
+        if next <= offset {
+            break;
+        }
+        offset = next;
+    }
+
+    Ok(totals)
 }
 
 impl FastSystemSampler for WindowsFastSampler {
@@ -388,7 +749,7 @@ impl FastSystemSampler for WindowsFastSampler {
     ) -> Result<Timestamp100Ns, PalError> {
         scratch.clear();
 
-        let used_bytes = self.query_raw_processes()?;
+        let (mut used_bytes, mut is_full_info) = self.query_raw_processes()?;
         let timestamp = current_filetime_100ns();
 
         // Collect non-blocking top-level window classification & hung status.
@@ -411,194 +772,38 @@ impl FastSystemSampler for WindowsFastSampler {
             self.tid_to_pid_scratch.clear();
         }
 
-        let base_ptr = self.raw_proc_buf.as_ptr().cast::<u8>();
-        let base_addr = base_ptr as usize;
-        let end_addr = base_addr.saturating_add(used_bytes);
-        let proc_hdr_size = size_of::<NtSystemProcessInformation>();
-        let thread_size = size_of::<SYSTEM_THREAD_INFORMATION>();
-
-        let mut offset: usize = 0;
-        let mut total_processes: u32 = 0;
-        let mut total_threads: u32 = 0;
-        let mut total_handles: u32 = 0;
-
-        while offset.saturating_add(proc_hdr_size) <= used_bytes {
-            // SAFETY: `offset + proc_hdr_size <= used_bytes` and buffer is valid for `used_bytes`.
-            let entry = unsafe {
-                ptr::read_unaligned(base_ptr.add(offset).cast::<NtSystemProcessInformation>())
+        let totals = loop {
+            // SAFETY: `self.raw_proc_buf` is valid for `used_bytes <= raw_proc_buf.len() * 8`.
+            let raw_bytes = unsafe {
+                std::slice::from_raw_parts(self.raw_proc_buf.as_ptr().cast::<u8>(), used_bytes)
             };
-
-            let entry_end = if entry.next_entry_offset == 0 {
-                used_bytes
-            } else {
-                offset
-                    .saturating_add(entry.next_entry_offset as usize)
-                    .min(used_bytes)
-            };
-
-            let pid = entry.unique_process_id as usize as u32;
-            let parent_pid = entry.inherited_from_unique_process_id as usize as u32;
-            let create_time_100ns = entry.create_time.max(0) as u64;
-
-            let mut status = ProcessStatusFlags::empty();
-            if pid == 0 {
-                status |= ProcessStatusFlags::SYSTEM_IDLE
-                    | ProcessStatusFlags::KERNEL
-                    | ProcessStatusFlags::PROTECTED
-                    | ProcessStatusFlags::CRITICAL;
-            } else if pid == 4 {
-                status |= ProcessStatusFlags::KERNEL
-                    | ProcessStatusFlags::PROTECTED
-                    | ProcessStatusFlags::CRITICAL;
-            }
-
-            // Push UTF-16 image name directly into `scratch.string_buf` without intermediate allocation.
-            let (name_offset, name_len) = if pid == 0 {
-                scratch.push_str("System Idle Process")
-            } else if entry.image_name.Length > 0 && !entry.image_name.Buffer.is_null() {
-                let name_ptr = entry.image_name.Buffer as usize;
-                let byte_len = usize::from(entry.image_name.Length);
-                if name_ptr >= base_addr && name_ptr.saturating_add(byte_len) <= end_addr {
-                    let code_units = byte_len / size_of::<u16>();
-                    // SAFETY: Verified `name_ptr..name_ptr + byte_len` lies strictly inside `raw_proc_buf`.
-                    let wide_slice =
-                        unsafe { std::slice::from_raw_parts(entry.image_name.Buffer, code_units) };
-                    push_utf16_into_scratch(scratch, wide_slice)
-                } else {
-                    (0, 0)
-                }
-            } else if pid == 4 {
-                scratch.push_str("System")
-            } else {
-                (0, 0)
-            };
-
-            // Detect SUSPENDED state (and refresh TID->PID map when ETW Disk is active) from the
-            // inline `SYSTEM_THREAD_INFORMATION` array.
-            if pid != 0 && entry.number_of_threads > 0 {
-                let threads_offset = offset.saturating_add(proc_hdr_size);
-                let threads_bytes = (entry.number_of_threads as usize).saturating_mul(thread_size);
-                if threads_offset.saturating_add(threads_bytes) <= entry_end {
-                    let mut all_suspended = true;
-                    for i in 0..(entry.number_of_threads as usize) {
-                        let t_off = threads_offset + i * thread_size;
-                        // SAFETY: Bounds verified above (`threads_offset + threads_bytes <= entry_end <= used_bytes`).
-                        let thread = unsafe {
-                            ptr::read_unaligned(
-                                base_ptr.add(t_off).cast::<SYSTEM_THREAD_INFORMATION>(),
-                            )
-                        };
-                        if has_etw_disk {
-                            let tid = thread.ClientId.UniqueThread as usize as u32;
-                            if tid != 0 {
-                                self.tid_to_pid_scratch.insert(tid, pid);
-                            }
-                        }
-                        if all_suspended
-                            && !is_thread_suspended(thread.ThreadState, thread.WaitReason)
-                        {
-                            all_suspended = false;
-                            if !has_etw_disk {
-                                break;
-                            }
-                        }
+            match parse_raw_process_buffer(
+                raw_bytes,
+                is_full_info,
+                &self.window_map,
+                &self.window_titles,
+                has_etw_net.then_some(&self.etw_net_totals_scratch),
+                has_etw_disk.then_some(&self.etw_disk_totals_scratch),
+                has_etw_disk.then_some(&mut self.tid_to_pid_scratch),
+                scratch,
+            ) {
+                Ok(parsed) => break parsed,
+                Err(()) if is_full_info => {
+                    tracing::debug!(
+                        "SystemFullProcessInformation (148) layout mismatch; permanently falling back to class 5"
+                    );
+                    self.use_full_process_info = false;
+                    scratch.clear();
+                    if has_etw_disk {
+                        self.tid_to_pid_scratch.clear();
                     }
-                    if all_suspended {
-                        status |= ProcessStatusFlags::SUSPENDED;
-                    }
+                    let (fallback_bytes, fallback_full) = self.query_raw_processes()?;
+                    used_bytes = fallback_bytes;
+                    is_full_info = fallback_full;
                 }
+                Err(()) => break ParsedProcessTotals::default(),
             }
-
-            // Stamp platform-specific semantic status flags (critical compositor, restartable
-            // desktop shell, and interactive shell exemptions) so upper layers never hardcode
-            // Windows image names.
-            status |= windows_image_status_flags(scratch.str_slice(name_offset, name_len));
-
-            // Classify process and copy primary window title if present (single hash lookup).
-            let (category, window_title_offset, window_title_len) = if pid != 0
-                && pid != 4
-                && let Some(&win) = self.window_map.get(&pid)
-            {
-                if win.is_hung {
-                    status |= ProcessStatusFlags::NOT_RESPONDING;
-                }
-                let title = slice_str(&self.window_titles, win.title_offset, win.title_len);
-                let (t_off, t_len) = scratch.push_str(title);
-                (ProcessCategory::App, t_off, t_len)
-            } else {
-                let image_name = scratch.str_slice(name_offset, name_len);
-                let cat = if is_windows_system_process(pid, entry.session_id, image_name) {
-                    ProcessCategory::System
-                } else {
-                    ProcessCategory::Background
-                };
-                (cat, 0, 0)
-            };
-
-            let (disk_read_bytes, disk_write_bytes) = if has_etw_disk {
-                self.etw_disk_totals_scratch
-                    .get(&pid)
-                    .copied()
-                    .unwrap_or((0, 0))
-            } else {
-                (
-                    entry.read_transfer_count.max(0) as u64,
-                    entry.write_transfer_count.max(0) as u64,
-                )
-            };
-
-            let (net_recv_bytes, net_sent_bytes) = if has_etw_net {
-                self.etw_net_totals_scratch
-                    .get(&pid)
-                    .copied()
-                    .unwrap_or((0, 0))
-            } else {
-                (0, 0)
-            };
-
-            let sample = ProcessHotSample {
-                key: ProcessKey::new(pid, create_time_100ns),
-                parent_pid,
-                session_id: entry.session_id,
-                thread_count: entry.number_of_threads,
-                handle_count: entry.handle_count,
-                kernel_time_100ns: entry.kernel_time.max(0) as u64,
-                user_time_100ns: entry.user_time.max(0) as u64,
-                private_working_set_bytes: entry.working_set_private_size.max(0) as u64,
-                working_set_bytes: entry.working_set_size as u64,
-                commit_bytes: entry.private_page_count as u64,
-                disk_read_bytes,
-                disk_write_bytes,
-                net_recv_bytes,
-                net_sent_bytes,
-                gpu_dedicated_bytes: 0,
-                gpu_shared_bytes: 0,
-                gpu_util_permille: 0,
-                priority: map_base_priority(entry.base_priority),
-                category,
-                status,
-                name_offset,
-                name_len,
-                window_title_offset,
-                window_title_len,
-                ext: (),
-            };
-
-            scratch.samples.push(sample);
-
-            total_processes = total_processes.saturating_add(1);
-            total_threads = total_threads.saturating_add(entry.number_of_threads);
-            total_handles = total_handles.saturating_add(entry.handle_count);
-
-            if entry.next_entry_offset == 0 {
-                break;
-            }
-            let next = offset.saturating_add(entry.next_entry_offset as usize);
-            if next <= offset {
-                break;
-            }
-            offset = next;
-        }
+        };
 
         if has_etw_disk {
             self.etw_io.sync_tid_to_pid(&self.tid_to_pid_scratch);
@@ -614,8 +819,9 @@ impl FastSystemSampler for WindowsFastSampler {
         }
 
         // Populate system-wide performance summary alongside the process snapshot.
-        let (cpu_total_permille, cpu_kernel_permille) = sample_cpu_counters(
+        let cpu_metrics = sample_cpu_counters(
             &mut self.raw_cpu_buf,
+            &mut self.raw_interrupt_buf,
             &mut self.raw_idle_cycles_buf,
             &self.group_counts,
             &mut self.proc_cpu_accountant,
@@ -625,12 +831,16 @@ impl FastSystemSampler for WindowsFastSampler {
 
         let mut perf = SystemPerfSample {
             timestamp,
-            cpu_total_permille,
-            cpu_kernel_permille,
+            cpu_total_permille: cpu_metrics.cpu_total_permille,
+            cpu_kernel_permille: cpu_metrics.cpu_kernel_permille,
+            cpu_interrupt_permille: cpu_metrics.cpu_interrupt_permille,
+            cpu_dpc_permille: cpu_metrics.cpu_dpc_permille,
+            interrupts_per_sec: cpu_metrics.interrupts_per_sec,
+            dpc_rate: cpu_metrics.dpc_rate,
             logical_cpu_count: self.logical_cpu_count,
-            process_count: total_processes,
-            thread_count: total_threads,
-            handle_count: total_handles,
+            process_count: totals.total_processes,
+            thread_count: totals.total_threads,
+            handle_count: totals.total_handles,
             uptime_secs: current_uptime_secs(),
             ..SystemPerfSample::default()
         };
@@ -647,8 +857,9 @@ impl FastSystemSampler for WindowsFastSampler {
         scratch.clear();
 
         let timestamp = current_filetime_100ns();
-        let (cpu_total_permille, cpu_kernel_permille) = sample_cpu_counters(
+        let cpu_metrics = sample_cpu_counters(
             &mut self.raw_cpu_buf,
+            &mut self.raw_interrupt_buf,
             &mut self.raw_idle_cycles_buf,
             &self.group_counts,
             &mut self.perf_cpu_accountant,
@@ -663,8 +874,12 @@ impl FastSystemSampler for WindowsFastSampler {
 
         let mut sample = SystemPerfSample {
             timestamp,
-            cpu_total_permille,
-            cpu_kernel_permille,
+            cpu_total_permille: cpu_metrics.cpu_total_permille,
+            cpu_kernel_permille: cpu_metrics.cpu_kernel_permille,
+            cpu_interrupt_permille: cpu_metrics.cpu_interrupt_permille,
+            cpu_dpc_permille: cpu_metrics.cpu_dpc_permille,
+            interrupts_per_sec: cpu_metrics.interrupts_per_sec,
+            dpc_rate: cpu_metrics.dpc_rate,
             cpu_freq_mhz,
             cpu_base_freq_mhz,
             logical_cpu_count: self.logical_cpu_count,

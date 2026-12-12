@@ -17,16 +17,18 @@ mod restart_manager;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
 use loom_pal_api::{PalError, SystemOperator};
-use loom_types::FileLockHolder;
+use loom_types::{FileLockHolder, ProcessKey};
 
 use crate::operator::WindowsSystemOperator;
 
-use handle_scan::scan_file_locks_via_handles;
+use handle_scan::{
+    force_close_remote_file_handle, list_open_files_for_key, scan_file_locks_via_handles,
+};
 use restart_manager::find_locks_via_restart_manager;
 
 /// Queries processes holding open file handles on `path` (single file or directory).
@@ -62,12 +64,39 @@ pub fn find_file_locks(path: &Path) -> Result<Vec<FileLockHolder>, PalError> {
     Ok(holders)
 }
 
+/// Forcibly closes kernel `File` handle `handle_value` inside process `pid` via
+/// `DuplicateHandle(..., DUPLICATE_CLOSE_SOURCE)` and closes the local duplicate.
+///
+/// Refuses PID `0`, PID `4`, Loom itself, critical processes, and non-`File` handles.
+/// Maps `ERROR_ACCESS_DENIED` / `ERROR_ELEVATION_REQUIRED` to [`PalError::ElevationRequired`].
+pub(crate) fn force_close_handle(pid: u32, handle_value: usize) -> Result<(), PalError> {
+    force_close_remote_file_handle(pid, handle_value)
+}
+
+/// Lists open disk file handles currently held by the verified process `key`, reusing the
+/// hang-protected `SystemExtendedHandleInformation` scanner with per-handle
+/// `CancelSynchronousIo` timeouts, total wall-clock budget, and stall cap.
+pub(crate) fn list_process_open_files(key: ProcessKey) -> Result<Vec<FileLockHolder>, PalError> {
+    list_open_files_for_key(key)
+}
+
 /// Merges supplementary kernel-handle lock holders into `primary`, preserving Restart Manager's
-/// richer metadata whenever a PID was already discovered by Restart Manager.
+/// richer metadata whenever a PID was already discovered by Restart Manager while enriching it
+/// with the kernel `handle_value` and `can_force_close` capability.
 fn merge_lock_holders(primary: &mut Vec<FileLockHolder>, extra: Vec<FileLockHolder>) {
-    let mut existing_pids: HashSet<u32> = primary.iter().map(|h| h.pid).collect();
+    let mut existing_idx_by_pid: HashMap<u32, usize> = primary
+        .iter()
+        .enumerate()
+        .map(|(idx, h)| (h.pid, idx))
+        .collect();
     for holder in extra {
-        if existing_pids.insert(holder.pid) {
+        if let Some(&idx) = existing_idx_by_pid.get(&holder.pid) {
+            if primary[idx].handle_value.is_none() && holder.handle_value.is_some() {
+                primary[idx].handle_value = holder.handle_value;
+                primary[idx].can_force_close = holder.can_force_close;
+            }
+        } else {
+            existing_idx_by_pid.insert(holder.pid, primary.len());
             primary.push(holder);
         }
     }
