@@ -62,7 +62,47 @@ bitflags! {
         const WEBVIEW2_GROUPING = 1 << 22;
         /// Supports registering Loom to launch silently in the background at OS sign-in.
         const LAUNCH_AT_STARTUP = 1 << 23;
+        /// Supports interactive crosshair window picker to locate a desktop window's owning process.
+        const WINDOW_PICKER = 1 << 24;
+        /// Supports querying and modifying process I/O priority and memory page priority.
+        const IO_PAGE_PRIORITY = 1 << 25;
+        /// Supports forcibly closing an open handle in a target process (`DUPLICATE_CLOSE_SOURCE`).
+        const FORCE_CLOSE_HANDLE = 1 << 26;
+        /// Supports terminating active TCP connections (`SetTcpEntry`).
+        const TCP_DISCONNECT = 1 << 27;
+        /// Supports on-demand 4-tab Process Inspector (security, threads, network, modules/files).
+        const PROCESS_INSPECTOR = 1 << 28;
+        /// Supports explicit user-triggered OS memory list purge (Standby / Modified / Working Sets).
+        const MEMORY_PURGE = 1 << 29;
+        /// Supports dynamic live CPU/memory mini-graph system tray icon rendering.
+        const TRAY_MINI_GRAPH = 1 << 30;
+        /// Supports offline Authenticode / catalog binary signature verification.
+        const SIGNATURE_VERIFY = 1 << 31;
     }
+}
+
+/// Result returned by the interactive Find Window / Crosshair picker.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WindowPickResult {
+    /// Operating-system numeric process identifier owning the picked window.
+    pub pid: u32,
+    /// Native OS window handle encoded as a platform-agnostic integer (e.g., Windows `HWND`).
+    pub hwnd: u64,
+    /// Visible title text of the picked window (empty if untitled).
+    pub title: Arc<str>,
+    /// Native OS window class name (e.g., `"Chrome_WidgetWin_1"`).
+    pub class_name: Arc<str>,
+}
+
+/// Target OS memory list for an explicit, user-triggered memory purge operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MemoryPurgeKind {
+    /// Flush clean cached pages from the standby page list.
+    StandbyList,
+    /// Flush dirty pages from the modified page list to backing storage.
+    ModifiedPageList,
+    /// Trim active process working sets across the system.
+    EmptyWorkingSets,
 }
 
 /// Request payload for launching a new process via the "Run new task" dialog.
@@ -148,6 +188,123 @@ pub enum SocketProtocol {
     Udp6,
 }
 
+/// Structured TCP/UDP connection state for network socket records.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum TcpConnectionState {
+    /// Unmapped or unknown socket state.
+    #[default]
+    Unknown,
+    /// Connection closed (`MIB_TCP_STATE_CLOSED`).
+    Closed,
+    /// Listening for incoming connections (`MIB_TCP_STATE_LISTEN`).
+    Listen,
+    /// Active open SYN sent (`MIB_TCP_STATE_SYN_SENT`).
+    SynSent,
+    /// Passive open SYN received (`MIB_TCP_STATE_SYN_RCVD`).
+    SynReceived,
+    /// Active established TCP connection (`MIB_TCP_STATE_ESTAB`).
+    Established,
+    /// Local close initiated (`MIB_TCP_STATE_FIN_WAIT1`).
+    FinWait1,
+    /// Waiting for remote FIN (`MIB_TCP_STATE_FIN_WAIT2`).
+    FinWait2,
+    /// Remote closed; waiting for local close (`MIB_TCP_STATE_CLOSE_WAIT`).
+    CloseWait,
+    /// Simultaneous close in progress (`MIB_TCP_STATE_CLOSING`).
+    Closing,
+    /// Waiting for final ACK (`MIB_TCP_STATE_LAST_ACK`).
+    LastAck,
+    /// Waiting for segment expiry after close (`MIB_TCP_STATE_TIME_WAIT`).
+    TimeWait,
+    /// TCB deletion pending (`MIB_TCP_STATE_DELETE_TCB`).
+    DeleteTcb,
+    /// Connectionless UDP endpoint.
+    Udp,
+}
+
+impl TcpConnectionState {
+    /// Returns the canonical uppercase wire/display label for this socket state.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "UNKNOWN",
+            Self::Closed => "CLOSED",
+            Self::Listen => "LISTEN",
+            Self::SynSent => "SYN_SENT",
+            Self::SynReceived => "SYN_RCVD",
+            Self::Established => "ESTABLISHED",
+            Self::FinWait1 => "FIN_WAIT1",
+            Self::FinWait2 => "FIN_WAIT2",
+            Self::CloseWait => "CLOSE_WAIT",
+            Self::Closing => "CLOSING",
+            Self::LastAck => "LAST_ACK",
+            Self::TimeWait => "TIME_WAIT",
+            Self::DeleteTcb => "DELETE_TCB",
+            Self::Udp => "UDP",
+        }
+    }
+
+    /// Decodes a Windows `MIB_TCP_STATE_*` integer (`1..=12`) into a [`TcpConnectionState`].
+    #[inline]
+    pub const fn from_mib_state(state: u32) -> Self {
+        match state {
+            1 => Self::Closed,
+            2 => Self::Listen,
+            3 => Self::SynSent,
+            4 => Self::SynReceived,
+            5 => Self::Established,
+            6 => Self::FinWait1,
+            7 => Self::FinWait2,
+            8 => Self::CloseWait,
+            9 => Self::Closing,
+            10 => Self::LastAck,
+            11 => Self::TimeWait,
+            12 => Self::DeleteTcb,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Parses a state label string (case-insensitive) into a [`TcpConnectionState`].
+    pub fn from_state_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "CLOSED" => Self::Closed,
+            "LISTEN" | "LISTENING" => Self::Listen,
+            "SYN_SENT" => Self::SynSent,
+            "SYN_RCVD" | "SYN_RECEIVED" => Self::SynReceived,
+            "ESTAB" | "ESTABLISHED" => Self::Established,
+            "FIN_WAIT1" | "FIN_WAIT_1" => Self::FinWait1,
+            "FIN_WAIT2" | "FIN_WAIT_2" => Self::FinWait2,
+            "CLOSE_WAIT" => Self::CloseWait,
+            "CLOSING" => Self::Closing,
+            "LAST_ACK" => Self::LastAck,
+            "TIME_WAIT" => Self::TimeWait,
+            "DELETE_TCB" => Self::DeleteTcb,
+            "UDP" => Self::Udp,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Returns `true` when this state represents an active TCP connection that can be
+    /// terminated via `close_tcp_connection` (excludes `Listen`, `Closed`, `Udp`, `Unknown`).
+    #[inline]
+    pub const fn can_disconnect(self) -> bool {
+        matches!(
+            self,
+            Self::SynSent
+                | Self::SynReceived
+                | Self::Established
+                | Self::FinWait1
+                | Self::FinWait2
+                | Self::CloseWait
+                | Self::Closing
+                | Self::LastAck
+                | Self::TimeWait
+        )
+    }
+}
+
 /// A single TCP or UDP network socket endpoint owned by a running process.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ProcessSocketRecord {
@@ -167,6 +324,28 @@ pub struct ProcessSocketRecord {
     pub pid: u32,
 }
 
+impl ProcessSocketRecord {
+    /// Returns the structured [`TcpConnectionState`] decoded from `protocol` and `state`.
+    #[inline]
+    pub fn tcp_state(&self) -> TcpConnectionState {
+        match self.protocol {
+            SocketProtocol::Udp | SocketProtocol::Udp6 => TcpConnectionState::Udp,
+            SocketProtocol::Tcp | SocketProtocol::Tcp6 => {
+                TcpConnectionState::from_state_str(&self.state)
+            }
+        }
+    }
+
+    /// Returns `true` if this record represents a disconnectable TCP connection with a remote endpoint.
+    #[inline]
+    pub fn can_disconnect(&self) -> bool {
+        matches!(self.protocol, SocketProtocol::Tcp | SocketProtocol::Tcp6)
+            && self.remote_addr.is_some()
+            && self.remote_port.is_some()
+            && self.tcp_state().can_disconnect()
+    }
+}
+
 /// Process or service currently holding an open lock on a queried file or directory.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FileLockHolder {
@@ -182,6 +361,10 @@ pub struct FileLockHolder {
     pub restartable: bool,
     /// Whether this lock holder represents the restartable desktop shell / file explorer.
     pub is_desktop_shell: bool,
+    /// Optional raw OS handle value inside `pid` (populated by handle scans / open-file queries).
+    pub handle_value: Option<usize>,
+    /// Whether this entry exposes a handle that can be targeted with `force_close_handle`.
+    pub can_force_close: bool,
 }
 
 /// Lifecycle state of OS-level system Task Manager replacement (e.g., Windows IFEO).

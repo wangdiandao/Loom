@@ -5,10 +5,11 @@ use std::sync::atomic::AtomicBool;
 
 use loom_types::{
     AdminStartupStatus, AppHistoryRecord, CapabilityFlags, CpuAffinityMask, DiskDeviceSample,
-    ExeStaticAsset, FileLockHolder, HardwareStaticInfo, LaunchAtStartupStatus, PlatformProfile,
-    ProcessColdMeta, ProcessKey, ProcessPriority, ProcessSocketRecord, RunTaskRequest,
+    ExeStaticAsset, FileLockHolder, HardwareStaticInfo, IoPriority, LaunchAtStartupStatus,
+    MemoryPurgeKind, PagePriority, PlatformProfile, ProcessColdMeta, ProcessKey, ProcessModuleInfo,
+    ProcessPriority, ProcessSecurityInfo, ProcessSocketRecord, ProcessThreadInfo, RunTaskRequest,
     ServiceRecord, StartupEntry, TaskManagerReplacementState, TaskManagerReplacementStatus,
-    Timestamp100Ns, TreeKillReport, UserSessionRecord, WaitChainNode,
+    Timestamp100Ns, TreeKillReport, UserSessionRecord, WaitChainNode, WindowPickResult,
 };
 
 use crate::{PalError, PerfSampleScratch, ProcessSampleScratch};
@@ -191,6 +192,51 @@ pub trait SlowMetadataProber: Send + Sync {
     fn list_listening_ports(&self) -> Result<Vec<ProcessSocketRecord>, PalError> {
         Ok(Vec::new())
     }
+
+    /// Lists active TCP and UDP network connections across all states (`LISTEN`, `ESTABLISHED`,
+    /// `TIME_WAIT`, etc.), optionally filtered to a single process ID.
+    fn list_network_connections(
+        &self,
+        _pid_filter: Option<u32>,
+    ) -> Result<Vec<ProcessSocketRecord>, PalError> {
+        Ok(Vec::new())
+    }
+
+    /// Computes the lowercase hexadecimal SHA-256 hash of the local file at `path`.
+    fn compute_file_sha256(&self, _path: &str) -> Result<String, PalError> {
+        Err(PalError::Unsupported(
+            "file SHA-256 hashing is not supported on this platform",
+        ))
+    }
+
+    /// Probes detailed security, token, protection, priority, and Authenticode signature metadata
+    /// for the on-demand Process Inspector.
+    fn probe_process_security(&self, _key: ProcessKey) -> Result<ProcessSecurityInfo, PalError> {
+        Err(PalError::Unsupported(
+            "process security inspection is not supported on this platform",
+        ))
+    }
+
+    /// Lists live OS threads belonging to the verified process `key`.
+    fn list_process_threads(&self, _key: ProcessKey) -> Result<Vec<ProcessThreadInfo>, PalError> {
+        Err(PalError::Unsupported(
+            "process thread enumeration is not supported on this platform",
+        ))
+    }
+
+    /// Lists executable modules and shared libraries loaded inside the verified process `key`.
+    fn list_process_modules(&self, _key: ProcessKey) -> Result<Vec<ProcessModuleInfo>, PalError> {
+        Err(PalError::Unsupported(
+            "process module enumeration is not supported on this platform",
+        ))
+    }
+
+    /// Lists open file handles currently held by the verified process `key`.
+    fn list_process_open_files(&self, _key: ProcessKey) -> Result<Vec<FileLockHolder>, PalError> {
+        Err(PalError::Unsupported(
+            "process open file enumeration is not supported on this platform",
+        ))
+    }
 }
 
 /// On-demand system service enumeration and lifecycle control contract.
@@ -319,6 +365,90 @@ pub trait SystemOperator: Send + Sync {
     fn find_file_locks(&self, _path: &Path) -> Result<Vec<FileLockHolder>, PalError> {
         Err(PalError::Unsupported(
             "file lock finder is not supported on this platform",
+        ))
+    }
+
+    /// Queries the top-level window and owning process currently beneath the OS pointer cursor.
+    fn pick_window_at_cursor(&self) -> Result<Option<WindowPickResult>, PalError> {
+        Err(PalError::Unsupported(
+            "window picker is not supported on this platform",
+        ))
+    }
+
+    /// Requests graceful asynchronous closure of `key`'s primary window (e.g., `PostMessageW(WM_CLOSE)`).
+    ///
+    /// Implementations must never block synchronously on hung target windows.
+    fn close_process_window(&self, _key: ProcessKey) -> Result<(), PalError> {
+        Err(PalError::Unsupported(
+            "graceful window close is not supported on this platform",
+        ))
+    }
+
+    /// Terminates `key` and relaunches it using `exe_path` and `command_line`.
+    fn restart_process(
+        &self,
+        _key: ProcessKey,
+        _exe_path: &str,
+        _command_line: &str,
+    ) -> Result<(), PalError> {
+        Err(PalError::Unsupported(
+            "restart process is not supported on this platform",
+        ))
+    }
+
+    /// Sets the I/O scheduling priority hint of `key`.
+    fn set_io_priority(&self, _key: ProcessKey, _priority: IoPriority) -> Result<(), PalError> {
+        Err(PalError::Unsupported(
+            "setting process I/O priority is not supported on this platform",
+        ))
+    }
+
+    /// Sets the memory page priority of `key`.
+    fn set_page_priority(&self, _key: ProcessKey, _priority: PagePriority) -> Result<(), PalError> {
+        Err(PalError::Unsupported(
+            "setting process page priority is not supported on this platform",
+        ))
+    }
+
+    /// Forcibly closes kernel handle `handle_value` inside process `pid`
+    /// (e.g., `DuplicateHandle(..., DUPLICATE_CLOSE_SOURCE)`).
+    fn force_close_handle(&self, _pid: u32, _handle_value: usize) -> Result<(), PalError> {
+        Err(PalError::Unsupported(
+            "force-closing remote handles is not supported on this platform",
+        ))
+    }
+
+    /// Terminates an active TCP connection matching the 4-tuple (e.g., `SetTcpEntry(MIB_TCP_STATE_DELETE_TCB)`).
+    fn close_tcp_connection(
+        &self,
+        _local_addr: &str,
+        _local_port: u16,
+        _remote_addr: &str,
+        _remote_port: u16,
+    ) -> Result<(), PalError> {
+        Err(PalError::Unsupported(
+            "closing TCP connections is not supported on this platform",
+        ))
+    }
+
+    /// Suspends an individual OS thread identified by `tid`.
+    fn suspend_thread(&self, _tid: u32) -> Result<(), PalError> {
+        Err(PalError::Unsupported(
+            "suspending individual threads is not supported on this platform",
+        ))
+    }
+
+    /// Resumes a previously suspended OS thread identified by `tid`.
+    fn resume_thread(&self, _tid: u32) -> Result<(), PalError> {
+        Err(PalError::Unsupported(
+            "resuming individual threads is not supported on this platform",
+        ))
+    }
+
+    /// Performs an explicit, user-triggered OS memory list purge operation.
+    fn purge_memory_list(&self, _kind: MemoryPurgeKind) -> Result<(), PalError> {
+        Err(PalError::Unsupported(
+            "memory list purge is not supported on this platform",
         ))
     }
 

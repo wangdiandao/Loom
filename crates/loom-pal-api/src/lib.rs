@@ -386,5 +386,69 @@ mod tests {
         let _ = backend.session_manager().list_sessions().unwrap();
         let _ = backend.history_reader().read_history().unwrap();
         assert_eq!(backend.operator().logical_cpu_count(), 1);
+
+        // Verify all additive v1 defaulted PAL methods compile on minimal implementations
+        // and return safe defaults / PalError::Unsupported without breaking v1 contract.
+        let dummy_key = ProcessKey::new(42, 100);
+        assert!(slow.list_network_connections(None).unwrap().is_empty());
+        assert!(matches!(
+            slow.compute_file_sha256("C:\\Windows\\notepad.exe"),
+            Err(PalError::Unsupported(_))
+        ));
+        assert!(matches!(
+            slow.probe_process_security(dummy_key),
+            Err(PalError::Unsupported(_))
+        ));
+        assert!(matches!(
+            slow.list_process_threads(dummy_key),
+            Err(PalError::Unsupported(_))
+        ));
+        assert!(matches!(
+            slow.list_process_modules(dummy_key),
+            Err(PalError::Unsupported(_))
+        ));
+        assert!(matches!(
+            slow.list_process_open_files(dummy_key),
+            Err(PalError::Unsupported(_))
+        ));
+
+        let op = backend.operator();
+        assert!(matches!(
+            op.pick_window_at_cursor(),
+            Err(PalError::Unsupported(_))
+        ));
+        assert!(matches!(
+            op.close_process_window(dummy_key),
+            Err(PalError::Unsupported(_))
+        ));
+        assert!(matches!(
+            op.restart_process(dummy_key, "notepad.exe", ""),
+            Err(PalError::Unsupported(_))
+        ));
+        assert!(matches!(
+            op.set_io_priority(dummy_key, loom_types::IoPriority::Low),
+            Err(PalError::Unsupported(_))
+        ));
+        assert!(matches!(
+            op.set_page_priority(dummy_key, loom_types::PagePriority::Low),
+            Err(PalError::Unsupported(_))
+        ));
+        assert!(matches!(
+            op.force_close_handle(42, 0x10),
+            Err(PalError::Unsupported(_))
+        ));
+        assert!(matches!(
+            op.close_tcp_connection("127.0.0.1", 1234, "127.0.0.1", 80),
+            Err(PalError::Unsupported(_))
+        ));
+        assert!(matches!(
+            op.suspend_thread(7),
+            Err(PalError::Unsupported(_))
+        ));
+        assert!(matches!(op.resume_thread(7), Err(PalError::Unsupported(_))));
+        assert!(matches!(
+            op.purge_memory_list(loom_types::MemoryPurgeKind::StandbyList),
+            Err(PalError::Unsupported(_))
+        ));
     }
 }

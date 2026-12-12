@@ -2,7 +2,8 @@
 
 use loom_types::{
     AccentColorPreference, BackgroundPerfSampling, LanguagePreference, PerformanceChartMode,
-    ProcessViewMode, RefreshSpeed, ResourceDisplayMode, StartupPage, ThemePreference,
+    ProcessRule, ProcessViewMode, RefreshSpeed, ResourceDisplayMode, StartupPage, ThemePreference,
+    TrayMiniGraphMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -119,6 +120,15 @@ pub struct AppSettings {
     /// Semantic version string the user chose to skip during automatic update checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped_update_version: Option<String>,
+    /// Highlight newly spawned processes in green and briefly retain exited processes in red.
+    #[serde(default = "default_true")]
+    pub highlight_process_lifecycle: bool,
+    /// Persistent per-process policy rules (priority, I/O, page priority, affinity, EcoQoS, notes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub process_rules: Vec<ProcessRule>,
+    /// Dynamic CPU/memory mini-graph rendering mode for the system tray icon (`Off` by default).
+    #[serde(default)]
+    pub tray_mini_graph: TrayMiniGraphMode,
 }
 
 impl Default for AppSettings {
@@ -152,6 +162,9 @@ impl Default for AppSettings {
             hide_windows_system_processes: false,
             auto_check_updates: true,
             skipped_update_version: None,
+            highlight_process_lifecycle: true,
+            process_rules: Vec::new(),
+            tray_mini_graph: TrayMiniGraphMode::default(),
         }
     }
 }
@@ -183,6 +196,7 @@ impl AppSettings {
         self.sanitize_global_hotkey();
         sanitize_string_list(&mut self.leak_ignored_paths, None);
         sanitize_optional_string(&mut self.skipped_update_version);
+        sanitize_process_rules(&mut self.process_rules);
     }
 
     /// Normalizes `global_hotkey` by trimming whitespace and collapsing blank strings to `None`.
@@ -223,6 +237,30 @@ fn sanitize_string_list(entries: &mut Vec<String>, max_len: Option<usize>) {
         }
     }
     *entries = cleaned;
+}
+
+/// Trims rule target names/notes, drops blank targets, and deduplicates case-insensitively.
+fn sanitize_process_rules(rules: &mut Vec<ProcessRule>) {
+    let mut cleaned: Vec<ProcessRule> = Vec::with_capacity(rules.len());
+    for mut rule in rules.drain(..) {
+        let trimmed = rule.exe_name_or_path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() != rule.exe_name_or_path.len() {
+            rule.exe_name_or_path = trimmed.to_owned();
+        }
+        sanitize_optional_string(&mut rule.note);
+        if cleaned.iter().any(|existing| {
+            existing
+                .exe_name_or_path
+                .eq_ignore_ascii_case(&rule.exe_name_or_path)
+        }) {
+            continue;
+        }
+        cleaned.push(rule);
+    }
+    *rules = cleaned;
 }
 
 /// Parses raw TOML text and applies forward schema migrations up to [`CURRENT_SCHEMA_VERSION`].

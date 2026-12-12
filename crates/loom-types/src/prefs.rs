@@ -253,6 +253,22 @@ impl BackgroundPerfSampling {
     }
 }
 
+/// Dynamic resource mini-graph mode rendered onto Loom's system tray icon.
+///
+/// Defaults to [`Self::Off`] so no dynamic tray icons are rendered unless opted in.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TrayMiniGraphMode {
+    /// Static brand tray icon (default; zero dynamic tray rendering overhead).
+    #[default]
+    Off,
+    /// Live CPU utilization mini-graph rendered on the tray icon.
+    Cpu,
+    /// Live physical memory utilization mini-graph rendered on the tray icon.
+    Memory,
+    /// Split dual-bar live CPU and memory mini-graph rendered on the tray icon.
+    CpuAndMemory,
+}
+
 /// Application visual theme preference.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ThemePreference {
