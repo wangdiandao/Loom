@@ -25,8 +25,8 @@ use loom_ui_kit::CachedSemanticColors;
 
 use crate::bootstrap;
 use crate::bridge::{
-    UiCommands, UiStore, UiStoreEvent, UpdateController, UpdateControllerEvent, apply_theme,
-    system_accent_rgb,
+    UiCommandResultEvent, UiCommands, UiStore, UiStoreEvent, UpdateController,
+    UpdateControllerEvent, apply_theme, system_accent_rgb,
 };
 use crate::features::{
     AppHistoryView, DetailsView, PerformanceView, ProcessesView, ServicesView, SettingsView,
@@ -210,6 +210,33 @@ impl AppShell {
             },
         ));
 
+        // Subscribe to structured command completion results (SHA-256 copy + window picker jump).
+        subscriptions.push(cx.subscribe_in(
+            &store,
+            window,
+            |this, _store, event: &UiCommandResultEvent, window, cx| match event {
+                UiCommandResultEvent::FileSha256Computed { path, sha256, .. } => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(sha256.clone()));
+                    let file_name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| path.display().to_string());
+                    let prefix: String = sha256.chars().take(12).collect();
+                    let msg = rust_i18n::t!(
+                        "processes.sha256_copied",
+                        name = file_name.as_str(),
+                        prefix = prefix.as_str()
+                    )
+                    .into_owned();
+                    window.push_notification(Notification::success(msg), cx);
+                }
+                UiCommandResultEvent::WindowPicked(picked) => {
+                    this.handle_window_picked(picked.as_ref(), window, cx);
+                }
+            },
+        ));
+
         // Follow OS light/dark and accent changes automatically when System preference is active.
         let store_for_appearance = store.clone();
         subscriptions.push(window.observe_window_appearance(move |window, cx| {
@@ -359,8 +386,10 @@ impl AppShell {
     ) -> ActivePage {
         let (route, highlight_details, filter_services_pid) = match intent {
             NavigationIntent::Navigate(route) => (route, None, None),
+            NavigationIntent::JumpToProcess(_) => (Route::Processes, None, None),
             NavigationIntent::JumpToDetails(key) => (Route::Details, Some(key), None),
             NavigationIntent::JumpToServices(pid) => (Route::Services, None, Some(pid)),
+            NavigationIntent::OpenProcessInspector(_) => (Route::Processes, None, None),
             NavigationIntent::OpenAbout => (Route::Settings, None, None),
         };
         match route {
@@ -458,11 +487,18 @@ impl AppShell {
             NavigationIntent::Navigate(route) => {
                 self.navigate_to(route, None, None, window, cx);
             }
+            NavigationIntent::JumpToProcess(key) => {
+                self.navigate_to(Route::Processes, None, None, window, cx);
+                let _ = key;
+            }
             NavigationIntent::JumpToDetails(key) => {
                 self.navigate_to(Route::Details, Some(key), None, window, cx);
             }
             NavigationIntent::JumpToServices(pid) => {
                 self.navigate_to(Route::Services, None, Some(pid), window, cx);
+            }
+            NavigationIntent::OpenProcessInspector(key) => {
+                UiCommands::set_inspected_process(&self.store, Some(key), cx);
             }
             NavigationIntent::OpenAbout => {
                 self.navigate_to(Route::Settings, None, None, window, cx);
@@ -472,6 +508,44 @@ impl AppShell {
                     });
                 }
             }
+        }
+    }
+
+    fn handle_window_picked(
+        &mut self,
+        picked: Option<&loom_engine::PickedWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(picked) = picked else {
+            window.push_notification(
+                Notification::info(i18n::tr("processes.find_window_none")),
+                cx,
+            );
+            return;
+        };
+        let title = if picked.window.title.trim().is_empty() {
+            picked.window.class_name.as_ref()
+        } else {
+            picked.window.title.as_ref()
+        };
+        if let Some(key) = picked.process_key {
+            self.handle_intent(NavigationIntent::JumpToProcess(key), window, cx);
+            let msg = rust_i18n::t!(
+                "processes.find_window_found",
+                title = title,
+                pid = picked.window.pid
+            )
+            .into_owned();
+            window.push_notification(Notification::success(msg), cx);
+        } else {
+            let msg = rust_i18n::t!(
+                "processes.find_window_not_live",
+                title = title,
+                pid = picked.window.pid
+            )
+            .into_owned();
+            window.push_notification(Notification::warning(msg), cx);
         }
     }
 

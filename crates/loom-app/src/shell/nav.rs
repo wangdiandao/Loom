@@ -157,10 +157,14 @@ impl Route {
 pub(crate) enum NavigationIntent {
     /// Navigate directly to `Route`.
     Navigate(Route),
+    /// Switch to [`Route::Processes`] and select/scroll to the target [`ProcessKey`].
+    JumpToProcess(ProcessKey),
     /// Switch to [`Route::Details`] and highlight/scroll to the target [`ProcessKey`].
     JumpToDetails(ProcessKey),
     /// Switch to [`Route::Services`] and filter/highlight services hosted by the given PID.
     JumpToServices(u32),
+    /// Open the lease-gated Process Inspector modal/sheet for the target [`ProcessKey`].
+    OpenProcessInspector(ProcessKey),
     /// Switch to [`Route::Settings`] and scroll directly to the bottom About & Updates section.
     OpenAbout,
 }
@@ -188,6 +192,12 @@ impl ShellHandle {
         (self.dispatch)(intent, window, cx);
     }
 
+    /// Navigates to [`Route::Processes`] targeting `key`.
+    #[allow(dead_code)]
+    pub(crate) fn jump_to_process(&self, key: ProcessKey, window: &mut Window, cx: &mut App) {
+        self.send(NavigationIntent::JumpToProcess(key), window, cx);
+    }
+
     /// Navigates to [`Route::Details`] targeting `key`.
     pub(crate) fn jump_to_details(&self, key: ProcessKey, window: &mut Window, cx: &mut App) {
         self.send(NavigationIntent::JumpToDetails(key), window, cx);
@@ -196,6 +206,17 @@ impl ShellHandle {
     /// Navigates to [`Route::Services`] filtered to services hosted by `pid`.
     pub(crate) fn jump_to_services(&self, pid: u32, window: &mut Window, cx: &mut App) {
         self.send(NavigationIntent::JumpToServices(pid), window, cx);
+    }
+
+    /// Opens the lease-gated Process Inspector for `key`.
+    #[allow(dead_code)]
+    pub(crate) fn open_process_inspector(
+        &self,
+        key: ProcessKey,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.send(NavigationIntent::OpenProcessInspector(key), window, cx);
     }
 
     /// Navigates to `route`.
