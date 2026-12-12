@@ -26,10 +26,11 @@ use crate::bridge::{UiCommands, UiStore};
 use crate::features::table_columns::{
     ColumnKey, ColumnToggleItem, CopyRowFields, HeaderMenuAction, IconRenderCache,
     ListViewTelemetryKind, ScrollBurstCoalescer, TableColumnLayout, build_column_header_menu,
-    expand_chevron_button, leak_warning_badge_with_prefix, list_telemetry,
-    open_select_columns_dialog, render_mono_numeric_cell, render_mono_preview_cell,
-    render_mono_text_cell, render_table_empty_state, render_table_header_row,
-    render_table_th_cell_with_tooltip, render_text_cell, resolve_budgeted_icon, to_column_sort,
+    expand_chevron_button, is_terminated_row, leak_warning_badge_with_prefix, list_telemetry,
+    open_select_columns_dialog, ppl_protection_icon_badge, render_mono_numeric_cell,
+    render_mono_preview_cell, render_mono_text_cell, render_table_empty_state,
+    render_table_header_row, render_table_th_cell_with_tooltip, render_text_cell,
+    resolve_budgeted_icon, signature_icon_badge, to_column_sort,
 };
 use crate::i18n;
 use crate::shell::ShellHandle;
@@ -59,6 +60,8 @@ pub(super) struct ProcessesTableDelegate {
     pub(super) selected_is_group_header: bool,
     pub(super) selected_row_hint: Option<usize>,
     pub(super) reanchored_selection: Option<Option<usize>>,
+    pub(super) highlighted_key: Option<ProcessKey>,
+    pub(super) pending_scroll_key: Option<ProcessKey>,
     pub(super) last_right_clicked_col: Option<usize>,
     pub(super) icon_cache: IconRenderCache,
     pub(super) icon_catchup_scheduled: bool,
@@ -112,6 +115,8 @@ impl ProcessesTableDelegate {
             selected_is_group_header: false,
             selected_row_hint: None,
             reanchored_selection: None,
+            highlighted_key: None,
+            pending_scroll_key: None,
             last_right_clicked_col: None,
             icon_cache: IconRenderCache::new(),
             icon_catchup_scheduled: false,
@@ -173,6 +178,7 @@ impl ProcessesTableDelegate {
             &self.visible_rows,
             &self.visible_cols,
             selected_idx,
+            self.highlighted_key,
             self.mem_mode,
             self.disk_mode,
             self.net_mode,
@@ -567,13 +573,32 @@ impl TableDelegate for ProcessesTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
-        let section_bg = cx.theme().muted.opacity(0.6);
+        let theme = cx.theme();
+        let section_bg = theme.muted.opacity(0.6);
+        let highlight_bg = theme.primary.opacity(0.18);
+        let terminated_fg = theme.muted_foreground.opacity(0.65);
+        let semantic = self.semantic_colors.get_copy(theme);
         let row = self
             .slice
             .rows
             .get(row_ix)
-            .map(|r| (r.kind, r.key, r.is_group_header));
-        build_process_row_div(row, row_ix, section_bg)
+            .map(|r| (r.kind, r.key, r.is_group_header, r.lifecycle));
+        let (lifecycle_bg, is_highlighted) = match row {
+            Some((ProcessRowKind::Process, key, _, lifecycle)) => (
+                semantic.lifecycle_bg(lifecycle),
+                self.highlighted_key == Some(key),
+            ),
+            _ => (gpui_kit::transparent_black(), false),
+        };
+        build_process_row_div(
+            row,
+            row_ix,
+            section_bg,
+            lifecycle_bg,
+            highlight_bg,
+            terminated_fg,
+            is_highlighted,
+        )
     }
 
     fn render_td(
@@ -618,6 +643,13 @@ impl TableDelegate for ProcessesTableDelegate {
                 let is_group_header = row.is_group_header;
                 let row_id = stable_row_id(key, is_group_header);
                 let cache_key = row_cache_key(key, is_group_header);
+
+                let is_terminated = is_terminated_row(row.lifecycle);
+                let cell_muted_fg = if is_terminated {
+                    muted_fg.opacity(0.65)
+                } else {
+                    muted_fg
+                };
 
                 match spec.id {
                     ProcessColumn::Name => {
@@ -678,6 +710,7 @@ impl TableDelegate for ProcessesTableDelegate {
                                         .min_w_0()
                                         .truncate()
                                         .text_xs()
+                                        .when(is_terminated, |d| d.text_color(cell_muted_fg))
                                         .when(is_selected || has_children, |d| d.font_medium())
                                         .child(display_name),
                                 )
@@ -685,7 +718,7 @@ impl TableDelegate for ProcessesTableDelegate {
                                     div()
                                         .flex_shrink_0()
                                         .text_xs()
-                                        .text_color(muted_fg)
+                                        .text_color(cell_muted_fg)
                                         .child(badge),
                                 )
                                 .into_any_element()
@@ -695,6 +728,7 @@ impl TableDelegate for ProcessesTableDelegate {
                                 .min_w_0()
                                 .truncate()
                                 .text_xs()
+                                .when(is_terminated, |d| d.text_color(cell_muted_fg))
                                 .when(is_selected || has_children, |d| d.font_medium())
                                 .child(display_name)
                                 .into_any_element()
@@ -726,21 +760,36 @@ impl TableDelegate for ProcessesTableDelegate {
                             .into_any_element()
                     }
                     ProcessColumn::Category => {
-                        render_text_cell(self.locale.category_label(row.category), muted_fg)
+                        render_text_cell(self.locale.category_label(row.category), cell_muted_fg)
                     }
                     ProcessColumn::Pid => render_mono_numeric_cell(
                         self.row_cache.pid_text(cache_key),
                         mono_font,
-                        muted_fg,
+                        cell_muted_fg,
                     ),
                     ProcessColumn::ProcessName => render_mono_text_cell(
                         SharedString::from(Arc::clone(&row.name)),
                         mono_font,
-                        muted_fg,
+                        cell_muted_fg,
                     ),
                     ProcessColumn::Status => {
                         let has_badges = has_visible_status_badges(row.status);
-                        if !has_badges && row.leak_warning.is_none() {
+                        let ppl_badge = ppl_protection_icon_badge(
+                            ("proc-ppl", row_id),
+                            row.protection,
+                            &semantic,
+                        );
+                        let sig_badge = signature_icon_badge(
+                            ("proc-sig", row_id),
+                            row.signature_status,
+                            row.signer_name.as_deref(),
+                            &semantic,
+                        );
+                        if !has_badges
+                            && ppl_badge.is_none()
+                            && sig_badge.is_none()
+                            && row.leak_warning.is_none()
+                        {
                             return Empty.into_any_element();
                         }
                         let a11y_active = window.is_a11y_active();
@@ -758,6 +807,8 @@ impl TableDelegate for ProcessesTableDelegate {
                                     a11y_active,
                                 ))
                             })
+                            .when_some(ppl_badge, |el, badge| el.child(badge))
+                            .when_some(sig_badge, |el, badge| el.child(badge))
                             .when_some(row.leak_warning.as_ref(), |el, warning| {
                                 el.child(leak_warning_badge_with_prefix(
                                     ("proc-leak", row_id),

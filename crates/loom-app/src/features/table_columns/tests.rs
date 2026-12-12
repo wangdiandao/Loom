@@ -622,3 +622,185 @@ fn list_telemetry_registry_records_counters_and_formats_privacy_safe_line() {
     assert!(line.contains("Processes(commits=2, fp_skips=1, scroll_defers=1, icon_uploads=1, icon_defers=1, max_commit=180us)"));
     assert!(!line.contains("Details("));
 }
+
+#[test]
+fn ppl_and_terminated_lifecycle_guards_block_unsafe_process_actions() {
+    use loom_types::{ProcessLifecycleState, ProcessProtectionLevel, ProcessProtectionSigner};
+
+    let caps = CapabilityFlags::SUSPEND_RESUME | CapabilityFlags::IO_PAGE_PRIORITY;
+    let ppl = ProcessProtectionLevel::ProtectedLight(ProcessProtectionSigner::WinTcb);
+    let none = ProcessProtectionLevel::None;
+
+    assert!(is_terminated_row(ProcessLifecycleState::Terminated));
+    assert!(!is_terminated_row(ProcessLifecycleState::Normal));
+    assert!(!is_terminated_row(ProcessLifecycleState::New));
+
+    assert!(is_ppl_protected(ppl));
+    assert!(!is_ppl_protected(none));
+
+    // Normal live user process is eligible for window close, restart, suspend, and I/O priority.
+    assert!(can_close_process_window(
+        ProcessStatusFlags::empty(),
+        ProcessLifecycleState::Normal,
+        none
+    ));
+    assert!(can_restart_process(
+        ProcessStatusFlags::empty(),
+        ProcessLifecycleState::Normal,
+        none,
+        true
+    ));
+    assert!(!can_restart_process(
+        ProcessStatusFlags::empty(),
+        ProcessLifecycleState::Normal,
+        none,
+        false
+    ));
+    assert!(can_suspend_or_resume_live_process(
+        4242,
+        ProcessStatusFlags::empty(),
+        ProcessLifecycleState::Normal,
+        none,
+        caps
+    ));
+    assert!(can_set_io_or_page_priority(
+        ProcessStatusFlags::empty(),
+        ProcessLifecycleState::Normal,
+        none,
+        caps
+    ));
+
+    // Terminated ghost rows MUST block all control actions.
+    assert!(!can_close_process_window(
+        ProcessStatusFlags::empty(),
+        ProcessLifecycleState::Terminated,
+        none
+    ));
+    assert!(!can_restart_process(
+        ProcessStatusFlags::empty(),
+        ProcessLifecycleState::Terminated,
+        none,
+        true
+    ));
+    assert!(!can_suspend_or_resume_live_process(
+        4242,
+        ProcessStatusFlags::empty(),
+        ProcessLifecycleState::Terminated,
+        none,
+        caps
+    ));
+    assert!(!can_set_io_or_page_priority(
+        ProcessStatusFlags::empty(),
+        ProcessLifecycleState::Terminated,
+        none,
+        caps
+    ));
+
+    // Kernel-protected PPL processes MUST block suspend, close, restart, and I/O priority.
+    assert!(!can_close_process_window(
+        ProcessStatusFlags::empty(),
+        ProcessLifecycleState::Normal,
+        ppl
+    ));
+    assert!(!can_restart_process(
+        ProcessStatusFlags::empty(),
+        ProcessLifecycleState::Normal,
+        ppl,
+        true
+    ));
+    assert!(!can_suspend_or_resume_live_process(
+        4242,
+        ProcessStatusFlags::empty(),
+        ProcessLifecycleState::Normal,
+        ppl,
+        caps
+    ));
+    assert!(!can_set_io_or_page_priority(
+        ProcessStatusFlags::empty(),
+        ProcessLifecycleState::Normal,
+        ppl,
+        caps
+    ));
+}
+
+#[test]
+fn process_rule_draft_prefills_existing_rule_and_materializes_sanitized_output() {
+    use loom_types::{IoPriority, PagePriority, ProcessPriority, ProcessRule};
+
+    let existing = ProcessRule {
+        exe_name_or_path: r"C:\Tools\ffmpeg.exe".to_owned(),
+        priority: Some(ProcessPriority::BelowNormal),
+        io_priority: Some(IoPriority::Low),
+        page_priority: Some(PagePriority::VeryLow),
+        efficiency_mode: Some(true),
+        affinity_mask: Some(0x0F),
+        note: Some("Background encoder".to_owned()),
+        enabled: true,
+    };
+
+    // Prefills from full path match (case-insensitive) and enters edit mode.
+    let edit_draft = ProcessRuleDraft::from_rules_and_target(
+        std::slice::from_ref(&existing),
+        Some(r"c:\tools\FFMPEG.EXE"),
+        "ffmpeg.exe",
+    );
+    assert!(edit_draft.is_editing());
+    assert!(edit_draft.can_save());
+    assert_eq!(edit_draft.priority, Some(ProcessPriority::BelowNormal));
+    assert_eq!(edit_draft.io_priority, Some(IoPriority::Low));
+    assert_eq!(edit_draft.page_priority, Some(PagePriority::VeryLow));
+    assert_eq!(edit_draft.efficiency_mode, Some(true));
+    assert_eq!(edit_draft.affinity_mask, Some(0x0F));
+
+    let materialized = edit_draft.to_process_rule().expect("valid rule");
+    assert_eq!(materialized, existing);
+
+    // New rule draft defaults to enabled with blank overrides and trims whitespace on save.
+    let mut new_draft =
+        ProcessRuleDraft::from_rules_and_target(&[existing], None, "  worker.exe  ");
+    assert!(!new_draft.is_editing());
+    assert_eq!(new_draft.target, "worker.exe");
+    new_draft.note = "   ".to_owned();
+    new_draft.io_priority = Some(IoPriority::VeryLow);
+    let saved = new_draft.to_process_rule().expect("valid new rule");
+    assert_eq!(saved.exe_name_or_path, "worker.exe");
+    assert_eq!(saved.note, None);
+    assert_eq!(saved.io_priority, Some(IoPriority::VeryLow));
+    assert!(saved.enabled);
+
+    // Blank target cannot be saved.
+    new_draft.target = "   ".to_owned();
+    assert!(!new_draft.can_save());
+    assert!(new_draft.to_process_rule().is_none());
+}
+
+#[test]
+fn security_and_ppl_labels_switch_cleanly_between_locales() {
+    use loom_types::{
+        IntegrityLevel, IoPriority, LanguagePreference, PagePriority, ProcessProtectionLevel,
+        ProcessProtectionSigner, SignatureStatus,
+    };
+
+    let _guard = crate::i18n::locale_test_lock();
+    crate::i18n::apply_locale(LanguagePreference::EnUs);
+
+    assert_eq!(io_priority_label(IoPriority::VeryLow), "Very low");
+    assert_eq!(page_priority_label(PagePriority::Normal), "Normal (5)");
+    assert_eq!(integrity_level_label(IntegrityLevel::High), "High");
+    assert_eq!(
+        signature_status_label(SignatureStatus::Verified, Some("Microsoft")),
+        "Verified (Microsoft)"
+    );
+    let ppl = ProcessProtectionLevel::ProtectedLight(ProcessProtectionSigner::WinTcb);
+    assert!(
+        protection_tooltip_text(ppl)
+            .expect("ppl tooltip")
+            .contains("PPL (WinTcb)")
+    );
+    assert!(
+        protection_notice_text(ppl)
+            .expect("ppl notice")
+            .contains("PPL (WinTcb)")
+    );
+    assert!(protection_tooltip_text(ProcessProtectionLevel::None).is_none());
+}

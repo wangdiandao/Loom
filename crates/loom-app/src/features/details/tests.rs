@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use loom_types::{
     CapabilityFlags, CpuAffinityMask, DetailsRowProjection, DetailsSortColumn, DetailsTableSlice,
-    PlatformProfile, ProcessArch, ProcessKey, ProcessPriority, ProcessStatusFlags, SortDirection,
-    UacVirtualization,
+    IoPriority, PagePriority, PlatformProfile, ProcessArch, ProcessKey, ProcessLifecycleState,
+    ProcessPriority, ProcessProtectionLevel, ProcessProtectionSigner, ProcessStatusFlags,
+    SignatureStatus, SortDirection, UacVirtualization,
 };
 
 use crate::features::table_columns::{ColumnKey as _, TableColumnLayout};
@@ -54,6 +55,12 @@ fn sample_row(pid: u32, create_time_100ns: u64, name: &str) -> DetailsRowProject
         exe_path: None,
         command_line: None,
         leak_warning: None,
+        lifecycle: ProcessLifecycleState::Normal,
+        protection: ProcessProtectionLevel::None,
+        io_priority: None,
+        page_priority: None,
+        signature_status: SignatureStatus::Unknown,
+        signer_name: None,
     }
 }
 
@@ -770,6 +777,10 @@ fn details_locale_cache_and_working_set_delta_column_alignment() {
         (DetailsColumn::GpuMemory, "details.col_gpu_memory"),
         (DetailsColumn::Publisher, "details.col_publisher"),
         (DetailsColumn::Description, "details.col_description"),
+        (DetailsColumn::Protection, "processes.col_protection"),
+        (DetailsColumn::Signature, "processes.col_signature"),
+        (DetailsColumn::IoPriority, "processes.col_io_priority"),
+        (DetailsColumn::PagePriority, "processes.col_page_priority"),
         (DetailsColumn::ExePath, "details.col_exe_path"),
         (DetailsColumn::CommandLine, "details.col_command_line"),
     ];
@@ -894,4 +905,90 @@ fn details_locale_cache_exposes_arm64ec_architecture_label() {
     let cache_zh = DetailsLocaleCache::build(PlatformProfile::WINDOWS);
     assert_eq!(cache_zh.arch_label(ProcessArch::Arm64Ec), "ARM64EC");
     assert_eq!(cache_zh.arch_label(ProcessArch::Arm64), "ARM64");
+}
+
+#[test]
+fn details_security_optional_columns_lifecycle_and_ppl_guards() {
+    let mut layout = TableColumnLayout::new(DetailsColumn::default_specs(CapabilityFlags::all()));
+    for col in [
+        DetailsColumn::Protection,
+        DetailsColumn::Signature,
+        DetailsColumn::IoPriority,
+        DetailsColumn::PagePriority,
+    ] {
+        assert!(
+            !layout.is_visible(col),
+            "{col:?} should be optional/hidden by default"
+        );
+        assert!(DetailsColumn::selectable_order(CapabilityFlags::all()).contains(&col));
+        assert!(col.sort_column().is_none());
+    }
+
+    assert!(layout.apply_visible_slugs(&[
+        DetailsColumn::Protection.slug(),
+        DetailsColumn::Signature.slug(),
+        DetailsColumn::IoPriority.slug(),
+        DetailsColumn::PagePriority.slug(),
+    ]));
+    assert!(layout.is_visible(DetailsColumn::Protection));
+    assert!(layout.is_visible(DetailsColumn::Signature));
+    assert!(layout.is_visible(DetailsColumn::IoPriority));
+    assert!(layout.is_visible(DetailsColumn::PagePriority));
+
+    let ram = 16 * 1024 * 1024 * 1024u64;
+    let mut slice = DetailsTableSlice {
+        revision: 1,
+        rows: vec![sample_row(2000, 50, "secure.exe")],
+        ..Default::default()
+    };
+    let visible_rows = 0..1;
+    let visible_cols = 0..layout.visible_count();
+
+    let fp0 = compute_details_viewport_fingerprint(
+        &slice,
+        &layout,
+        &visible_rows,
+        &visible_cols,
+        None,
+        None,
+        ram,
+    );
+    slice.rows[0].lifecycle = ProcessLifecycleState::New;
+    let fp1 = compute_details_viewport_fingerprint(
+        &slice,
+        &layout,
+        &visible_rows,
+        &visible_cols,
+        None,
+        None,
+        ram,
+    );
+    assert_ne!(fp0, fp1);
+
+    slice.rows[0].protection =
+        ProcessProtectionLevel::ProtectedLight(ProcessProtectionSigner::WinTcb);
+    slice.rows[0].signature_status = SignatureStatus::Verified;
+    slice.rows[0].io_priority = Some(IoPriority::Low);
+    slice.rows[0].page_priority = Some(PagePriority::VeryLow);
+    let fp2 = compute_details_viewport_fingerprint(
+        &slice,
+        &layout,
+        &visible_rows,
+        &visible_cols,
+        None,
+        None,
+        ram,
+    );
+    assert_ne!(fp1, fp2);
+
+    // PPL-protected and Terminated rows cannot be terminated.
+    assert!(!super::state::can_terminate_details_live_row(
+        &slice.rows[0]
+    ));
+    slice.rows[0].protection = ProcessProtectionLevel::None;
+    assert!(super::state::can_terminate_details_live_row(&slice.rows[0]));
+    slice.rows[0].lifecycle = ProcessLifecycleState::Terminated;
+    assert!(!super::state::can_terminate_details_live_row(
+        &slice.rows[0]
+    ));
 }

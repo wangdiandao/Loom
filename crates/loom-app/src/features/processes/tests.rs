@@ -10,7 +10,10 @@ use gpui_kit::{
     Render, SharedString, Styled as _, TestAppContext, VisualTestContext, Window, div, point, px,
     size,
 };
-use loom_types::{ProcessCategory, ProcessKey, ProcessRowKind};
+use loom_types::{
+    CapabilityFlags, ProcessCategory, ProcessKey, ProcessLifecycleState, ProcessProtectionLevel,
+    ProcessProtectionSigner, ProcessRowKind, SignatureStatus,
+};
 
 use super::ProcessesView;
 use super::columns::{
@@ -88,7 +91,15 @@ impl TableDelegate for LiveMetricDelegate {
             pid: row_ix as u32,
             create_time_100ns: 1,
         };
-        build_process_row_div(Some((kind, key, false)), row_ix, section_bg)
+        build_process_row_div(
+            Some((kind, key, false, ProcessLifecycleState::Normal)),
+            row_ix,
+            section_bg,
+            gpui_kit::transparent_black(),
+            gpui_kit::transparent_black(),
+            cx.theme().muted_foreground,
+            false,
+        )
     }
 
     fn render_td(
@@ -330,6 +341,10 @@ fn processes_view_ime_search_copy_export_and_diagnostics(cx: &mut TestAppContext
                 gpu_dedicated_bytes: 0,
                 parent_key: None,
                 leak_warning: None,
+                lifecycle: ProcessLifecycleState::Normal,
+                protection: ProcessProtectionLevel::None,
+                signature_status: SignatureStatus::Unknown,
+                signer_name: None,
             },
             ProcessRowProjection {
                 kind: ProcessRowKind::Process,
@@ -364,6 +379,10 @@ fn processes_view_ime_search_copy_export_and_diagnostics(cx: &mut TestAppContext
                     current_value: 1600,
                     baseline_value: 1000,
                 }),
+                lifecycle: ProcessLifecycleState::New,
+                protection: ProcessProtectionLevel::None,
+                signature_status: SignatureStatus::Verified,
+                signer_name: Some(Arc::from("Microsoft Corporation")),
             },
             ProcessRowProjection {
                 kind: ProcessRowKind::Process,
@@ -393,6 +412,10 @@ fn processes_view_ime_search_copy_export_and_diagnostics(cx: &mut TestAppContext
                 gpu_dedicated_bytes: 0,
                 parent_key: None,
                 leak_warning: None,
+                lifecycle: ProcessLifecycleState::Normal,
+                protection: ProcessProtectionLevel::None,
+                signature_status: SignatureStatus::Verified,
+                signer_name: Some(Arc::from("Microsoft Windows")),
             },
         ],
         ..Default::default()
@@ -517,6 +540,10 @@ fn processes_viewport_fingerprint_detects_visible_changes_and_ignores_offscreen_
         gpu_dedicated_bytes: 0,
         parent_key: None,
         leak_warning: None,
+        lifecycle: ProcessLifecycleState::Normal,
+        protection: ProcessProtectionLevel::None,
+        signature_status: SignatureStatus::Unknown,
+        signer_name: None,
     };
 
     let layout = TableColumnLayout::new(ProcessColumn::default_specs());
@@ -535,6 +562,7 @@ fn processes_viewport_fingerprint_detects_visible_changes_and_ignores_offscreen_
         &visible_rows,
         &visible_cols,
         None,
+        None,
         ResourceDisplayMode::Values,
         ResourceDisplayMode::Values,
         ResourceDisplayMode::Values,
@@ -547,6 +575,7 @@ fn processes_viewport_fingerprint_detects_visible_changes_and_ignores_offscreen_
             &layout,
             &visible_rows,
             &visible_cols,
+            None,
             None,
             ResourceDisplayMode::Values,
             ResourceDisplayMode::Values,
@@ -565,6 +594,7 @@ fn processes_viewport_fingerprint_detects_visible_changes_and_ignores_offscreen_
             &visible_rows,
             &visible_cols,
             None,
+            None,
             ResourceDisplayMode::Values,
             ResourceDisplayMode::Values,
             ResourceDisplayMode::Values,
@@ -581,6 +611,7 @@ fn processes_viewport_fingerprint_detects_visible_changes_and_ignores_offscreen_
             &visible_rows,
             &visible_cols,
             None,
+            None,
             ResourceDisplayMode::Values,
             ResourceDisplayMode::Values,
             ResourceDisplayMode::Values,
@@ -595,6 +626,7 @@ fn processes_viewport_fingerprint_detects_visible_changes_and_ignores_offscreen_
         &visible_rows,
         &visible_cols,
         None,
+        None,
         ResourceDisplayMode::Values,
         ResourceDisplayMode::Values,
         ResourceDisplayMode::Values,
@@ -608,11 +640,42 @@ fn processes_viewport_fingerprint_detects_visible_changes_and_ignores_offscreen_
         &visible_rows,
         &visible_cols,
         Some(2),
+        None,
         ResourceDisplayMode::Values,
         ResourceDisplayMode::Values,
         ResourceDisplayMode::Values,
     );
     assert_ne!(fp_cpu, fp_sel);
+
+    // Lifecycle & PPL protection changes on visible rows invalidate the fingerprint.
+    slice.rows[2].lifecycle = ProcessLifecycleState::New;
+    let fp_new = compute_processes_viewport_fingerprint(
+        &slice,
+        &layout,
+        &visible_rows,
+        &visible_cols,
+        Some(2),
+        None,
+        ResourceDisplayMode::Values,
+        ResourceDisplayMode::Values,
+        ResourceDisplayMode::Values,
+    );
+    assert_ne!(fp_sel, fp_new);
+
+    slice.rows[2].protection =
+        ProcessProtectionLevel::ProtectedLight(ProcessProtectionSigner::Antimalware);
+    let fp_ppl = compute_processes_viewport_fingerprint(
+        &slice,
+        &layout,
+        &visible_rows,
+        &visible_cols,
+        Some(2),
+        None,
+        ResourceDisplayMode::Values,
+        ResourceDisplayMode::Values,
+        ResourceDisplayMode::Values,
+    );
+    assert_ne!(fp_new, fp_ppl);
 }
 
 #[gpui_kit::test]
@@ -711,18 +774,23 @@ fn processes_view_right_click_column_coord_long_cmdline_cap_and_viewport_dirty_s
                 gpu_dedicated_bytes: 0,
                 parent_key: None,
                 leak_warning: None,
+                lifecycle: ProcessLifecycleState::Normal,
+                protection: ProcessProtectionLevel::None,
+                signature_status: SignatureStatus::Unknown,
+                signer_name: None,
             })
             .collect()
     };
 
     let platform = store.read_with(&vcx, |s, _| s.snapshot().platform);
+    let caps = store.read_with(&vcx, |s, _| s.snapshot().capabilities);
     let slice_v1 = Arc::new(ProcessTableSlice {
         revision: 100,
         rows: make_rows(10, 10),
         ..Default::default()
     });
     let notified_v1 = view.update(&mut vcx, |this, cx| {
-        this.commit_snapshot(100, Arc::clone(&slice_v1), platform, cx)
+        this.commit_snapshot(100, Arc::clone(&slice_v1), platform, caps, cx)
     });
     assert!(notified_v1, "initial commit must notify TableState");
     vcx.update(|window, cx| window.draw(cx).clear(cx));
@@ -797,7 +865,7 @@ fn processes_view_right_click_column_coord_long_cmdline_cap_and_viewport_dirty_s
         ..Default::default()
     });
     let notified_v2 = view.update(&mut vcx, |this, cx| {
-        this.commit_snapshot(101, slice_v2, platform, cx)
+        this.commit_snapshot(101, slice_v2, platform, caps, cx)
     });
     assert!(
         !notified_v2,
@@ -811,7 +879,7 @@ fn processes_view_right_click_column_coord_long_cmdline_cap_and_viewport_dirty_s
         ..Default::default()
     });
     let notified_v3 = view.update(&mut vcx, |this, cx| {
-        this.commit_snapshot(102, slice_v3, platform, cx)
+        this.commit_snapshot(102, slice_v3, platform, caps, cx)
     });
     assert!(notified_v3, "visible row CPU change must notify TableState");
 
@@ -825,7 +893,7 @@ fn processes_view_right_click_column_coord_long_cmdline_cap_and_viewport_dirty_s
         ..Default::default()
     });
     view.update(&mut vcx, |this, cx| {
-        this.commit_snapshot(103, slice_v4, platform, cx);
+        this.commit_snapshot(103, slice_v4, platform, caps, cx);
     });
     vcx.run_until_parked();
     assert_eq!(
@@ -947,6 +1015,7 @@ fn processes_view_expanded_group_header_and_leader_render_and_anchor_independent
     vcx.run_until_parked();
 
     let platform = store.read_with(&vcx, |s, _| s.snapshot().platform);
+    let caps = store.read_with(&vcx, |s, _| s.snapshot().capabilities);
     let mib = 1024 * 1024;
     let leader_key = ProcessKey::new(200, 100_000);
     let make_row = |key: ProcessKey,
@@ -995,6 +1064,10 @@ fn processes_view_expanded_group_header_and_leader_render_and_anchor_independent
             current_value: 2000,
             baseline_value: 1000,
         }),
+        lifecycle: ProcessLifecycleState::Normal,
+        protection: ProcessProtectionLevel::None,
+        signature_status: SignatureStatus::Unknown,
+        signer_name: None,
     };
 
     let section_header = ProcessRowProjection {
@@ -1028,6 +1101,10 @@ fn processes_view_expanded_group_header_and_leader_render_and_anchor_independent
         gpu_dedicated_bytes: 0,
         parent_key: None,
         leak_warning: None,
+        lifecycle: ProcessLifecycleState::Normal,
+        protection: ProcessProtectionLevel::None,
+        signature_status: SignatureStatus::Unknown,
+        signer_name: None,
     };
 
     let expanded_slice = Arc::new(ProcessTableSlice {
@@ -1092,7 +1169,7 @@ fn processes_view_expanded_group_header_and_leader_render_and_anchor_independent
     // 1. Rendering an expanded group header + its leader member row (both carrying status badges
     //    and leak warnings) must succeed with zero duplicate GPUI element IDs.
     view.update(&mut vcx, |this, cx| {
-        this.commit_snapshot(10, Arc::clone(&expanded_slice), platform, cx);
+        this.commit_snapshot(10, Arc::clone(&expanded_slice), platform, caps, cx);
     });
     vcx.update(|window, cx| window.draw(cx).clear(cx));
 
@@ -1128,7 +1205,7 @@ fn processes_view_expanded_group_header_and_leader_render_and_anchor_independent
         ..Default::default()
     });
     view.update(&mut vcx, |this, cx| {
-        this.commit_snapshot(11, reordered_expanded, platform, cx);
+        this.commit_snapshot(11, reordered_expanded, platform, caps, cx);
     });
     vcx.run_until_parked();
     assert_eq!(table.read_with(&vcx, |t, _| t.selected_row()), Some(4));
@@ -1156,10 +1233,59 @@ fn processes_view_expanded_group_header_and_leader_render_and_anchor_independent
         ..Default::default()
     });
     view.update(&mut vcx, |this, cx| {
-        this.commit_snapshot(12, collapsed_slice, platform, cx);
+        this.commit_snapshot(12, collapsed_slice, platform, caps, cx);
     });
     vcx.run_until_parked();
     vcx.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(table.read_with(&vcx, |t, _| t.selected_row()), Some(1));
     assert!(table.read_with(&vcx, |t, _| t.delegate().selected_is_group_header));
+
+    // 5. set_highlighted_key selects, highlights, and scrolls to a target ProcessKey cleanly.
+    view.update(&mut vcx, |this, cx| {
+        this.set_highlighted_key(Some(leader_key), cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        table.read_with(&vcx, |t, _| t.delegate().highlighted_key),
+        Some(leader_key)
+    );
+    assert_eq!(
+        table.read_with(&vcx, |t, _| t.delegate().pending_scroll_key),
+        None
+    );
+
+    // 6. Terminated ghost rows and PPL-protected rows disable End Task.
+    let mut terminated_row = make_row(
+        ProcessKey::new(300, 200_000),
+        0,
+        false,
+        false,
+        false,
+        0,
+        0,
+        0,
+        ProcessStatusFlags::empty(),
+        false,
+    );
+    terminated_row.lifecycle = ProcessLifecycleState::Terminated;
+    assert!(!super::state::can_terminate_process(&terminated_row));
+
+    let mut ppl_row = make_row(
+        ProcessKey::new(301, 200_001),
+        0,
+        false,
+        false,
+        false,
+        0,
+        0,
+        0,
+        ProcessStatusFlags::empty(),
+        false,
+    );
+    ppl_row.protection = ProcessProtectionLevel::ProtectedLight(ProcessProtectionSigner::WinTcb);
+    assert!(!super::state::can_terminate_process(&ppl_row));
+    assert!(!super::state::is_efficiency_mode_eligible(
+        &ppl_row,
+        CapabilityFlags::ECO_MODE
+    ));
 }

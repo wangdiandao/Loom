@@ -4,6 +4,7 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -21,9 +22,11 @@ use loom_types::{CapabilityFlags, ProcessStatusFlags, UacVirtualization};
 
 use crate::bridge::{UiCommands, UiStore};
 use crate::features::table_columns::{
-    CopyRowFields, build_copy_submenu, can_restart_desktop_shell, can_suspend_or_resume_process,
+    CopyRowFields, SharedProcessMenuTarget, append_close_and_restart_items,
+    append_inspect_process_item, append_io_page_priority_submenus, append_security_and_rule_items,
+    build_copy_submenu, can_restart_desktop_shell, can_suspend_or_resume_live_process,
     dispatch_ignore_leak_path, dispatch_restart_explorer, dispatch_suspend_or_resume,
-    leak_ignore_target,
+    is_ppl_protected, is_terminated_row, leak_ignore_target, notify_ppl_protected,
 };
 use crate::i18n;
 use crate::shell::{ShellHandle, dialogs};
@@ -32,19 +35,26 @@ use super::affinity_dialog;
 use super::delegate::DetailsTableDelegate;
 use super::state::{
     PRIORITY_MENU_ORDER, ProcessActionTarget, can_set_affinity, can_set_priority,
-    can_terminate_details_row, is_critical_or_system_process, is_eco_mode_eligible,
+    can_terminate_details_target, is_critical_or_system_process, is_eco_mode_eligible,
 };
 use super::wait_chain_dialog;
 
-/// Terminates a process immediately for standard user processes, or opens the shared
-/// high-risk confirmation dialog for critical/system processes.
+/// Terminates a process immediately for standard user processes, guards terminated ghost rows
+/// and kernel-protected PPL processes, or opens the confirmation dialog for critical/system processes.
 pub(super) fn request_end_task(
     store: &Entity<UiStore>,
     target: &ProcessActionTarget,
     window: &mut Window,
     cx: &mut App,
 ) {
-    if !can_terminate_details_row(target.status) {
+    if is_terminated_row(target.lifecycle) {
+        return;
+    }
+    if is_ppl_protected(target.protection) {
+        notify_ppl_protected(target.protection, window, cx);
+        return;
+    }
+    if !can_terminate_details_target(target) {
         return;
     }
     if !is_critical_or_system_process(target.status) {
@@ -70,7 +80,14 @@ pub(super) fn open_end_process_tree_dialog(
     window: &mut Window,
     cx: &mut App,
 ) {
-    if !can_terminate_details_row(target.status) {
+    if is_terminated_row(target.lifecycle) {
+        return;
+    }
+    if is_ppl_protected(target.protection) {
+        notify_ppl_protected(target.protection, window, cx);
+        return;
+    }
+    if !can_terminate_details_target(target) {
         return;
     }
     let store = store.clone();
@@ -178,8 +195,12 @@ pub(super) fn build_row_context_menu(
 ) -> PopupMenu {
     let key = target.key;
     let current_priority = target.priority;
-    let can_terminate = can_terminate_details_row(target.status);
-    let is_kernel_or_idle = !can_terminate;
+    let is_terminated = is_terminated_row(target.lifecycle);
+    let is_ppl = is_ppl_protected(target.protection);
+    let can_terminate = can_terminate_details_target(target);
+    let is_kernel_or_idle = target
+        .status
+        .intersects(ProcessStatusFlags::SYSTEM_IDLE | ProcessStatusFlags::KERNEL);
     let eco_supported = capabilities.contains(CapabilityFlags::ECO_MODE);
     let suspend_supported = capabilities.contains(CapabilityFlags::SUSPEND_RESUME);
     let wait_chain_supported = capabilities.contains(CapabilityFlags::WAIT_CHAIN);
@@ -187,12 +208,19 @@ pub(super) fn build_row_context_menu(
     let uac_supported = capabilities.contains(CapabilityFlags::UAC_VIRTUALIZATION);
     let debugger_supported = capabilities.contains(CapabilityFlags::DEBUGGER_ATTACH);
     let eco_enabled = target.status.contains(ProcessStatusFlags::EFFICIENCY_MODE);
-    let eco_eligible = is_eco_mode_eligible(target.status, capabilities);
+    let eco_eligible =
+        !is_terminated && !is_ppl && is_eco_mode_eligible(target.status, capabilities);
     let is_suspended = target.status.contains(ProcessStatusFlags::SUSPENDED);
-    let suspend_eligible = can_suspend_or_resume_process(key.pid, target.status, capabilities);
-    let can_restart_shell = can_restart_desktop_shell(target.status, capabilities);
-    let leak_ignore = target
-        .has_leak_warning
+    let suspend_eligible = can_suspend_or_resume_live_process(
+        key.pid,
+        target.status,
+        target.lifecycle,
+        target.protection,
+        capabilities,
+    );
+    let can_restart_shell =
+        !is_terminated && can_restart_desktop_shell(target.status, capabilities);
+    let leak_ignore = (!is_terminated && target.has_leak_warning)
         .then(|| leak_ignore_target(target.exe_path.as_deref(), &target.name))
         .flatten();
     let uac_enabled = target.uac_virtualization == UacVirtualization::Enabled;
@@ -200,9 +228,22 @@ pub(super) fn build_row_context_menu(
         target.uac_virtualization,
         UacVirtualization::Enabled | UacVirtualization::Disabled
     );
-    let priority_allowed = can_set_priority(target.status, capabilities);
-    let affinity_allowed = can_set_affinity(target.status, capabilities);
+    let priority_allowed =
+        !is_terminated && !is_ppl && can_set_priority(target.status, capabilities);
+    let affinity_allowed =
+        !is_terminated && !is_ppl && can_set_affinity(target.status, capabilities);
     let has_exe_path = target.exe_path.is_some();
+
+    let shared_target = SharedProcessMenuTarget {
+        key,
+        name: Arc::clone(&target.name),
+        exe_path: target.exe_path.clone(),
+        status: target.status,
+        lifecycle: target.lifecycle,
+        protection: target.protection,
+        io_priority: target.io_priority,
+        page_priority: target.page_priority,
+    };
 
     let store_end = store.clone();
     let target_end = target.clone();
@@ -226,7 +267,8 @@ pub(super) fn build_row_context_menu(
     let store_search = store.clone();
     let search_query = target.name.to_string();
     let shell_services = shell_handle.clone();
-    let can_jump_services = key.pid > 0 && capabilities.contains(CapabilityFlags::SERVICES);
+    let can_jump_services =
+        !is_terminated && key.pid > 0 && capabilities.contains(CapabilityFlags::SERVICES);
 
     let priority_submenu = PopupMenu::build(window, cx, move |mut submenu, _window, _cx| {
         for level in PRIORITY_MENU_ORDER {
@@ -245,7 +287,8 @@ pub(super) fn build_row_context_menu(
 
     let copy_submenu = build_copy_submenu(copy_fields, window, cx);
 
-    let mut menu = menu
+    let mut menu = append_inspect_process_item(menu, shell_handle, key, target.lifecycle)
+        .separator()
         .item(
             PopupMenuItem::new(i18n::tr("details.menu_end_task"))
                 .icon(IconName::CircleX)
@@ -262,6 +305,8 @@ pub(super) fn build_row_context_menu(
                     open_end_process_tree_dialog(&store_tree, &target_tree, window, cx);
                 }),
         );
+
+    menu = append_close_and_restart_items(menu, store, &shared_target);
 
     if suspend_supported {
         let store_suspend = store.clone();
@@ -291,26 +336,25 @@ pub(super) fn build_row_context_menu(
         );
     }
 
-    menu = menu
-        .separator()
-        .item(
-            PopupMenuItem::submenu(i18n::tr("details.menu_set_priority"), priority_submenu)
-                .icon(IconName::ChevronsUpDown),
-        )
-        .item(
-            PopupMenuItem::new(i18n::tr("details.menu_set_affinity"))
-                .icon(IconName::Cpu)
-                .disabled(!affinity_allowed)
-                .on_click(move |_, window, cx| {
-                    affinity_dialog::open_set_affinity_dialog(
-                        store_affinity.clone(),
-                        key,
-                        affinity_name.clone(),
-                        window,
-                        cx,
-                    );
-                }),
-        );
+    menu = menu.separator().item(
+        PopupMenuItem::submenu(i18n::tr("details.menu_set_priority"), priority_submenu)
+            .icon(IconName::ChevronsUpDown),
+    );
+    menu = append_io_page_priority_submenus(menu, store, &shared_target, capabilities, window, cx);
+    menu = menu.item(
+        PopupMenuItem::new(i18n::tr("details.menu_set_affinity"))
+            .icon(IconName::Cpu)
+            .disabled(!affinity_allowed)
+            .on_click(move |_, window, cx| {
+                affinity_dialog::open_set_affinity_dialog(
+                    store_affinity.clone(),
+                    key,
+                    affinity_name.clone(),
+                    window,
+                    cx,
+                );
+            }),
+    );
 
     if eco_supported {
         menu = menu.item(
@@ -335,6 +379,7 @@ pub(super) fn build_row_context_menu(
     }
 
     if wait_chain_supported || minidump_supported || uac_supported || debugger_supported {
+        let diag_blocked = is_terminated || is_kernel_or_idle || is_ppl;
         menu = menu.separator();
         if wait_chain_supported {
             let store_wct = store.clone();
@@ -342,7 +387,7 @@ pub(super) fn build_row_context_menu(
             menu = menu.item(
                 PopupMenuItem::new(i18n::tr("details.menu_analyze_wait_chain"))
                     .icon(IconName::Search)
-                    .disabled(is_kernel_or_idle)
+                    .disabled(diag_blocked)
                     .on_click(move |_, window, cx| {
                         wait_chain_dialog::open_wait_chain_dialog(
                             store_wct.clone(),
@@ -360,7 +405,7 @@ pub(super) fn build_row_context_menu(
             menu = menu.item(
                 PopupMenuItem::new(i18n::tr("details.menu_create_dump"))
                     .icon(IconName::File)
-                    .disabled(is_kernel_or_idle)
+                    .disabled(diag_blocked)
                     .on_click(move |_, window, cx| {
                         dialogs::open_minidump_dialog(
                             store_dump.clone(),
@@ -377,7 +422,7 @@ pub(super) fn build_row_context_menu(
             menu = menu.item(
                 PopupMenuItem::new(i18n::tr("details.menu_uac_virtualization"))
                     .checked(uac_enabled)
-                    .disabled(!uac_toggleable || is_kernel_or_idle)
+                    .disabled(!uac_toggleable || diag_blocked)
                     .on_click(move |_, _, cx| {
                         UiCommands::set_uac_virtualization(&store_uac, key, !uac_enabled, cx);
                     }),
@@ -388,7 +433,7 @@ pub(super) fn build_row_context_menu(
             menu = menu.item(
                 PopupMenuItem::new(i18n::tr("details.menu_attach_debugger"))
                     .icon(IconName::SquareTerminal)
-                    .disabled(is_kernel_or_idle)
+                    .disabled(diag_blocked)
                     .on_click(move |_, _, cx| {
                         UiCommands::attach_debugger(&store_dbg, key, cx);
                     }),
@@ -396,12 +441,17 @@ pub(super) fn build_row_context_menu(
         }
     }
 
-    menu.separator()
+    menu = menu
+        .separator()
         .item(
             PopupMenuItem::submenu(i18n::tr("proc_ux_copy_submenu"), copy_submenu)
                 .icon(Icon::new(AssetIconName::Copy)),
         )
-        .separator()
+        .separator();
+
+    menu = append_security_and_rule_items(menu, store, &shared_target, cx);
+
+    menu.separator()
         .item(
             PopupMenuItem::new(i18n::tr("details.menu_open_file_location"))
                 .icon(IconName::FolderOpen)

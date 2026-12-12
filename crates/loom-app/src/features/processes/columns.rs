@@ -3,10 +3,14 @@
 
 use std::ops::Range;
 
-use gpui_kit::{Div, Hsla, InteractiveElement as _, SharedString, Stateful, Styled as _, div};
+use gpui_kit::component::StyledExt as _;
+use gpui_kit::{
+    Div, Hsla, InteractiveElement as _, SharedString, Stateful, Styled as _, div,
+    prelude::FluentBuilder as _,
+};
 use loom_types::{
-    PlatformProfile, ProcessCategory, ProcessKey, ProcessRowKind, ProcessRowProjection,
-    ProcessSortColumn, ProcessTableSlice, ResourceDisplayMode,
+    PlatformProfile, ProcessCategory, ProcessKey, ProcessLifecycleState, ProcessRowKind,
+    ProcessRowProjection, ProcessSortColumn, ProcessTableSlice, ResourceDisplayMode,
 };
 use loom_ui_kit::{
     HeatmapLevel, StatusLabels, quantize_bytes_display, quantize_net_bps_display,
@@ -170,21 +174,35 @@ pub(super) fn find_row_index_fast(
 /// Must not attach `.hover(...)` because `TableState::render_table_row` unconditionally
 /// registers its own hover style on the returned element.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_process_row_div(
-    row: Option<(ProcessRowKind, ProcessKey, bool)>,
+    row: Option<(ProcessRowKind, ProcessKey, bool, ProcessLifecycleState)>,
     row_ix: usize,
     section_bg: Hsla,
+    lifecycle_bg: Hsla,
+    highlight_bg: Hsla,
+    terminated_fg: Hsla,
+    is_highlighted: bool,
 ) -> Stateful<Div> {
-    let Some((kind, key, is_group_header)) = row else {
+    let Some((kind, key, is_group_header, lifecycle)) = row else {
         return div().id(("proc-empty", row_ix));
     };
     match kind {
         ProcessRowKind::SectionHeader { .. } => {
             div().id(("proc-section", row_ix)).bg(section_bg).text_xs()
         }
-        ProcessRowKind::Process => div()
-            .id(("proc-row", stable_row_id(key, is_group_header)))
-            .text_xs(),
+        ProcessRowKind::Process => {
+            let is_terminated = lifecycle == ProcessLifecycleState::Terminated;
+            div()
+                .id(("proc-row", stable_row_id(key, is_group_header)))
+                .text_xs()
+                .when(is_highlighted, |s| s.bg(highlight_bg).font_medium())
+                .when(
+                    !is_highlighted && lifecycle != ProcessLifecycleState::Normal,
+                    |s| s.bg(lifecycle_bg),
+                )
+                .when(is_terminated, |s| s.text_color(terminated_fg))
+        }
     }
 }
 
@@ -263,6 +281,7 @@ pub(super) fn compute_processes_viewport_fingerprint(
     visible_rows: &Range<usize>,
     visible_cols: &Range<usize>,
     selected_idx: Option<usize>,
+    highlighted_key: Option<ProcessKey>,
     mem_mode: ResourceDisplayMode,
     disk_mode: ResourceDisplayMode,
     net_mode: ResourceDisplayMode,
@@ -278,6 +297,13 @@ pub(super) fn compute_processes_viewport_fingerprint(
     h.write_u8(slice.sort_column as u8);
     h.write_u8(slice.sort_direction as u8);
     h.write_usize(selected_idx.unwrap_or(usize::MAX));
+    if let Some(hk) = highlighted_key {
+        h.write_u8(1);
+        h.write_u32(hk.pid);
+        h.write_u64(hk.create_time_100ns);
+    } else {
+        h.write_u8(0);
+    }
     h.write_u8(mem_mode as u8);
     h.write_u8(disk_mode as u8);
     h.write_u8(net_mode as u8);
@@ -302,6 +328,11 @@ pub(super) fn compute_processes_viewport_fingerprint(
                 h.write_u16(row.depth);
                 h.write_bool(row.has_children);
                 h.write_bool(row.is_expanded);
+                h.write_u8(row.lifecycle as u8);
+                h.write_bool(row.protection.is_protected());
+                h.write_bool(row.protection.is_ppl());
+                h.write_u8(row.protection.signer().map_or(0, |s| s as u8));
+                h.write_u8(row.signature_status as u8);
 
                 for (col_ix, spec) in visible_specs.iter().enumerate() {
                     if col_ix < 64 && (cols_mask & (1u64 << col_ix)) == 0 {
