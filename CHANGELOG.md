@@ -4,6 +4,10 @@ See [versioning and releases](docs/release.md) for the versioning policy and rel
 
 ## Unreleased
 
+## 0.1.6 - 2026-12-13
+
+Changes since [v0.1.5](https://github.com/wangdiandao/Loom/releases/tag/v0.1.5).
+
 ### Added
 
 - **Process security & protection visibility**: Added `ProcessProtectionInformation` (class `61`) detection to display Protected Process Light (`PPL`) badges and suppress futile UAC elevation prompts on kernel-protected processes, plus local offline Authenticode signature verification (`WinVerifyTrust` / `CryptCATAdmin*` with mandatory `WTD_CACHE_ONLY_URL_RETRIEVAL`, cached in the slow-lane executable asset cache) to distinguish verified signers from unverified PE `CompanyName`.
@@ -20,6 +24,12 @@ See [versioning and releases](docs/release.md) for the versioning policy and rel
 ### Fixed
 
 - Changed Hold-`Ctrl` from pausing all background sampling to freezing table row order across live tables (`Processes`, `Details`, `Users`, and `App History`) so real-time metrics and Performance charts continue refreshing normally while row ordering stays locked.
+
+### Contributors
+
+- [@wangdiandao](https://github.com/wangdiandao)
+
+**Full Changelog** [`v0.1.5...v0.1.6`](https://github.com/wangdiandao/Loom/compare/v0.1.5...v0.1.6)
 
 ## 0.1.5 - 2026-12-08
 
