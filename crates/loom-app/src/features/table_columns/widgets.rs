@@ -4,6 +4,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::component::table::{DataTable, TableDelegate, TableState};
@@ -17,10 +18,17 @@ use gpui_kit::{
     MouseButton, ParentElement as _, Pixels, Render, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
-use loom_types::{LeakWarning, ProcessKey};
-use loom_ui_kit::{DEFAULT_CELL_PREVIEW_CHARS, MetricDisplay, RowTextCache};
+use loom_types::{LeakWarning, ProcessKey, ProcessProtectionLevel, SignatureStatus};
+use loom_ui_kit::{
+    DEFAULT_CELL_PREVIEW_CHARS, LoomSemanticColors, MetricDisplay, RowTextCache,
+    format_protection_badge,
+};
 
 use crate::i18n;
+
+use super::process_controls::{
+    protection_tooltip_text, signature_status_label, signature_status_short_label,
+};
 
 /// Thin GPUI entity isolating [`DataTable`] (`RenderOnce`) from parent page toolbars.
 ///
@@ -527,4 +535,153 @@ pub(crate) fn render_ime_preedit_badge(
         .text_xs()
         .text_color(primary)
         .child(text)
+}
+
+/// Renders a compact shield icon badge for kernel-protected (PPL / PP) processes
+/// with a hover tooltip explaining the protection tier.
+pub(crate) fn ppl_protection_icon_badge(
+    id: (&'static str, usize),
+    protection: ProcessProtectionLevel,
+    semantic: &LoomSemanticColors,
+) -> Option<AnyElement> {
+    let tooltip_text = SharedString::from(protection_tooltip_text(protection)?);
+    Some(
+        h_flex()
+            .id(id)
+            .size(px(20.0))
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(semantic.protection_bg)
+            .aria_label(tooltip_text.clone())
+            .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+            .child(
+                Icon::new(AssetIconName::Shield)
+                    .xsmall()
+                    .text_color(semantic.protection_fg),
+            )
+            .into_any_element(),
+    )
+}
+
+/// Renders a labeled pill badge (`PPL-WinTcb`, `PP-Windows`, etc.) for Details and Inspector views.
+pub(crate) fn ppl_protection_pill(
+    id: (&'static str, usize),
+    protection: ProcessProtectionLevel,
+    semantic: &LoomSemanticColors,
+    radius: Pixels,
+) -> Option<AnyElement> {
+    let label = SharedString::from(format_protection_badge(protection)?);
+    let tooltip_text = SharedString::from(protection_tooltip_text(protection)?);
+    Some(
+        h_flex()
+            .id(id)
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .px_1p5()
+            .py_0p5()
+            .rounded(radius)
+            .bg(semantic.protection_bg)
+            .text_xs()
+            .font_medium()
+            .text_color(semantic.protection_fg)
+            .aria_label(tooltip_text.clone())
+            .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+            .child(
+                Icon::new(AssetIconName::Shield)
+                    .size(px(11.0))
+                    .flex_shrink_0()
+                    .text_color(semantic.protection_fg),
+            )
+            .child(label)
+            .into_any_element(),
+    )
+}
+
+/// Renders a compact Verified / Untrusted Authenticode signature icon indicator for Processes rows.
+pub(crate) fn signature_icon_badge(
+    id: (&'static str, usize),
+    status: SignatureStatus,
+    signer: Option<&str>,
+    semantic: &LoomSemanticColors,
+) -> Option<AnyElement> {
+    let (bg, fg, icon) = match status {
+        SignatureStatus::Verified => (
+            semantic.sig_verified_bg,
+            semantic.sig_verified_fg,
+            IconName::CircleCheck,
+        ),
+        SignatureStatus::Invalid | SignatureStatus::Distrusted => (
+            semantic.sig_untrusted_bg,
+            semantic.sig_untrusted_fg,
+            IconName::TriangleAlert,
+        ),
+        SignatureStatus::Unsigned | SignatureStatus::Unknown => return None,
+    };
+    let tooltip_text = SharedString::from(signature_status_label(status, signer));
+    Some(
+        h_flex()
+            .id(id)
+            .size(px(20.0))
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(bg)
+            .aria_label(tooltip_text.clone())
+            .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+            .child(Icon::new(icon).xsmall().text_color(fg))
+            .into_any_element(),
+    )
+}
+
+/// Renders a labeled Authenticode signature pill for Details and Process Inspector views.
+pub(crate) fn signature_pill(
+    id: (&'static str, usize),
+    status: SignatureStatus,
+    signer: Option<&str>,
+    semantic: &LoomSemanticColors,
+    radius: Pixels,
+) -> Option<AnyElement> {
+    let (bg, fg, icon) = match status {
+        SignatureStatus::Verified => (
+            semantic.sig_verified_bg,
+            semantic.sig_verified_fg,
+            IconName::CircleCheck,
+        ),
+        SignatureStatus::Unsigned | SignatureStatus::Invalid | SignatureStatus::Distrusted => (
+            semantic.sig_untrusted_bg,
+            semantic.sig_untrusted_fg,
+            IconName::TriangleAlert,
+        ),
+        SignatureStatus::Unknown => return None,
+    };
+    let label = SharedString::from(signature_status_short_label(status));
+    let tooltip_text = SharedString::from(signature_status_label(status, signer));
+    Some(
+        h_flex()
+            .id(id)
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .px_1p5()
+            .py_0p5()
+            .rounded(radius)
+            .bg(bg)
+            .text_xs()
+            .font_medium()
+            .text_color(fg)
+            .aria_label(tooltip_text.clone())
+            .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+            .child(
+                Icon::new(icon)
+                    .size(px(11.0))
+                    .flex_shrink_0()
+                    .text_color(fg),
+            )
+            .child(label)
+            .into_any_element(),
+    )
 }

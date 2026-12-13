@@ -7,6 +7,7 @@ mod shortcuts;
 #[cfg(test)]
 mod tests;
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,8 +26,8 @@ use loom_ui_kit::CachedSemanticColors;
 
 use crate::bootstrap;
 use crate::bridge::{
-    UiCommands, UiStore, UiStoreEvent, UpdateController, UpdateControllerEvent, apply_theme,
-    system_accent_rgb,
+    UiCommandResultEvent, UiCommands, UiStore, UiStoreEvent, UpdateController,
+    UpdateControllerEvent, apply_theme, system_accent_rgb,
 };
 use crate::features::{
     AppHistoryView, DetailsView, PerformanceView, ProcessesView, ServicesView, SettingsView,
@@ -43,6 +44,13 @@ const SEARCH_DEBOUNCE_DURATION: Duration = Duration::from_millis(150);
 
 /// Unique notification type tag for deduplicating on-demand elevation prompts.
 struct ElevationNotice;
+
+/// Optional shell hook invoked when [`NavigationIntent::OpenProcessInspector`] is dispatched.
+///
+/// Allows Stage 3B's `features::inspector` slice (or integration tests) to mount the Process
+/// Inspector dialog/sheet without coupling `shell::window` to `features::inspector` prematurely.
+pub(crate) type InspectorOpener =
+    Rc<dyn Fn(ProcessKey, Entity<UiStore>, ShellHandle, &mut Window, &mut gpui_kit::App)>;
 
 /// Mounted page entity owned by [`AppShell`].
 ///
@@ -77,6 +85,9 @@ pub(crate) struct AppShell {
     last_system_accent: Option<(u8, u8, u8)>,
     semantic_colors: CachedSemanticColors,
     brand_icon: Option<Arc<RenderImage>>,
+    pending_jump_process: Option<ProcessKey>,
+    inspected_process: Option<ProcessKey>,
+    inspector_opener: Option<InspectorOpener>,
     #[cfg(test)]
     search_input_bounds: std::rc::Rc<std::cell::Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
     #[cfg(test)]
@@ -210,6 +221,33 @@ impl AppShell {
             },
         ));
 
+        // Subscribe to structured command completion results (SHA-256 copy + window picker jump).
+        subscriptions.push(cx.subscribe_in(
+            &store,
+            window,
+            |this, _store, event: &UiCommandResultEvent, window, cx| match event {
+                UiCommandResultEvent::FileSha256Computed { path, sha256, .. } => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(sha256.clone()));
+                    let file_name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| path.display().to_string());
+                    let prefix: String = sha256.chars().take(12).collect();
+                    let msg = rust_i18n::t!(
+                        "processes.sha256_copied",
+                        name = file_name.as_str(),
+                        prefix = prefix.as_str()
+                    )
+                    .into_owned();
+                    window.push_notification(Notification::success(msg), cx);
+                }
+                UiCommandResultEvent::WindowPicked(picked) => {
+                    this.handle_window_picked(picked.as_ref(), window, cx);
+                }
+            },
+        ));
+
         // Follow OS light/dark and accent changes automatically when System preference is active.
         let store_for_appearance = store.clone();
         subscriptions.push(window.observe_window_appearance(move |window, cx| {
@@ -317,6 +355,9 @@ impl AppShell {
             last_system_accent: initial_system_accent,
             semantic_colors: CachedSemanticColors::new(),
             brand_icon: brand_icon::brand_titlebar_render_image(),
+            pending_jump_process: None,
+            inspected_process: None,
+            inspector_opener: None,
             #[cfg(test)]
             search_input_bounds: std::rc::Rc::new(
                 std::cell::Cell::new(gpui_kit::Bounds::default()),
@@ -332,6 +373,31 @@ impl AppShell {
     #[cfg(test)]
     pub(crate) const fn current_route(&self) -> Route {
         self.route
+    }
+
+    /// Registers a shell-level callback for opening the Process Inspector UI when
+    /// [`NavigationIntent::OpenProcessInspector`] is received.
+    #[allow(dead_code)]
+    pub(crate) fn set_inspector_opener(&mut self, opener: Option<InspectorOpener>) {
+        self.inspector_opener = opener;
+    }
+
+    /// Returns the most recently targeted [`ProcessKey`] for [`NavigationIntent::JumpToProcess`].
+    #[allow(dead_code)]
+    pub(crate) const fn pending_jump_process(&self) -> Option<ProcessKey> {
+        self.pending_jump_process
+    }
+
+    /// Consumes and clears any pending [`NavigationIntent::JumpToProcess`] target.
+    #[allow(dead_code)]
+    pub(crate) fn take_pending_jump_process(&mut self) -> Option<ProcessKey> {
+        self.pending_jump_process.take()
+    }
+
+    /// Returns the currently inspected [`ProcessKey`] tracked by [`AppShell`], if any.
+    #[allow(dead_code)]
+    pub(crate) const fn inspected_process(&self) -> Option<ProcessKey> {
+        self.inspected_process
     }
 
     /// Navigates to Settings and scrolls directly to the bottom About & Updates card.
@@ -359,8 +425,10 @@ impl AppShell {
     ) -> ActivePage {
         let (route, highlight_details, filter_services_pid) = match intent {
             NavigationIntent::Navigate(route) => (route, None, None),
+            NavigationIntent::JumpToProcess(_) => (Route::Processes, None, None),
             NavigationIntent::JumpToDetails(key) => (Route::Details, Some(key), None),
             NavigationIntent::JumpToServices(pid) => (Route::Services, None, Some(pid)),
+            NavigationIntent::OpenProcessInspector(_) => (Route::Processes, None, None),
             NavigationIntent::OpenAbout => (Route::Settings, None, None),
         };
         match route {
@@ -458,11 +526,46 @@ impl AppShell {
             NavigationIntent::Navigate(route) => {
                 self.navigate_to(route, None, None, window, cx);
             }
+            NavigationIntent::JumpToProcess(key) => {
+                self.pending_jump_process = Some(key);
+                self.navigate_to(Route::Processes, None, None, window, cx);
+                if let ActivePage::Processes(processes) = &self.active_page {
+                    processes.update(cx, |view, cx| {
+                        view.set_highlighted_key(Some(key), cx);
+                    });
+                }
+                // Filter the Processes view to the picked PID so the target process is
+                // immediately visible and selectable even across large process trees.
+                let query = format!("pid:{}", key.pid);
+                self.search_debounce_task = None;
+                self.search_input.update(cx, |state, cx| {
+                    state.set_value(query.clone(), window, cx);
+                });
+                UiCommands::set_search_query(&self.store, query, cx);
+                cx.notify();
+            }
             NavigationIntent::JumpToDetails(key) => {
                 self.navigate_to(Route::Details, Some(key), None, window, cx);
             }
             NavigationIntent::JumpToServices(pid) => {
                 self.navigate_to(Route::Services, None, Some(pid), window, cx);
+            }
+            NavigationIntent::OpenProcessInspector(key) => {
+                self.inspected_process = Some(key);
+                UiCommands::set_inspected_process(&self.store, Some(key), cx);
+                let shell_handle = Self::make_shell_handle(cx);
+                if let Some(opener) = self.inspector_opener.clone() {
+                    opener(key, self.store.clone(), shell_handle, window, cx);
+                } else {
+                    crate::features::open_process_inspector_dialog(
+                        key,
+                        self.store.clone(),
+                        shell_handle,
+                        window,
+                        cx,
+                    );
+                }
+                cx.notify();
             }
             NavigationIntent::OpenAbout => {
                 self.navigate_to(Route::Settings, None, None, window, cx);
@@ -472,6 +575,44 @@ impl AppShell {
                     });
                 }
             }
+        }
+    }
+
+    fn handle_window_picked(
+        &mut self,
+        picked: Option<&loom_engine::PickedWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(picked) = picked else {
+            window.push_notification(
+                Notification::info(i18n::tr("processes.find_window_none")),
+                cx,
+            );
+            return;
+        };
+        let title = if picked.window.title.trim().is_empty() {
+            picked.window.class_name.as_ref()
+        } else {
+            picked.window.title.as_ref()
+        };
+        if let Some(key) = picked.process_key {
+            self.handle_intent(NavigationIntent::JumpToProcess(key), window, cx);
+            let msg = rust_i18n::t!(
+                "processes.find_window_found",
+                title = title,
+                pid = picked.window.pid
+            )
+            .into_owned();
+            window.push_notification(Notification::success(msg), cx);
+        } else {
+            let msg = rust_i18n::t!(
+                "processes.find_window_not_live",
+                title = title,
+                pid = picked.window.pid
+            )
+            .into_owned();
+            window.push_notification(Notification::warning(msg), cx);
         }
     }
 

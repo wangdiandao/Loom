@@ -214,6 +214,10 @@ fn resolve_process_key_by_pid_finds_live_process_row() {
             gpu_dedicated_bytes: 0,
             parent_key: None,
             leak_warning: None,
+            lifecycle: Default::default(),
+            protection: Default::default(),
+            signature_status: Default::default(),
+            signer_name: None,
         });
 
     assert_eq!(

@@ -2,6 +2,7 @@
 //! and end-task confirmation routing for [`super::ProcessesView`].
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
@@ -12,9 +13,11 @@ use loom_types::{CapabilityFlags, ProcessRowProjection, ProcessStatusFlags, Reso
 
 use crate::bridge::{UiCommands, UiStore};
 use crate::features::table_columns::{
-    CopyRowFields, build_copy_submenu, can_restart_desktop_shell, can_suspend_or_resume_process,
+    CopyRowFields, SharedProcessMenuTarget, append_close_and_restart_items,
+    append_inspect_process_item, append_io_page_priority_submenus, append_security_and_rule_items,
+    build_copy_submenu, can_restart_desktop_shell, can_suspend_or_resume_live_process,
     dispatch_ignore_leak_path, dispatch_restart_explorer, dispatch_suspend_or_resume,
-    leak_ignore_target,
+    is_ppl_protected, is_terminated_row, leak_ignore_target, notify_ppl_protected,
 };
 use crate::i18n;
 use crate::shell::{ShellHandle, dialogs};
@@ -25,13 +28,21 @@ use super::state::{
     is_efficiency_mode_eligible, requires_end_task_confirmation, search_online_query,
 };
 
-/// Triggers End Task on `row`, routing system/critical/protected processes through a confirmation dialog.
+/// Triggers End Task on `row`, guarding terminated ghost rows and PPL-protected processes,
+/// and routing system/critical processes through a confirmation dialog.
 pub(super) fn trigger_end_task_for_row(
     store: &Entity<UiStore>,
     row: &ProcessRowProjection,
     window: &mut Window,
     cx: &mut App,
 ) {
+    if is_terminated_row(row.lifecycle) {
+        return;
+    }
+    if is_ppl_protected(row.protection) {
+        notify_ppl_protected(row.protection, window, cx);
+        return;
+    }
     if !can_terminate_process(row) {
         return;
     }
@@ -190,6 +201,8 @@ pub(super) fn build_row_context_menu(
     let minidump_supported = caps.contains(CapabilityFlags::MINIDUMP);
     let debugger_supported = caps.contains(CapabilityFlags::DEBUGGER_ATTACH);
 
+    let is_terminated = is_terminated_row(row.lifecycle);
+    let is_ppl = is_ppl_protected(row.protection);
     let has_children = row.has_children;
     let is_expanded = row.is_expanded;
     let can_end = can_terminate_process(&row);
@@ -199,14 +212,36 @@ pub(super) fn build_row_context_menu(
     let eco_eligible = is_efficiency_mode_eligible(&row, caps);
     let eco_active = row.status.contains(ProcessStatusFlags::EFFICIENCY_MODE);
     let is_suspended = row.status.contains(ProcessStatusFlags::SUSPENDED);
-    let suspend_eligible = can_suspend_or_resume_process(key.pid, row.status, caps);
-    let can_restart_shell = can_restart_desktop_shell(row.status, caps);
-    let leak_ignore = row
-        .leak_warning
-        .as_ref()
-        .and_then(|_| leak_ignore_target(row.exe_path.as_deref(), &row.name));
+    let suspend_eligible = can_suspend_or_resume_live_process(
+        key.pid,
+        row.status,
+        row.lifecycle,
+        row.protection,
+        caps,
+    );
+    let can_restart_shell = !is_terminated && can_restart_desktop_shell(row.status, caps);
+    let leak_ignore = (!is_terminated)
+        .then(|| {
+            row.leak_warning
+                .as_ref()
+                .and_then(|_| leak_ignore_target(row.exe_path.as_deref(), &row.name))
+        })
+        .flatten();
     let exe_path = row.exe_path.clone();
     let query = search_online_query(&row);
+
+    let shared_target = SharedProcessMenuTarget {
+        key,
+        name: Arc::clone(&row.name),
+        exe_path: row.exe_path.clone(),
+        status: row.status,
+        lifecycle: row.lifecycle,
+        protection: row.protection,
+        io_priority: None,
+        page_priority: None,
+    };
+
+    menu = append_inspect_process_item(menu, &shell, key, row.lifecycle).separator();
 
     if has_children {
         let store_expand = store.clone();
@@ -220,11 +255,14 @@ pub(super) fn build_row_context_menu(
         } else {
             IconName::ChevronRight
         };
-        menu = menu.item(PopupMenuItem::new(expand_label).icon(expand_icon).on_click(
-            move |_, _, cx| {
-                UiCommands::toggle_process_expanded(&store_expand, key, cx);
-            },
-        ));
+        menu = menu.item(
+            PopupMenuItem::new(expand_label)
+                .icon(expand_icon)
+                .disabled(is_terminated)
+                .on_click(move |_, _, cx| {
+                    UiCommands::toggle_process_expanded(&store_expand, key, cx);
+                }),
+        );
     }
 
     let store_end = store.clone();
@@ -237,6 +275,8 @@ pub(super) fn build_row_context_menu(
                 trigger_end_task_for_row(&store_end, &row_for_end, window, cx);
             }),
     );
+
+    menu = append_close_and_restart_items(menu, &store, &shared_target);
 
     if suspend_supported {
         let store_suspend = store.clone();
@@ -266,6 +306,12 @@ pub(super) fn build_row_context_menu(
         );
     }
 
+    let has_priority_or_eco = caps.contains(CapabilityFlags::IO_PAGE_PRIORITY) || eco_supported;
+    if has_priority_or_eco {
+        menu = menu.separator();
+        menu = append_io_page_priority_submenus(menu, &store, &shared_target, caps, window, cx);
+    }
+
     if eco_supported {
         let store_eco = store.clone();
         menu = menu.item(
@@ -290,6 +336,7 @@ pub(super) fn build_row_context_menu(
     }
 
     if minidump_supported || debugger_supported {
+        let blocked_diag = is_terminated || is_kernel_or_idle || is_ppl;
         menu = menu.separator();
         if minidump_supported {
             let store_dump = store.clone();
@@ -297,7 +344,7 @@ pub(super) fn build_row_context_menu(
             menu = menu.item(
                 PopupMenuItem::new(i18n::tr("processes.menu_create_dump"))
                     .icon(IconName::File)
-                    .disabled(is_kernel_or_idle)
+                    .disabled(blocked_diag)
                     .on_click(move |_, window, cx| {
                         dialogs::open_minidump_dialog(
                             store_dump.clone(),
@@ -314,7 +361,7 @@ pub(super) fn build_row_context_menu(
             menu = menu.item(
                 PopupMenuItem::new(i18n::tr("processes.menu_attach_debugger"))
                     .icon(IconName::SquareTerminal)
-                    .disabled(is_kernel_or_idle)
+                    .disabled(blocked_diag)
                     .on_click(move |_, _, cx| {
                         UiCommands::attach_debugger(&store_dbg, key, cx);
                     }),
@@ -341,10 +388,13 @@ pub(super) fn build_row_context_menu(
         ))
         .separator();
 
+    menu = append_security_and_rule_items(menu, &store, &shared_target, cx).separator();
+
     let shell_details = shell;
     menu = menu.item(
         PopupMenuItem::new(i18n::tr("processes.jump_to_details"))
             .icon(IconName::ArrowRight)
+            .disabled(is_terminated)
             .on_click(move |_, window, cx| {
                 shell_details.jump_to_details(key, window, cx);
             }),

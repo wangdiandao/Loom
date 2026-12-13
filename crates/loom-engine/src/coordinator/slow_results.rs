@@ -5,11 +5,14 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use loom_pal_api::{PalError, PlatformBackend};
-use loom_types::{AppHistoryRecord, MonitorDomain, ServiceRecord, StartupEntry, UserSessionRecord};
+use loom_types::{
+    AppHistoryRecord, InspectorSectionState, MonitorDomain, ServiceRecord, StartupEntry,
+    UserSessionRecord,
+};
 
 use super::runner::FastLaneRunner;
 use super::{FAILED_PROBE_RETRY_COOLDOWN, SLOW_RESULT_DRAIN_BATCH, SliceUpdateMask};
-use crate::command::CommandEvent;
+use crate::command::{CommandEvent, CommandKind, CommandOutcome, CommandSuccess, PickedWindow};
 use crate::slow_lane::{CircuitBreaker, MgmtDomainRefresh, SlowProbeJob, SlowResult};
 
 impl<B: PlatformBackend> FastLaneRunner<B> {
@@ -120,6 +123,7 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                 self.pending_procs.remove(&key);
                 match result {
                     Ok(meta) => {
+                        let rule_exe_path = meta.exe_path.clone();
                         if let Some(ref exe_path) = meta.exe_path {
                             let target_key = CircuitBreaker::target_key_for_path(exe_path);
                             self.circuit_breaker
@@ -139,6 +143,9 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                             {
                                 self.pending_paths.insert(cache_key);
                             }
+                        }
+                        if self.projection.is_live(key) {
+                            self.maybe_apply_process_rule(key, rule_exe_path.as_deref());
                         }
                         *cold_updated = true;
                     }
@@ -366,7 +373,232 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                 }
                 pending_events.push((event, reply));
             }
+            SlowResult::ProcessPriorityOverrideCompleted {
+                key,
+                io_priority,
+                page_priority,
+                event,
+                reply,
+            } => {
+                if let Some(io) = io_priority {
+                    self.cold_cache.set_io_priority(key, io);
+                    *cold_updated = true;
+                }
+                if let Some(page) = page_priority {
+                    self.cold_cache.set_page_priority(key, page);
+                    *cold_updated = true;
+                }
+                if self.inspected_process == Some(key)
+                    && self.leases.is_active(MonitorDomain::ProcessInspector)
+                    && self.inspector_slice.security_state.is_loaded()
+                {
+                    if let Some(io) = io_priority {
+                        self.inspector_slice.data.security.io_priority = Some(io);
+                    }
+                    if let Some(page) = page_priority {
+                        self.inspector_slice.data.security.page_priority = Some(page);
+                    }
+                    self.stage_inspector_snapshot();
+                    *snapshot_dirty = true;
+                }
+                pending_events.push((event, reply));
+            }
+            SlowResult::WindowPicked { result, reply } => {
+                let (target, outcome) = match result {
+                    Ok(Some(window)) => {
+                        let process_key = self.projection.resolve_pid(window.pid);
+                        (
+                            process_key,
+                            CommandOutcome::Ok(CommandSuccess::WindowPicked(Some(PickedWindow {
+                                window,
+                                process_key,
+                            }))),
+                        )
+                    }
+                    Ok(None) => (None, CommandOutcome::Ok(CommandSuccess::WindowPicked(None))),
+                    Err(err) => (None, CommandOutcome::err(err)),
+                };
+                pending_events.push((
+                    CommandEvent::new(CommandKind::PickWindowAtCursor, target, outcome),
+                    reply,
+                ));
+            }
+            SlowResult::InspectorMutationCompleted {
+                event,
+                reply,
+                refresh_dynamic,
+                refresh_heavy,
+                affected_pid,
+            } => {
+                pending_events.push((event, reply));
+                if self.leases.is_active(MonitorDomain::ProcessInspector)
+                    && let Some(target) = self.inspected_process
+                    && affected_pid.is_none_or(|p| p == target.pid)
+                {
+                    if refresh_dynamic {
+                        self.last_inspector_dynamic_poll = None;
+                    }
+                    if refresh_heavy {
+                        self.inspector_heavy_loaded = false;
+                    }
+                    self.sync_inspector_state(now);
+                }
+            }
+            SlowResult::ProcessRuleApplied { key, applied } => {
+                if let Some(enabled) = applied.efficiency_mode {
+                    self.cold_cache.set_efficiency_mode(key, enabled);
+                    *cold_updated = true;
+                }
+                if let Some(io) = applied.io_priority {
+                    self.cold_cache.set_io_priority(key, io);
+                    *cold_updated = true;
+                }
+                if let Some(page) = applied.page_priority {
+                    self.cold_cache.set_page_priority(key, page);
+                    *cold_updated = true;
+                }
+            }
+            SlowResult::ProcessInspectorDynamicSkipped => {
+                self.inspector_pending_dynamic = false;
+                self.last_inspector_dynamic_poll = None;
+                self.sync_inspector_state(now);
+            }
+            SlowResult::ProcessInspectorDynamic {
+                key,
+                security,
+                threads,
+                connections,
+            } => {
+                self.inspector_pending_dynamic = false;
+                if !self.leases.is_active(MonitorDomain::ProcessInspector)
+                    || self.inspected_process != Some(key)
+                {
+                    if self.leases.is_active(MonitorDomain::ProcessInspector)
+                        && self.inspected_process.is_some()
+                    {
+                        self.sync_inspector_state(now);
+                    }
+                    return;
+                }
+                self.inspector_slice.target = Some(key);
+                self.inspector_slice.data.key = key;
+                let mut exited = false;
+
+                if let Some(sec_res) = security {
+                    self.inspector_security_loaded = true;
+                    match sec_res {
+                        Ok(sec) => {
+                            self.inspector_slice.data.security = sec;
+                            self.inspector_slice.security_state = InspectorSectionState::Loaded;
+                        }
+                        Err(err) => {
+                            if is_process_gone(&err) {
+                                exited = true;
+                            }
+                            self.inspector_slice.security_state = section_state_from_err(&err);
+                        }
+                    }
+                }
+                match threads {
+                    Ok(items) => {
+                        self.inspector_slice.data.threads = items;
+                        self.inspector_slice.threads_state = InspectorSectionState::Loaded;
+                    }
+                    Err(err) => {
+                        if is_process_gone(&err) {
+                            exited = true;
+                        }
+                        self.inspector_slice.threads_state = section_state_from_err(&err);
+                    }
+                }
+                match connections {
+                    Ok(items) => {
+                        self.inspector_slice.data.connections = items;
+                        self.inspector_slice.connections_state = InspectorSectionState::Loaded;
+                    }
+                    Err(err) => {
+                        if is_process_gone(&err) {
+                            exited = true;
+                        }
+                        self.inspector_slice.connections_state = section_state_from_err(&err);
+                    }
+                }
+                if exited {
+                    self.inspector_slice.target_exited = true;
+                    self.next_inspector_tick = None;
+                }
+                self.stage_inspector_snapshot();
+                *snapshot_dirty = true;
+            }
+            SlowResult::ProcessInspectorHeavySkipped => {
+                self.inspector_pending_heavy = false;
+                self.sync_inspector_state(now);
+            }
+            SlowResult::ProcessInspectorHeavy {
+                key,
+                modules,
+                open_files,
+            } => {
+                self.inspector_pending_heavy = false;
+                if !self.leases.is_active(MonitorDomain::ProcessInspector)
+                    || self.inspected_process != Some(key)
+                {
+                    if self.leases.is_active(MonitorDomain::ProcessInspector)
+                        && self.inspected_process.is_some()
+                    {
+                        self.sync_inspector_state(now);
+                    }
+                    return;
+                }
+                self.inspector_heavy_loaded = true;
+                self.inspector_slice.target = Some(key);
+                self.inspector_slice.data.key = key;
+                let mut exited = false;
+
+                match modules {
+                    Ok(items) => {
+                        self.inspector_slice.data.modules = items;
+                        self.inspector_slice.modules_state = InspectorSectionState::Loaded;
+                    }
+                    Err(err) => {
+                        if is_process_gone(&err) {
+                            exited = true;
+                        }
+                        self.inspector_slice.modules_state = section_state_from_err(&err);
+                    }
+                }
+                match open_files {
+                    Ok(items) => {
+                        self.inspector_slice.data.open_files = items;
+                        self.inspector_slice.open_files_state = InspectorSectionState::Loaded;
+                    }
+                    Err(err) => {
+                        if is_process_gone(&err) {
+                            exited = true;
+                        }
+                        self.inspector_slice.open_files_state = section_state_from_err(&err);
+                    }
+                }
+                if exited {
+                    self.inspector_slice.target_exited = true;
+                    self.next_inspector_tick = None;
+                }
+                self.stage_inspector_snapshot();
+                *snapshot_dirty = true;
+            }
         }
+    }
+
+    fn stage_inspector_snapshot(&mut self) {
+        let rev = self
+            .current_snapshot
+            .revisions
+            .process_inspector
+            .saturating_add(1);
+        self.current_snapshot.revisions.process_inspector = rev;
+        self.inspector_slice.revision = rev;
+        self.inspector_slice.timestamp = self.projection.latest_timestamp();
+        self.current_snapshot.process_inspector = Arc::new(self.inspector_slice.clone());
     }
 
     /// Updates cached services and re-projects `ServicesSlice` only when the underlying data
@@ -469,5 +701,22 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
             rev,
         ));
         true
+    }
+}
+
+#[inline]
+fn is_process_gone(err: &PalError) -> bool {
+    matches!(
+        err,
+        PalError::ProcessNotFound(_) | PalError::ProcessIdentityMismatch(_)
+    )
+}
+
+#[inline]
+fn section_state_from_err(err: &PalError) -> InspectorSectionState {
+    match err {
+        PalError::Unsupported(_) => InspectorSectionState::Unsupported,
+        PalError::ElevationRequired => InspectorSectionState::AccessDenied,
+        _ => InspectorSectionState::Failed,
     }
 }

@@ -28,7 +28,7 @@ use loom_engine::{CommandOutcome, CommandSuccess, EngineCommand};
 use loom_types::{
     AccentColorPreference, AdminStartupStatus, BackgroundPerfSampling, CapabilityFlags,
     LanguagePreference, LaunchAtStartupStatus, PerformanceChartMode, RefreshSpeed, StartupPage,
-    TaskManagerReplacementState, TaskManagerReplacementStatus, ThemePreference,
+    TaskManagerReplacementState, TaskManagerReplacementStatus, ThemePreference, TrayMiniGraphMode,
 };
 use loom_ui_kit::{hsla_to_rgb_u8, rgb_to_hsla};
 
@@ -42,14 +42,15 @@ use crate::shell::{Route, brand_icon};
 
 use options::{
     BG_PERF_SAMPLINGS, CLOSE_TO_TRAY_CHOICES, LANGUAGE_PREFS, PERF_CHART_MODES, REFRESH_SPEEDS,
-    STARTUP_PAGES, SelectOption, THEME_PREFS, bg_perf_sampling_options, close_to_tray_options,
-    global_hotkey_options, hotkey_index_of, index_of, language_options, perf_chart_mode_options,
-    refresh_speed_options, startup_page_options, theme_options,
+    STARTUP_PAGES, SelectOption, THEME_PREFS, TRAY_MINI_GRAPH_MODES, bg_perf_sampling_options,
+    close_to_tray_options, global_hotkey_options, hotkey_index_of, index_of, language_options,
+    perf_chart_mode_options, refresh_speed_options, startup_page_options, theme_options,
+    tray_mini_graph_options,
 };
 use sections::{
     SettingsThemePalette, render_about_section, render_appearance_section,
     render_diagnostics_section, render_general_section, render_performance_section,
-    render_privileges_section, render_window_section,
+    render_privileges_section, render_process_rules_section, render_window_section,
 };
 
 /// Complete inline Settings page view.
@@ -68,6 +69,7 @@ pub(crate) struct SettingsView {
     accent_color_picker: Entity<ColorPickerState>,
     last_custom_accent: Option<(u8, u8, u8)>,
     perf_chart_mode_select: Entity<SelectState<Vec<SelectOption<PerformanceChartMode>>>>,
+    tray_mini_graph_select: Entity<SelectState<Vec<SelectOption<TrayMiniGraphMode>>>>,
     language_select: Entity<SelectState<Vec<SelectOption<LanguagePreference>>>>,
     taskmgr_status: Option<TaskManagerReplacementStatus>,
     taskmgr_busy: bool,
@@ -143,6 +145,14 @@ impl SettingsView {
             SelectState::new(
                 perf_chart_mode_options(),
                 index_of(&PERF_CHART_MODES, &settings.performance_chart_mode),
+                window,
+                cx,
+            )
+        });
+        let tray_mini_graph_select = cx.new(|cx| {
+            SelectState::new(
+                tray_mini_graph_options(),
+                index_of(&TRAY_MINI_GRAPH_MODES, &settings.tray_mini_graph),
                 window,
                 cx,
             )
@@ -277,6 +287,21 @@ impl SettingsView {
         ));
 
         subscriptions.push(cx.subscribe_in(
+            &tray_mini_graph_select,
+            window,
+            |this,
+             _state,
+             event: &SelectEvent<Vec<SelectOption<TrayMiniGraphMode>>>,
+             _window,
+             cx| {
+                let SelectEvent::Confirm(Some(mode)) = event else {
+                    return;
+                };
+                UiCommands::set_tray_mini_graph(&this.store, *mode, cx);
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
             &language_select,
             window,
             |this,
@@ -344,6 +369,7 @@ impl SettingsView {
             accent_color_picker,
             last_custom_accent: settings.accent_color.rgb(),
             perf_chart_mode_select,
+            tray_mini_graph_select,
             language_select,
             taskmgr_status: None,
             taskmgr_busy: false,
@@ -728,6 +754,12 @@ impl SettingsView {
         });
     }
 
+    /// Toggles transient New/Terminated process lifecycle row highlighting,
+    /// dispatching [`EngineCommand::SetHighlightProcessLifecycle`] and persisting to `settings.toml`.
+    pub(crate) fn set_highlight_process_lifecycle(&self, enabled: bool, cx: &mut Context<Self>) {
+        UiCommands::set_highlight_process_lifecycle(&self.store, enabled, cx);
+    }
+
     /// Toggles hiding core Windows system processes by default, dispatching
     /// [`EngineCommand::SetHideSystemProcesses`] and persisting to `settings.toml`.
     pub(crate) fn set_hide_system_processes(&self, hidden: bool, cx: &mut Context<Self>) {
@@ -816,6 +848,9 @@ impl SettingsView {
         });
         self.perf_chart_mode_select.update(cx, |state, cx| {
             state.set_items(perf_chart_mode_options(), window, cx);
+        });
+        self.tray_mini_graph_select.update(cx, |state, cx| {
+            state.set_items(tray_mini_graph_options(), window, cx);
         });
         self.language_select.update(cx, |state, cx| {
             state.set_items(language_options(), window, cx);
@@ -916,13 +951,14 @@ impl Render for SettingsView {
                                     .child(i18n::tr("settings.title")),
                             )
                             .child(render_general_section(self, &palette))
-                            .child(render_performance_section(self, &palette))
+                            .child(render_performance_section(self, capabilities, &palette))
                             .child(render_diagnostics_section(
                                 &settings,
                                 capabilities,
                                 &palette,
                                 cx,
                             ))
+                            .child(render_process_rules_section(self, &settings, &palette, cx))
                             .child(render_window_section(self, capabilities, &palette))
                             .child(render_appearance_section(self, &settings, &palette, cx))
                             .child(render_privileges_section(

@@ -88,6 +88,9 @@ fn semantic_palette_meets_wcag_contrast_in_light_and_dark_themes() {
             ("status_eco_fg", palette.status_eco_fg),
             ("status_suspended_fg", palette.status_suspended_fg),
             ("status_hung_fg", palette.status_hung_fg),
+            ("sig_verified_fg", palette.sig_verified_fg),
+            ("sig_untrusted_fg", palette.sig_untrusted_fg),
+            ("protection_fg", palette.protection_fg),
             ("leak_warning", palette.leak_warning),
             ("sort_paused", palette.sort_paused),
         ];
@@ -126,6 +129,43 @@ fn semantic_palette_meets_wcag_contrast_in_light_and_dark_themes() {
         assert_ne!(palette.cpu_core_p, palette.cpu_core_e);
         assert_ne!(palette.cpu_core_e, palette.cpu_core_lp_e);
         assert_ne!(palette.cpu_core_p, palette.cpu_core_lp_e);
+
+        // Verify subtle lifecycle tints preserve WCAG AA contrast for primary text.
+        assert_eq!(
+            palette
+                .lifecycle_bg(loom_types::ProcessLifecycleState::Normal)
+                .a,
+            0.0
+        );
+        for (name, tint) in [
+            (
+                "lifecycle_new_bg",
+                palette.lifecycle_bg(loom_types::ProcessLifecycleState::New),
+            ),
+            (
+                "lifecycle_terminated_bg",
+                palette.lifecycle_bg(loom_types::ProcessLifecycleState::Terminated),
+            ),
+        ] {
+            assert!(
+                tint.a > 0.05 && tint.a <= 0.25,
+                "{name} alpha {:.2} out of subtle range",
+                tint.a
+            );
+            let tint_rgb = hsla_to_srgb(tint);
+            let a = tint.a;
+            let blended = (
+                tint_rgb.0 * a + bg.0 * (1.0 - a),
+                tint_rgb.1 * a + bg.1 * (1.0 - a),
+                tint_rgb.2 * a + bg.2 * (1.0 - a),
+            );
+            let ratio = wcag_contrast_ratio(hsla_to_srgb(palette.text_primary), blended);
+            assert!(
+                ratio >= WCAG_AA_TEXT_CONTRAST - 1e-3,
+                "text_primary over {name} contrast {ratio:.2}:1 < 4.5:1 (is_dark={})",
+                palette.is_dark
+            );
+        }
     }
 }
 

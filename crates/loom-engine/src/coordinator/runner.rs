@@ -11,8 +11,9 @@ use loom_pal_api::{
 };
 use loom_types::{
     AppHistoryRecord, AppHistorySlice, AppSnapshot, BackgroundPerfSampling, DetailsTableSlice,
-    MonitorDomain, ProcessCategory, ProcessKey, ProcessTableSlice, RefreshSpeed, ServiceRecord,
-    ServicesSlice, StartupEntry, StartupSlice, Timestamp100Ns, UserSessionRecord, UsersSlice,
+    InspectorSectionState, MonitorDomain, ProcessCategory, ProcessInspectorSlice, ProcessKey,
+    ProcessRule, ProcessTableSlice, RefreshSpeed, ServiceRecord, ServicesSlice, StartupEntry,
+    StartupSlice, Timestamp100Ns, UserSessionRecord, UsersSlice,
 };
 
 use super::{EngineConfig, SliceUpdateMask, current_unix_epoch_secs};
@@ -20,6 +21,7 @@ use crate::command::{CommandEnvelope, EventBus};
 use crate::lease::MonitorLeaseRegistry;
 use crate::projection::{ProjectionEngine, ViewProjectionConfig};
 use crate::query::ParsedQuery;
+use crate::rules::{RuleDiagnosticsCounters, match_process_rule};
 use crate::slow_lane::{
     CircuitBreaker, ColdMetaCache, SlowLanePool, SlowPriorityJob, SlowProbeJob,
 };
@@ -35,6 +37,7 @@ pub(super) struct FastLaneRunner<B: PlatformBackend> {
     pub(super) current_snapshot: AppSnapshot,
     pub(super) leases: Arc<MonitorLeaseRegistry>,
     pub(super) events: Arc<EventBus>,
+    pub(super) rule_diag: Arc<RuleDiagnosticsCounters>,
     pub(super) cmd_rx: Receiver<CommandEnvelope>,
     pub(super) wake_rx: Receiver<()>,
     pub(super) config: EngineConfig,
@@ -42,6 +45,18 @@ pub(super) struct FastLaneRunner<B: PlatformBackend> {
     pub(super) parsed_query: ParsedQuery,
     pub(super) projection: ProjectionEngine,
     pub(super) cold_cache: ColdMetaCache,
+    pub(super) process_rules: Vec<ProcessRule>,
+    pub(super) rules_revision: u64,
+    pub(super) rule_applied_revision: HashMap<ProcessKey, u64, FastBuildHasher>,
+    pub(super) inspected_process: Option<ProcessKey>,
+    pub(super) inspector_was_leased: bool,
+    pub(super) inspector_slice: ProcessInspectorSlice,
+    pub(super) inspector_pending_dynamic: bool,
+    pub(super) inspector_pending_heavy: bool,
+    pub(super) inspector_security_loaded: bool,
+    pub(super) inspector_heavy_loaded: bool,
+    pub(super) last_inspector_dynamic_poll: Option<Instant>,
+    pub(super) next_inspector_tick: Option<Instant>,
     pub(super) circuit_breaker: CircuitBreaker,
     pub(super) pending_procs: HashSet<ProcessKey, FastBuildHasher>,
     pub(super) pending_paths: HashSet<Arc<str>, FastBuildHasher>,
@@ -120,6 +135,9 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
             let cold_flush_rx = self
                 .cold_flush_deadline
                 .map_or_else(crossbeam_channel::never, crossbeam_channel::at);
+            let inspector_tick_rx = self
+                .next_inspector_tick
+                .map_or_else(crossbeam_channel::never, crossbeam_channel::at);
             let slow_rx = self.slow_pool.result_rx();
 
             select! {
@@ -148,6 +166,10 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                 }
                 recv(cold_flush_rx) -> _ => {
                     self.flush_pending_cold_publish();
+                }
+                recv(inspector_tick_rx) -> _ => {
+                    self.next_inspector_tick = None;
+                    self.sync_inspector_state(Instant::now());
                 }
                 recv(tick_rx) -> _ => {
                     if !self.window_dormant && !self.temp_frozen {
@@ -273,6 +295,12 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
         self.perf_scratch.shrink_dormant();
         self.fast_sampler.trim_dormant_buffers();
         self.cold_cache.trim_dormant();
+        self.rule_applied_revision.shrink_to_fit();
+        self.projection.reset_lifecycle_baseline();
+        self.next_inspector_tick = None;
+        if !self.leases.is_active(MonitorDomain::ProcessInspector) {
+            self.release_inspector_state(false);
+        }
 
         self.pending_cold_publish = false;
         self.cold_flush_deadline = None;
@@ -308,6 +336,10 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
         self.current_snapshot.app_history = Arc::new(AppHistorySlice {
             revision: revs.app_history,
             ..AppHistorySlice::default()
+        });
+        self.current_snapshot.process_inspector = Arc::new(ProcessInspectorSlice {
+            revision: revs.process_inspector,
+            ..ProcessInspectorSlice::default()
         });
         if self.background_perf_sampling == BackgroundPerfSampling::Off {
             self.projection.clear_performance_history();
@@ -381,6 +413,7 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                 tracing::warn!(%err, "fast-lane process sampling failed");
                 self.pending_history_gap = true;
                 self.projection.push_performance_gap();
+                self.projection.reset_lifecycle_baseline();
                 return;
             }
         };
@@ -402,6 +435,7 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
             .is_some_and(|prev| timestamp.saturating_sub(prev).as_millis() > gap_threshold_ms);
         if self.pending_history_gap || wall_gap || sample_ts_gap {
             self.projection.push_performance_gap();
+            self.projection.reset_lifecycle_baseline();
             self.pending_history_gap = false;
         }
         self.last_sample_instant = Some(now);
@@ -442,6 +476,7 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
         // Trigger on-demand slow-domain refreshes and slow-lane performance probes for leased domains.
         self.enqueue_performance_slow_probes();
         self.enqueue_leased_slow_domains();
+        self.sync_inspector_state(now);
 
         // Clear any pending coalesced cold-metadata publish because this sample tick projects fresh data.
         self.pending_cold_publish = false;
@@ -613,19 +648,27 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
             self.live_keys_scratch.insert(key);
         }
 
-        self.cold_cache
-            .retain_live_processes_with(&self.live_keys_scratch);
         self.pending_procs
             .retain(|k| self.live_keys_scratch.contains(k));
         self.failed_procs
             .retain(|k, retry_at| self.live_keys_scratch.contains(k) && *retry_at > now);
         self.failed_paths.retain(|_, retry_at| *retry_at > now);
+        self.rule_applied_revision
+            .retain(|k, _| self.live_keys_scratch.contains(k));
         self.view_config
             .process_expanded
             .retain(|k| self.live_keys_scratch.contains(k));
         self.view_config
             .details_expanded
             .retain(|k| self.live_keys_scratch.contains(k));
+
+        // Retain cold metadata for active Terminated ghost rows too so ghost rows preserve
+        // icons, descriptions, publisher, protection, and signature details until expiry.
+        for key in self.projection.retained_keys() {
+            self.live_keys_scratch.insert(key);
+        }
+        self.cold_cache
+            .retain_live_processes_with(&self.live_keys_scratch);
 
         self.probe_candidates_scratch.clear();
         self.asset_candidates_scratch.clear();
@@ -725,5 +768,150 @@ impl<B: PlatformBackend> FastLaneRunner<B> {
                 self.last_domain_poll_tick[idx] = self.tick_count;
             }
         }
+    }
+
+    /// Evaluates active process policy rules once per `(ProcessKey, rules_revision)` when
+    /// the process's executable path becomes known, dispatching enforcement to the slow lane.
+    pub(super) fn maybe_apply_process_rule(&mut self, key: ProcessKey, exe_path: Option<&str>) {
+        if self.process_rules.is_empty() {
+            return;
+        }
+        if self.rule_applied_revision.get(&key) == Some(&self.rules_revision) {
+            return;
+        }
+        let Some(exe_path) = exe_path else {
+            return;
+        };
+        if exe_path.trim().is_empty() {
+            return;
+        }
+        let Some(matched) = match_process_rule(&self.process_rules, exe_path).cloned() else {
+            self.rule_applied_revision.insert(key, self.rules_revision);
+            return;
+        };
+        if self
+            .slow_pool
+            .try_enqueue_priority(SlowPriorityJob::ApplyProcessRule {
+                key,
+                rule: matched,
+                logical_cpu_count: self.logical_cpu_count,
+            })
+            .is_ok()
+        {
+            self.rule_applied_revision.insert(key, self.rules_revision);
+            self.rule_diag.inc_matched();
+        }
+    }
+
+    /// Reconciles `MonitorDomain::ProcessInspector` lease state, target liveness, dynamic
+    /// (~1 s) threads/connections polling, and one-shot modules/open-files loading.
+    pub(super) fn sync_inspector_state(&mut self, now: Instant) {
+        let leased = self.leases.is_active(MonitorDomain::ProcessInspector);
+        if !leased {
+            self.next_inspector_tick = None;
+            if self.inspector_was_leased {
+                self.inspector_was_leased = false;
+                self.release_inspector_state(true);
+            }
+            return;
+        }
+
+        self.inspector_was_leased = true;
+        if self.window_dormant || self.temp_frozen {
+            self.next_inspector_tick = None;
+            return;
+        }
+
+        let Some(target) = self.inspected_process else {
+            self.next_inspector_tick = None;
+            return;
+        };
+
+        if self.tick_count > 0 && !self.projection.is_live(target) {
+            self.next_inspector_tick = None;
+            if !self.inspector_slice.target_exited {
+                self.inspector_slice.target = Some(target);
+                self.inspector_slice.target_exited = true;
+                self.publish_inspector_slice();
+            }
+            return;
+        }
+
+        let interval = self.config.inspector_poll_interval;
+        let dynamic_due = self
+            .last_inspector_dynamic_poll
+            .is_none_or(|last| now.saturating_duration_since(last) >= interval);
+        if dynamic_due && !self.inspector_pending_dynamic {
+            let include_security = !self.inspector_security_loaded;
+            if self
+                .slow_pool
+                .try_enqueue_priority(SlowPriorityJob::PollProcessInspectorDynamic {
+                    key: target,
+                    include_security,
+                })
+                .is_ok()
+            {
+                self.inspector_pending_dynamic = true;
+                self.last_inspector_dynamic_poll = Some(now);
+            }
+        }
+
+        if !self.inspector_heavy_loaded
+            && !self.inspector_pending_heavy
+            && self
+                .slow_pool
+                .try_enqueue_priority(SlowPriorityJob::PollProcessInspectorHeavy { key: target })
+                .is_ok()
+        {
+            self.inspector_pending_heavy = true;
+        }
+
+        if !interval.is_zero() {
+            let anchor = self.last_inspector_dynamic_poll.unwrap_or(now);
+            self.next_inspector_tick = Some(anchor + interval);
+        }
+    }
+
+    /// Releases all Process Inspector state and backing vectors when its lease drops.
+    pub(super) fn release_inspector_state(&mut self, publish: bool) {
+        let had_state = self.inspected_process.is_some()
+            || self.inspector_slice.target.is_some()
+            || self.inspector_slice.target_exited
+            || self.inspector_slice.security_state != InspectorSectionState::NotLoaded
+            || self.inspector_slice.threads_state != InspectorSectionState::NotLoaded
+            || self.inspector_slice.connections_state != InspectorSectionState::NotLoaded
+            || self.inspector_slice.modules_state != InspectorSectionState::NotLoaded
+            || self.inspector_slice.open_files_state != InspectorSectionState::NotLoaded
+            || !self.inspector_slice.data.threads.is_empty()
+            || !self.inspector_slice.data.connections.is_empty()
+            || !self.inspector_slice.data.modules.is_empty()
+            || !self.inspector_slice.data.open_files.is_empty();
+
+        self.inspected_process = None;
+        self.inspector_security_loaded = false;
+        self.inspector_heavy_loaded = false;
+        self.last_inspector_dynamic_poll = None;
+        self.next_inspector_tick = None;
+        self.inspector_slice = ProcessInspectorSlice::default();
+
+        if publish && had_state {
+            self.publish_inspector_slice();
+        }
+    }
+
+    /// Publishes `self.inspector_slice` atomically into `AppSnapshot` and wakes subscribers.
+    pub(super) fn publish_inspector_slice(&mut self) {
+        let rev = self
+            .current_snapshot
+            .revisions
+            .process_inspector
+            .saturating_add(1);
+        self.current_snapshot.revisions.process_inspector = rev;
+        self.inspector_slice.revision = rev;
+        self.inspector_slice.timestamp = self.projection.latest_timestamp();
+        self.current_snapshot.process_inspector = Arc::new(self.inspector_slice.clone());
+        self.snapshot_store
+            .store(Arc::new(self.current_snapshot.clone()));
+        self.wake_signal.notify();
     }
 }

@@ -6,7 +6,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Styled
 use gpui_kit::{
     Context, IntoElement, ParentElement as _, Styled as _, div, prelude::FluentBuilder as _,
 };
-use loom_types::ProcessViewMode;
+use loom_types::{CapabilityFlags, ProcessViewMode};
 
 use crate::bridge::UiCommands;
 use crate::features::table_columns::{dispatch_hide_system_processes, render_ime_preedit_badge};
@@ -22,6 +22,8 @@ pub(super) fn render_processes_toolbar(
 ) -> impl IntoElement + use<> {
     let view_mode = view.view_mode;
     let hide_system = view.hide_system_processes;
+    let window_picker_supported = view.capabilities.contains(CapabilityFlags::WINDOW_PICKER);
+    let window_picking = view.window_picking;
     let preedit_badge: Option<String> = view
         .type_to_search
         .preedit_text()
@@ -43,6 +45,8 @@ pub(super) fn render_processes_toolbar(
     let tree_label = i18n::tr("processes.view_tree");
     let hide_sys_label = i18n::tr("proc_ux_hide_system_tooltip");
     let export_csv_label = i18n::tr("csv_export_button");
+    let find_window_label = i18n::tr("processes.find_window_btn");
+    let find_window_tooltip = i18n::tr("processes.find_window_tooltip");
 
     h_flex()
         .w_full()
@@ -143,6 +147,25 @@ pub(super) fn render_processes_toolbar(
                 .items_center()
                 .gap_2()
                 .flex_shrink_0()
+                .when(window_picker_supported, |row| {
+                    row.child(
+                        Button::new("processes-find-window")
+                            .small()
+                            .icon(IconName::Search)
+                            .label(find_window_label.clone())
+                            .tooltip(find_window_tooltip.clone())
+                            .map(|btn| {
+                                if window_picking {
+                                    btn.primary()
+                                } else {
+                                    btn.outline()
+                                }
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_window_picker(window, cx);
+                            })),
+                    )
+                })
                 .child(
                     Button::new("processes-export-csv")
                         .small()

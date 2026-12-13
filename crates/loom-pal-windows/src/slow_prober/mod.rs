@@ -14,23 +14,26 @@
 
 mod asset_cache;
 mod icon;
+mod inspector;
 mod pe_arch;
 mod pe_version;
 mod process_meta;
+mod signature;
 #[cfg(test)]
 mod tests;
 mod wts_users;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 use std::time::Instant;
 
 use loom_pal_api::{PalError, SlowMetadataProber};
 use loom_types::{
-    DiskDeviceSample, ExeStaticAsset, HardwareStaticInfo, ProcessArch, ProcessColdMeta, ProcessKey,
-    ProcessSocketRecord, UacVirtualization,
+    DiskDeviceSample, ExeStaticAsset, FileLockHolder, HardwareStaticInfo, ProcessArch,
+    ProcessColdMeta, ProcessKey, ProcessModuleInfo, ProcessProtectionLevel, ProcessSecurityInfo,
+    ProcessSocketRecord, ProcessThreadInfo, SignatureStatus, UacVirtualization,
 };
 use parking_lot::RwLock;
 use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
@@ -44,25 +47,34 @@ use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
 
 use crate::circuit_breaker::CircuitBreaker;
-use crate::handle::{ensure_debug_privilege_enabled, open_verified_process};
+use crate::handle::{NtDosDriveMap, ensure_debug_privilege_enabled, open_verified_process};
 use crate::perf::cpu::probe_hardware_static_info as probe_win_hardware_static_info;
 use crate::perf::disk::DiskPerformanceProber;
+use crate::updater::sha256::CngSha256;
 
-use self::asset_cache::{AssetDiskCache, file_stamp_for_path};
+use self::asset_cache::{AssetDiskCache, FileStamp, file_stamp_for_path};
 pub(crate) use self::icon::{
     extract_icon_rgba, extract_icon_rgba_with_lock_wait, generic_exe_icon_rgba,
     resample_rgba_premultiplied,
 };
+use self::inspector::{ModuleVersionCache, ThreadCpuCache};
 use self::pe_arch::{PeImageArchInfo, inspect_pe_arch_from_path};
 pub(crate) use self::pe_version::{read_pe_version_info, read_pe_version_info_full};
 use self::process_meta::{
-    query_efficiency_mode, query_process_arch, query_process_command_line,
-    query_process_image_path, query_process_package_family_name, query_token_metadata,
+    query_efficiency_mode, query_io_priority, query_page_priority, query_process_arch,
+    query_process_command_line, query_process_image_path, query_process_image_path_no_handle,
+    query_process_package_family_name, query_process_protection, query_token_metadata,
 };
+use self::signature::verify_file_signature_offline;
 use self::wts_users::WtsProcessUserCache;
 
 /// Upper bound on cached local PE architecture inspections to prevent unbounded growth.
 const MAX_PE_ARCH_CACHE_ENTRIES: usize = 4_096;
+
+/// Upper bound on in-memory offline Authenticode signature cache entries.
+const MAX_SIGNATURE_CACHE_ENTRIES: usize = 4_096;
+
+type SignatureCacheEntry = (FileStamp, SignatureStatus, Option<Arc<str>>);
 
 /// Minimum and maximum clamped physical pixel dimensions for extracted small app icons.
 const MIN_ICON_DIM: u16 = 16;
@@ -128,9 +140,13 @@ pub(crate) fn ensure_com_initialized() {
 pub struct WindowsSlowProber {
     circuit_breaker: CircuitBreaker,
     drive_type_cache: RwLock<HashMap<u8, u32>>,
+    pub(super) nt_drive_map: NtDosDriveMap,
     pub(super) sid_cache: RwLock<HashMap<Vec<u8>, Arc<str>>>,
     wts_user_cache: WtsProcessUserCache,
     pe_arch_cache: RwLock<HashMap<String, Option<PeImageArchInfo>>>,
+    signature_cache: RwLock<HashMap<String, SignatureCacheEntry>>,
+    pub(super) module_version_cache: ModuleVersionCache,
+    thread_cpu_cache: ThreadCpuCache,
     asset_disk_cache: AssetDiskCache,
     disk_prober: DiskPerformanceProber,
 }
@@ -153,9 +169,13 @@ impl WindowsSlowProber {
         Self {
             circuit_breaker,
             drive_type_cache: RwLock::new(HashMap::new()),
+            nt_drive_map: NtDosDriveMap::new(),
             sid_cache: RwLock::new(HashMap::new()),
             wts_user_cache: WtsProcessUserCache::default(),
             pe_arch_cache: RwLock::new(HashMap::new()),
+            signature_cache: RwLock::new(HashMap::new()),
+            module_version_cache: RwLock::new(HashMap::new()),
+            thread_cpu_cache: ThreadCpuCache::default(),
             asset_disk_cache: AssetDiskCache::open_default(target_icon_dim()),
             disk_prober: DiskPerformanceProber::new(),
         }
@@ -170,9 +190,13 @@ impl WindowsSlowProber {
         Self {
             circuit_breaker,
             drive_type_cache: RwLock::new(HashMap::new()),
+            nt_drive_map: NtDosDriveMap::new(),
             sid_cache: RwLock::new(HashMap::new()),
             wts_user_cache: WtsProcessUserCache::default(),
             pe_arch_cache: RwLock::new(HashMap::new()),
+            signature_cache: RwLock::new(HashMap::new()),
+            module_version_cache: RwLock::new(HashMap::new()),
+            thread_cpu_cache: ThreadCpuCache::default(),
             asset_disk_cache: AssetDiskCache::open_at(cache_path, target_icon_dim()),
             disk_prober: DiskPerformanceProber::new(),
         }
@@ -182,6 +206,104 @@ impl WindowsSlowProber {
     #[inline]
     pub fn circuit_breaker(&self) -> &CircuitBreaker {
         &self.circuit_breaker
+    }
+
+    /// Looks up cached offline Authenticode status for `exe_path`, running offline verification
+    /// inside [`Self::circuit_breaker`] on cache miss (strictly bypassing UNC / `DRIVE_REMOTE`).
+    pub(super) fn probe_signature_cached(
+        &self,
+        exe_path: &str,
+    ) -> (SignatureStatus, Option<Arc<str>>) {
+        let trimmed = exe_path.trim();
+        if trimmed.is_empty() || self.is_network_path(trimmed) {
+            return (SignatureStatus::Unknown, None);
+        }
+
+        let cache_key = trimmed.to_ascii_lowercase();
+        let stamp = file_stamp_for_path(trimmed);
+        if let Some(st) = stamp {
+            if let Some((cached_stamp, status, signer)) =
+                self.signature_cache.read().get(&cache_key)
+                && *cached_stamp == st
+            {
+                return (*status, signer.clone());
+            }
+            if let Some(cached) = self.asset_disk_cache.lookup_signature(trimmed, st)
+                && cached.0 != SignatureStatus::Unknown
+            {
+                self.insert_signature_cache(cache_key, st, cached.0, cached.1.clone());
+                return cached;
+            }
+        }
+
+        let target = circuit_target_key(trimmed);
+        if self.circuit_breaker.check(&target).is_err() {
+            return (SignatureStatus::Unknown, None);
+        }
+
+        let start = Instant::now();
+        let (status, signer) = verify_file_signature_offline(trimmed);
+        let elapsed = start.elapsed();
+        if self
+            .circuit_breaker
+            .record_failure_or_timeout(&target, elapsed)
+        {
+            tracing::warn!(
+                target = %target,
+                path = %trimmed,
+                elapsed_ms = elapsed.as_millis() as u64,
+                "slow-lane signature probe exceeded 300ms budget; circuit breaker tripped"
+            );
+        } else {
+            self.circuit_breaker.record_success(&target);
+        }
+
+        if let Some(st) = stamp
+            && status != SignatureStatus::Unknown
+        {
+            self.insert_signature_cache(cache_key, st, status, signer.clone());
+        }
+
+        (status, signer)
+    }
+
+    fn insert_signature_cache(
+        &self,
+        cache_key: String,
+        stamp: FileStamp,
+        status: SignatureStatus,
+        signer: Option<Arc<str>>,
+    ) {
+        let mut guard = self.signature_cache.write();
+        if guard.len() >= MAX_SIGNATURE_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(cache_key, (stamp, status, signer));
+    }
+
+    /// Non-blocking cache-only signature lookup used during fast `probe_process` metadata sweeps.
+    fn lookup_cached_signature(
+        &self,
+        exe_path: Option<&str>,
+    ) -> (SignatureStatus, Option<Arc<str>>) {
+        let Some(trimmed) = exe_path.map(str::trim).filter(|p| !p.is_empty()) else {
+            return (SignatureStatus::Unknown, None);
+        };
+        if self.is_network_path(trimmed) {
+            return (SignatureStatus::Unknown, None);
+        }
+        let Some(stamp) = file_stamp_for_path(trimmed) else {
+            return (SignatureStatus::Unknown, None);
+        };
+        let cache_key = trimmed.to_ascii_lowercase();
+        if let Some((cached_stamp, status, signer)) = self.signature_cache.read().get(&cache_key)
+            && *cached_stamp == stamp
+        {
+            return (*status, signer.clone());
+        }
+        self.asset_disk_cache
+            .lookup_signature(trimmed, stamp)
+            .unwrap_or((SignatureStatus::Unknown, None))
     }
 
     /// Inspects and caches COFF machine + Load Configuration `CHPEMetadataPointer` metadata
@@ -355,6 +477,8 @@ fn kernel_process_asset(kind: KernelProcessKind) -> Arc<ExeStaticAsset> {
         file_description,
         icon: generic_exe_icon_rgba(),
         is_network_path: false,
+        signature_status: SignatureStatus::Unknown,
+        signer_name: None,
     })
 }
 
@@ -368,6 +492,8 @@ fn generic_fallback_asset() -> Arc<ExeStaticAsset> {
         file_description: None,
         icon: generic_exe_icon_rgba(),
         is_network_path: false,
+        signature_status: SignatureStatus::Unknown,
+        signer_name: None,
     })
 }
 
@@ -385,6 +511,11 @@ impl SlowMetadataProber for WindowsSlowProber {
                 uac_virtualization: UacVirtualization::Unknown,
                 efficiency_mode: false,
                 is_elevated: true,
+                protection: ProcessProtectionLevel::None,
+                io_priority: None,
+                page_priority: None,
+                signature_status: SignatureStatus::Unknown,
+                signer_name: None,
                 app_group_id: None,
                 asset: Some(kernel_process_asset(KernelProcessKind::SystemIdle)),
             });
@@ -392,12 +523,17 @@ impl SlowMetadataProber for WindowsSlowProber {
 
         match open_verified_process(key, PROCESS_QUERY_LIMITED_INFORMATION) {
             Ok(handle) => {
-                let exe_path = query_process_image_path(handle.as_raw()).map(Arc::<str>::from);
+                let exe_path = query_process_image_path(handle.as_raw())
+                    .or_else(|| query_process_image_path_no_handle(key.pid, &self.nt_drive_map))
+                    .map(Arc::<str>::from);
                 let command_line =
                     query_process_command_line(handle.as_raw()).map(Arc::<str>::from);
                 let arch =
                     query_process_arch(handle.as_raw(), || self.probe_pe_arch(exe_path.as_deref()));
                 let efficiency_mode = query_efficiency_mode(handle.as_raw());
+                let protection = query_process_protection(handle.as_raw());
+                let io_priority = query_io_priority(handle.as_raw());
+                let page_priority = query_page_priority(handle.as_raw());
                 let app_group_id =
                     query_process_package_family_name(handle.as_raw()).map(Arc::<str>::from);
                 let (mut user_name, uac_virtualization, is_elevated) =
@@ -418,6 +554,9 @@ impl SlowMetadataProber for WindowsSlowProber {
                         user_name = wts_entry.as_ref().and_then(|e| e.user_name.clone());
                     }
                 }
+
+                let (signature_status, signer_name) =
+                    self.lookup_cached_signature(exe_path.as_deref());
 
                 let asset = if exe_path.is_none() {
                     let kind = classify_kernel_process(
@@ -441,6 +580,11 @@ impl SlowMetadataProber for WindowsSlowProber {
                     uac_virtualization,
                     efficiency_mode,
                     is_elevated,
+                    protection,
+                    io_priority,
+                    page_priority,
+                    signature_status,
+                    signer_name,
                     app_group_id,
                     asset,
                 })
@@ -448,8 +592,8 @@ impl SlowMetadataProber for WindowsSlowProber {
             Err(PalError::ElevationRequired) => {
                 // For kernel / minimal processes (`System` PID 4, `Memory Compression`, `Registry`,
                 // `Secure System`) or elevated/PPL processes when running non-elevated, consult
-                // the cached WTS snapshot for owning account + image name and supply a localized
-                // kernel display name and Windows generic `.exe` icon.
+                // the cached WTS snapshot AND handle-free `SystemProcessIdInformation` (class 88)
+                // so icons, PE version resources, and offline signatures can still be probed.
                 let wts_entry =
                     self.wts_user_cache
                         .lookup_entry(key, &self.sid_cache, &self.circuit_breaker);
@@ -471,26 +615,50 @@ impl SlowMetadataProber for WindowsSlowProber {
                         uac_virtualization: UacVirtualization::Unknown,
                         efficiency_mode: false,
                         is_elevated: true,
+                        protection: ProcessProtectionLevel::None,
+                        io_priority: None,
+                        page_priority: None,
+                        signature_status: SignatureStatus::Unknown,
+                        signer_name: None,
                         app_group_id: None,
                         asset: Some(kernel_process_asset(kind)),
                     });
                 }
 
-                let Some(entry) = wts_entry else {
+                let recovered_exe_path =
+                    query_process_image_path_no_handle(key.pid, &self.nt_drive_map)
+                        .map(Arc::<str>::from);
+
+                if wts_entry.is_none() && recovered_exe_path.is_none() {
                     return Err(PalError::ElevationRequired);
+                }
+
+                let (signature_status, signer_name) =
+                    self.lookup_cached_signature(recovered_exe_path.as_deref());
+                // Leave `asset` as `None` when `recovered_exe_path` is known so the engine's
+                // path-deduplicated slow lane invokes `probe_exe_asset` for real icon + signature.
+                let asset = if recovered_exe_path.is_none() {
+                    Some(generic_fallback_asset())
+                } else {
+                    None
                 };
 
                 Ok(ProcessColdMeta {
                     key,
-                    exe_path: None,
+                    exe_path: recovered_exe_path,
                     command_line: None,
-                    user_name: entry.user_name,
+                    user_name: wts_entry.and_then(|e| e.user_name),
                     arch: ProcessArch::Unknown,
                     uac_virtualization: UacVirtualization::Unknown,
                     efficiency_mode: false,
                     is_elevated: false,
+                    protection: ProcessProtectionLevel::None,
+                    io_priority: None,
+                    page_priority: None,
+                    signature_status,
+                    signer_name,
                     app_group_id: None,
-                    asset: Some(generic_fallback_asset()),
+                    asset,
                 })
             }
             Err(err) => Err(err),
@@ -513,6 +681,8 @@ impl SlowMetadataProber for WindowsSlowProber {
                 file_description: None,
                 icon,
                 is_network_path: true,
+                signature_status: SignatureStatus::Unknown,
+                signer_name: None,
             });
         }
 
@@ -530,6 +700,28 @@ impl SlowMetadataProber for WindowsSlowProber {
         let (publisher, file_description) = read_pe_version_info(trimmed);
         let (icon, lock_wait) = extract_icon_rgba_with_lock_wait(trimmed, false);
         let icon = icon.or_else(generic_exe_icon_rgba);
+        let (signature_status, signer_name) = if let Some(stamp) = file_stamp
+            && let Some((cached_stamp, status, signer)) = self
+                .signature_cache
+                .read()
+                .get(&trimmed.to_ascii_lowercase())
+            && *cached_stamp == stamp
+        {
+            (*status, signer.clone())
+        } else {
+            let result = verify_file_signature_offline(trimmed);
+            if let Some(stamp) = file_stamp
+                && result.0 != SignatureStatus::Unknown
+            {
+                self.insert_signature_cache(
+                    trimmed.to_ascii_lowercase(),
+                    stamp,
+                    result.0,
+                    result.1.clone(),
+                );
+            }
+            result
+        };
 
         let elapsed = start.elapsed().saturating_sub(lock_wait);
         if self
@@ -552,6 +744,8 @@ impl SlowMetadataProber for WindowsSlowProber {
             file_description,
             icon,
             is_network_path: false,
+            signature_status,
+            signer_name,
         };
         if let Some(stamp) = file_stamp {
             self.asset_disk_cache.insert(trimmed, stamp, &asset);
@@ -570,6 +764,44 @@ impl SlowMetadataProber for WindowsSlowProber {
 
     fn list_listening_ports(&self) -> Result<Vec<ProcessSocketRecord>, PalError> {
         crate::ports::list_listening_ports()
+    }
+
+    fn list_network_connections(
+        &self,
+        pid_filter: Option<u32>,
+    ) -> Result<Vec<ProcessSocketRecord>, PalError> {
+        crate::ports::list_network_connections(pid_filter)
+    }
+
+    fn compute_file_sha256(&self, path: &str) -> Result<String, PalError> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(PalError::InvalidArgument(
+                "file path cannot be empty".into(),
+            ));
+        }
+        if self.is_network_path(trimmed) {
+            return Err(PalError::Unsupported(
+                "SHA-256 hashing is bypassed for UNC and network-drive paths",
+            ));
+        }
+        CngSha256::hash_file(Path::new(trimmed))
+    }
+
+    fn probe_process_security(&self, key: ProcessKey) -> Result<ProcessSecurityInfo, PalError> {
+        inspector::probe_process_security(self, key)
+    }
+
+    fn list_process_threads(&self, key: ProcessKey) -> Result<Vec<ProcessThreadInfo>, PalError> {
+        inspector::list_process_threads(&self.thread_cpu_cache, key)
+    }
+
+    fn list_process_modules(&self, key: ProcessKey) -> Result<Vec<ProcessModuleInfo>, PalError> {
+        inspector::list_process_modules(self, key)
+    }
+
+    fn list_process_open_files(&self, key: ProcessKey) -> Result<Vec<FileLockHolder>, PalError> {
+        crate::filelock::list_process_open_files(key)
     }
 }
 

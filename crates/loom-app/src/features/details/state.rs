@@ -6,12 +6,13 @@ use std::sync::Arc;
 
 use gpui_kit::SharedString;
 use loom_types::{
-    CapabilityFlags, DetailsRowProjection, DetailsSortColumn, ProcessKey, ProcessPriority,
-    ProcessStatusFlags, SortDirection, UacVirtualization,
+    CapabilityFlags, DetailsRowProjection, DetailsSortColumn, IoPriority, PagePriority, ProcessKey,
+    ProcessLifecycleState, ProcessPriority, ProcessProtectionLevel, ProcessStatusFlags,
+    SortDirection, UacVirtualization,
 };
 use loom_ui_kit::{HeatmapLevel, format_bytes, format_permille};
 
-use crate::features::table_columns::format_process_name_and_pid;
+use crate::features::table_columns::{format_process_name_and_pid, is_terminated_row};
 
 /// Scheduling priority classes displayed in the `Set priority >` submenu (highest to lowest).
 pub(super) const PRIORITY_MENU_ORDER: [ProcessPriority; 6] = [
@@ -36,9 +37,13 @@ pub(super) struct ProcessActionTarget {
     pub(super) name: Arc<str>,
     pub(super) status: ProcessStatusFlags,
     pub(super) priority: ProcessPriority,
+    pub(super) io_priority: Option<IoPriority>,
+    pub(super) page_priority: Option<PagePriority>,
     pub(super) uac_virtualization: UacVirtualization,
     pub(super) exe_path: Option<Arc<str>>,
     pub(super) has_leak_warning: bool,
+    pub(super) lifecycle: ProcessLifecycleState,
+    pub(super) protection: ProcessProtectionLevel,
 }
 
 impl ProcessActionTarget {
@@ -48,9 +53,13 @@ impl ProcessActionTarget {
             name: Arc::clone(&row.name),
             status: row.status,
             priority: row.priority,
+            io_priority: row.io_priority,
+            page_priority: row.page_priority,
             uac_virtualization: row.uac_virtualization,
             exe_path: row.exe_path.clone(),
             has_leak_warning: row.leak_warning.is_some(),
+            lifecycle: row.lifecycle,
+            protection: row.protection,
         }
     }
 }
@@ -129,6 +138,22 @@ pub(super) fn find_row_index_by_key_fast(
 #[inline]
 pub(super) fn can_terminate_details_row(status: ProcessStatusFlags) -> bool {
     !status.intersects(ProcessStatusFlags::SYSTEM_IDLE | ProcessStatusFlags::KERNEL)
+}
+
+/// Lifecycle- and PPL-aware termination check for a Details table row.
+#[inline]
+pub(super) fn can_terminate_details_live_row(row: &DetailsRowProjection) -> bool {
+    !is_terminated_row(row.lifecycle)
+        && !row.protection.is_protected()
+        && can_terminate_details_row(row.status)
+}
+
+/// Lifecycle- and PPL-aware termination check for a captured [`ProcessActionTarget`].
+#[inline]
+pub(super) fn can_terminate_details_target(target: &ProcessActionTarget) -> bool {
+    !is_terminated_row(target.lifecycle)
+        && !target.protection.is_protected()
+        && can_terminate_details_row(target.status)
 }
 
 /// Returns `true` when `status` represents a critical, kernel, idle, or OS-protected process

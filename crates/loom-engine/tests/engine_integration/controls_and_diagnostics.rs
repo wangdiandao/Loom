@@ -659,6 +659,7 @@ fn new_process_controls_file_locks_etw_lease_and_app_history_save_work_end_to_en
         app_type: Arc::from("MainWindow"),
         restartable: true,
         is_desktop_shell: false,
+        ..FileLockHolder::default()
     });
 
     let backend = MockBackend::from_state(Arc::clone(&state));

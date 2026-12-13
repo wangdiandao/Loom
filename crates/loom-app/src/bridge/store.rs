@@ -1,6 +1,6 @@
 //! Reactive GPUI [`UiStore`] entity bridging lock-free [`AppSnapshot`] slices and events.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -8,12 +8,17 @@ use crossbeam_channel::Receiver;
 use gpui_kit::{Context, EventEmitter, Task};
 use loom_config::{AppSettings, ConfigError, ConfigStore, TableColumnSetting};
 use loom_engine::{
-    CommandEvent, CommandKind, EngineCommand, EngineCommandError, EngineCoordinator,
+    CommandEvent, CommandKind, CommandSuccess, EngineCommand, EngineCommandError,
+    EngineCoordinator, PickedWindow,
 };
 use loom_pal::NativeBackend;
-use loom_types::{AppSnapshot, DomainRevisions, MonitorDomain, RefreshSpeed};
+use loom_types::{
+    AppSnapshot, CapabilityFlags, DomainRevisions, MonitorDomain, ProcessInspectorSlice,
+    RefreshSpeed, TrayMiniGraphMode,
+};
 
 use crate::bridge::ScopedMonitorLease;
+use crate::shell::tray::update_active_tray_mini_graph;
 use crate::startup_trace;
 
 static TICK0_SNAPSHOT_MARKED: AtomicBool = AtomicBool::new(false);
@@ -41,6 +46,26 @@ pub(crate) enum UiStoreEvent {
     },
 }
 
+/// Structured command-completion results emitted by [`UiStore`] for shell subscribers.
+///
+/// Emitted on a separate GPUI [`EventEmitter`] channel so existing feature subscribers
+/// matching [`UiStoreEvent`] remain untouched.
+#[derive(Debug, Clone)]
+pub(crate) enum UiCommandResultEvent {
+    /// Local SHA-256 digest computation completed for a file path.
+    FileSha256Computed {
+        /// Caller-assigned request identifier.
+        #[allow(dead_code)]
+        request_id: u64,
+        /// Hashed filesystem path.
+        path: PathBuf,
+        /// Lowercase hexadecimal SHA-256 digest.
+        sha256: String,
+    },
+    /// Interactive cursor window pick completed.
+    WindowPicked(Option<PickedWindow>),
+}
+
 /// Central GPUI state entity bridging [`EngineCoordinator`] and [`ConfigStore`].
 pub(crate) struct UiStore {
     coordinator: Arc<EngineCoordinator<NativeBackend>>,
@@ -54,9 +79,12 @@ pub(crate) struct UiStore {
     event_rx: Receiver<CommandEvent>,
     dormant: bool,
     wake_task: Option<Task<()>>,
+    dormant_tray_task: Option<Task<()>>,
+    last_tray_perf_rev: u64,
 }
 
 impl EventEmitter<UiStoreEvent> for UiStore {}
+impl EventEmitter<UiCommandResultEvent> for UiStore {}
 
 impl UiStore {
     /// Creates a new [`UiStore`] bound to a live [`EngineCoordinator`] and [`ConfigStore`].
@@ -105,9 +133,13 @@ impl UiStore {
             event_rx,
             dormant: initial_dormant,
             wake_task: None,
+            dormant_tray_task: None,
+            last_tray_perf_rev: 0,
         };
         if !initial_dormant {
             store.start_wake_loop(cx);
+        } else {
+            store.sync_dormant_tray_loop(cx);
         }
         store
     }
@@ -125,6 +157,7 @@ impl UiStore {
             || previous.startup != next.startup
             || previous.users != next.users
             || previous.app_history != next.app_history
+            || previous.process_inspector != next.process_inspector
     }
 
     /// Computes `(next_speed, next_last_active)` when toggling pause/resume refresh cadence.
@@ -200,6 +233,20 @@ impl UiStore {
     #[inline]
     pub(crate) fn snapshot(&self) -> &Arc<AppSnapshot> {
         &self.snapshot
+    }
+
+    /// Returns the latest lease-gated [`ProcessInspectorSlice`].
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn process_inspector(&self) -> Arc<ProcessInspectorSlice> {
+        Arc::clone(&self.snapshot.process_inspector)
+    }
+
+    /// Returns the active platform [`CapabilityFlags`].
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn capabilities(&self) -> CapabilityFlags {
+        self.snapshot.capabilities
     }
 
     /// Returns the active global TitleBar search query.
@@ -302,10 +349,72 @@ impl UiStore {
 
         if dormant {
             self.wake_task = None;
+            self.sync_dormant_tray_loop(cx);
         } else {
+            self.dormant_tray_task = None;
             self.sync_from_coordinator(cx);
             self.start_wake_loop(cx);
         }
+    }
+
+    /// Refreshes the active CPU-only tray mini-graph immediately and reconciles the
+    /// dormant background tray-icon watcher loop.
+    pub(crate) fn sync_tray_mini_graph(&mut self, cx: &mut Context<Self>) {
+        let mode = self.settings.tray_mini_graph;
+        if self
+            .snapshot
+            .capabilities
+            .contains(CapabilityFlags::TRAY_MINI_GRAPH)
+        {
+            let perf_rev = self.snapshot.revisions.performance;
+            update_active_tray_mini_graph(mode, Some(&self.snapshot.performance), perf_rev);
+            self.last_tray_perf_rev = perf_rev;
+        }
+        self.sync_dormant_tray_loop(cx);
+    }
+
+    /// Runs a minimal CPU-only tray-icon refresh watcher while dormant ONLY when
+    /// `tray_mini_graph != Off`. When `Off`, zero tasks and zero wakeups occur in tray.
+    fn sync_dormant_tray_loop(&mut self, cx: &mut Context<Self>) {
+        let should_run = self.dormant
+            && self.settings.tray_mini_graph != TrayMiniGraphMode::Off
+            && self
+                .snapshot
+                .capabilities
+                .contains(CapabilityFlags::TRAY_MINI_GRAPH);
+        if !should_run {
+            self.dormant_tray_task = None;
+            return;
+        }
+        if self.dormant_tray_task.is_some() {
+            return;
+        }
+        #[cfg(test)]
+        cx.background_executor().allow_parking();
+
+        let signal = self.coordinator.snapshot_wake_signal();
+        self.dormant_tray_task = Some(cx.spawn(async move |weak, cx| {
+            while signal.wait().await {
+                let keep_running = weak
+                    .update(cx, |store, _cx| {
+                        let mode = store.settings.tray_mini_graph;
+                        if !store.dormant || mode == TrayMiniGraphMode::Off {
+                            return false;
+                        }
+                        let next = store.coordinator.snapshot();
+                        let perf_rev = next.revisions.performance;
+                        if perf_rev != store.last_tray_perf_rev {
+                            store.last_tray_perf_rev = perf_rev;
+                            update_active_tray_mini_graph(mode, Some(&next.performance), perf_rev);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Requests the engine to trim dormant caches and drops heavy table-row slices held by
@@ -368,6 +477,24 @@ impl UiStore {
                     command: event.kind,
                     message: err.to_string(),
                 });
+            } else if let Some(success) = event.outcome.as_ok() {
+                match success {
+                    CommandSuccess::FileSha256 {
+                        request_id,
+                        path,
+                        sha256,
+                    } => {
+                        cx.emit(UiCommandResultEvent::FileSha256Computed {
+                            request_id: *request_id,
+                            path: path.clone(),
+                            sha256: sha256.clone(),
+                        });
+                    }
+                    CommandSuccess::WindowPicked(picked) => {
+                        cx.emit(UiCommandResultEvent::WindowPicked(picked.clone()));
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -377,8 +504,24 @@ impl UiStore {
         let changed = Self::revisions_changed(self.last_revisions, next.revisions)
             || self.snapshot.is_elevated != next.is_elevated;
         if changed {
+            let perf_changed = self.last_revisions.performance != next.revisions.performance;
             self.last_revisions = next.revisions;
             self.snapshot = next;
+            if perf_changed
+                && self.settings.tray_mini_graph != TrayMiniGraphMode::Off
+                && self
+                    .snapshot
+                    .capabilities
+                    .contains(CapabilityFlags::TRAY_MINI_GRAPH)
+            {
+                let perf_rev = self.snapshot.revisions.performance;
+                self.last_tray_perf_rev = perf_rev;
+                update_active_tray_mini_graph(
+                    self.settings.tray_mini_graph,
+                    Some(&self.snapshot.performance),
+                    perf_rev,
+                );
+            }
         }
         changed
     }
@@ -451,6 +594,10 @@ mod tests {
             DomainRevisions { users: 1, ..base },
             DomainRevisions {
                 app_history: 1,
+                ..base
+            },
+            DomainRevisions {
+                process_inspector: 1,
                 ..base
             },
         ];

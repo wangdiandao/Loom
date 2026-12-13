@@ -371,13 +371,22 @@ impl PerformanceView {
 
 impl Render for PerformanceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (perf_rev, perf, platform_kind, sidebar_collapsed, chart_mode, refresh_speed) = {
+        let (
+            perf_rev,
+            perf,
+            capabilities,
+            platform_kind,
+            sidebar_collapsed,
+            chart_mode,
+            refresh_speed,
+        ) = {
             let store = self.store.read(cx);
             let snap = store.snapshot();
             let settings = store.settings();
             (
                 snap.revisions.performance,
                 snap.performance.clone(),
+                snap.capabilities,
                 snap.platform.kind,
                 settings.sidebar_collapsed,
                 settings.performance_chart_mode,
@@ -434,6 +443,8 @@ impl Render for PerformanceView {
         let detail_content = match selected {
             SelectedDevice::Memory => memory::render_memory_detail(
                 &perf,
+                capabilities,
+                self.store.clone(),
                 chart_style,
                 &mut self.series_cache,
                 &colors,

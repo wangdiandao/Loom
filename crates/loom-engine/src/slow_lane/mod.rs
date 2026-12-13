@@ -74,6 +74,7 @@ mod tests {
             is_elevated: false,
             app_group_id: None,
             asset: None,
+            ..ProcessColdMeta::default()
         };
         let (_, cache_key) = cache.insert_process(meta).expect("should need asset probe");
         assert_eq!(
@@ -87,6 +88,7 @@ mod tests {
             file_description: Some(Arc::from("Demo Tool")),
             icon: None,
             is_network_path: false,
+            ..ExeStaticAsset::default()
         };
         assert!(cache.insert_asset(cache_key, asset));
         assert!(cache.missing_asset_for_process(key).is_none());
@@ -125,6 +127,7 @@ mod tests {
             is_elevated: false,
             app_group_id: None,
             asset: None,
+            ..ProcessColdMeta::default()
         };
         let needs = cache.insert_process(meta1);
         let (_, cache_key) = needs.expect("first process should require asset probe");
@@ -135,6 +138,7 @@ mod tests {
             file_description: Some(Arc::from("Google Chrome")),
             icon: None,
             is_network_path: false,
+            ..ExeStaticAsset::default()
         };
         assert!(cache.insert_asset(cache_key, asset));
 
@@ -150,6 +154,7 @@ mod tests {
             is_elevated: true,
             app_group_id: None,
             asset: None,
+            ..ProcessColdMeta::default()
         };
         assert!(
             cache.insert_process(meta2).is_none(),
@@ -199,6 +204,7 @@ mod tests {
             is_elevated: false,
             app_group_id: None,
             asset: None,
+            ..ProcessColdMeta::default()
         });
         cache.insert_process(ProcessColdMeta {
             key: k_wv2,
@@ -213,6 +219,7 @@ mod tests {
             is_elevated: false,
             app_group_id: None,
             asset: None,
+            ..ProcessColdMeta::default()
         });
         cache.insert_process(ProcessColdMeta {
             key: k_chrome,
@@ -225,6 +232,7 @@ mod tests {
             is_elevated: true,
             app_group_id: None,
             asset: None,
+            ..ProcessColdMeta::default()
         });
         cache.insert_process(ProcessColdMeta {
             key: k_sys,
@@ -237,6 +245,7 @@ mod tests {
             is_elevated: true,
             app_group_id: None,
             asset: None,
+            ..ProcessColdMeta::default()
         });
         cache.insert_process(ProcessColdMeta {
             key: k_blank,
@@ -249,6 +258,7 @@ mod tests {
             is_elevated: false,
             app_group_id: None,
             asset: None,
+            ..ProcessColdMeta::default()
         });
 
         assert_eq!(cache.webview2_host_exe(k_wv1), Some("Teams.exe"));
@@ -289,6 +299,7 @@ mod tests {
             is_elevated: false,
             app_group_id: None,
             asset: None,
+            ..ProcessColdMeta::default()
         });
         assert_eq!(non_win_cache.webview2_host_exe(k_wv1), None);
         assert_eq!(non_win_cache.user_name_short(k_wv1), Some("alice"));

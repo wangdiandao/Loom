@@ -12,14 +12,18 @@ use loom_pal_api::{
     SlowMetadataProber, StartupManager, SystemOperator,
 };
 use loom_types::{
-    AppHistoryRecord, DiskDeviceSample, ExeStaticAsset, HardwareStaticInfo, MonitorDomain,
-    ProcessColdMeta, ProcessKey, ProcessSocketRecord, RunTaskRequest, ServiceRecord, StartupEntry,
-    UserSessionRecord,
+    AppHistoryRecord, DiskDeviceSample, ExeStaticAsset, FileLockHolder, HardwareStaticInfo,
+    IoPriority, MemoryPurgeKind, MonitorDomain, PagePriority, ProcessColdMeta, ProcessKey,
+    ProcessModuleInfo, ProcessRule, ProcessSecurityInfo, ProcessSocketRecord, ProcessThreadInfo,
+    RunTaskRequest, ServiceRecord, StartupEntry, UserSessionRecord, WindowPickResult,
 };
 use parking_lot::{Condvar, Mutex};
 
-use crate::command::{CommandEvent, CommandKind, CommandOutcome, CommandSuccess, EventBus};
+use crate::command::{
+    CommandEvent, CommandKind, CommandOutcome, CommandSuccess, EventBus, PickedWindow,
+};
 use crate::lease::MonitorLeaseRegistry;
+use crate::rules::{AppliedRuleChanges, RuleDiagnosticsCounters, apply_rule_on_operator};
 
 /// Potentially blocking shell/operator jobs executed on the high-priority slow-lane channel.
 #[derive(Debug)]
@@ -46,6 +50,41 @@ pub(crate) enum SlowShellOp {
     SetAdminStartup(bool),
     QueryLaunchAtStartup,
     SetLaunchAtStartup(bool),
+    SetIoPriority {
+        key: ProcessKey,
+        priority: IoPriority,
+    },
+    SetPagePriority {
+        key: ProcessKey,
+        priority: PagePriority,
+    },
+    CloseProcessWindow(ProcessKey),
+    RestartProcess {
+        key: ProcessKey,
+        exe_path: Option<Arc<str>>,
+        command_line: Option<Arc<str>>,
+    },
+    ForceCloseHandle {
+        pid: u32,
+        handle_value: usize,
+    },
+    CloseTcpConnection {
+        local_addr: String,
+        local_port: u16,
+        remote_addr: String,
+        remote_port: u16,
+    },
+    SuspendThread(u32),
+    ResumeThread(u32),
+    PurgeMemoryList(MemoryPurgeKind),
+    PickWindowAtCursor,
+    ComputeFileSha256 {
+        request_id: u64,
+        path: PathBuf,
+    },
+    ListNetworkConnections {
+        pid_filter: Option<u32>,
+    },
 }
 
 /// Blocking system management operations (Services, Startup, Users, App History)
@@ -90,6 +129,18 @@ pub(crate) enum SlowPriorityJob {
         since_epoch_secs: u64,
         records: Vec<AppHistoryRecord>,
     },
+    ApplyProcessRule {
+        key: ProcessKey,
+        rule: ProcessRule,
+        logical_cpu_count: u32,
+    },
+    PollProcessInspectorDynamic {
+        key: ProcessKey,
+        include_security: bool,
+    },
+    PollProcessInspectorHeavy {
+        key: ProcessKey,
+    },
 }
 
 /// Low-priority background metadata probe jobs.
@@ -132,6 +183,41 @@ pub(crate) enum SlowResult {
         cleared_app_history: bool,
         refresh: Option<MgmtDomainRefresh>,
     },
+    ProcessPriorityOverrideCompleted {
+        key: ProcessKey,
+        io_priority: Option<IoPriority>,
+        page_priority: Option<PagePriority>,
+        event: CommandEvent,
+        reply: Option<Sender<CommandEvent>>,
+    },
+    WindowPicked {
+        result: Result<Option<WindowPickResult>, PalError>,
+        reply: Option<Sender<CommandEvent>>,
+    },
+    InspectorMutationCompleted {
+        event: CommandEvent,
+        reply: Option<Sender<CommandEvent>>,
+        refresh_dynamic: bool,
+        refresh_heavy: bool,
+        affected_pid: Option<u32>,
+    },
+    ProcessRuleApplied {
+        key: ProcessKey,
+        applied: AppliedRuleChanges,
+    },
+    ProcessInspectorDynamic {
+        key: ProcessKey,
+        security: Option<Result<ProcessSecurityInfo, PalError>>,
+        threads: Result<Vec<ProcessThreadInfo>, PalError>,
+        connections: Result<Vec<ProcessSocketRecord>, PalError>,
+    },
+    ProcessInspectorDynamicSkipped,
+    ProcessInspectorHeavy {
+        key: ProcessKey,
+        modules: Result<Vec<ProcessModuleInfo>, PalError>,
+        open_files: Result<Vec<FileLockHolder>, PalError>,
+    },
+    ProcessInspectorHeavySkipped,
 }
 
 /// Bounded slow-lane bulkhead pool (strictly `1..=2` threads) with deduplicated submission
@@ -149,11 +235,13 @@ pub(crate) struct SlowLanePool {
 
 impl SlowLanePool {
     /// Spawns `workers.clamp(1, 2)` slow-lane bulkhead worker threads.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn<B: PlatformBackend>(
         backend: Arc<B>,
         prober: Arc<B::SlowProber>,
         leases: Arc<MonitorLeaseRegistry>,
         events: Arc<EventBus>,
+        rule_diag: Arc<RuleDiagnosticsCounters>,
         workers: usize,
         queue_capacity: usize,
         shutdown_timeout: Duration,
@@ -175,6 +263,7 @@ impl SlowLanePool {
             let prober = Arc::clone(&prober);
             let leases = Arc::clone(&leases);
             let events = Arc::clone(&events);
+            let rule_diag = Arc::clone(&rule_diag);
             let priority_rx = priority_rx.clone();
             let asset_probe_rx = asset_probe_rx.clone();
             let proc_probe_rx = proc_probe_rx.clone();
@@ -190,6 +279,7 @@ impl SlowLanePool {
                         prober,
                         leases,
                         events,
+                        rule_diag,
                         priority_rx,
                         asset_probe_rx,
                         proc_probe_rx,
@@ -295,6 +385,7 @@ fn slow_worker_loop<B: PlatformBackend>(
     prober: Arc<B::SlowProber>,
     leases: Arc<MonitorLeaseRegistry>,
     events: Arc<EventBus>,
+    rule_diag: Arc<RuleDiagnosticsCounters>,
     priority_rx: Receiver<SlowPriorityJob>,
     asset_probe_rx: Receiver<SlowProbeJob>,
     proc_probe_rx: Receiver<SlowProbeJob>,
@@ -309,7 +400,7 @@ fn slow_worker_loop<B: PlatformBackend>(
         select_biased! {
             recv(priority_rx) -> msg => {
                 match msg {
-                    Ok(job) => execute_priority_job(&*backend, &*prober, &leases, &events, &result_tx, job),
+                    Ok(job) => execute_priority_job(&*backend, &*prober, &leases, &events, &rule_diag, &result_tx, job),
                     Err(_) => break,
                 }
             }
@@ -343,8 +434,192 @@ fn shell_event<T>(
     CommandEvent::new(kind, target, outcome)
 }
 
-fn execute_shell_op<O: SystemOperator>(operator: &O, op: SlowShellOp) -> CommandEvent {
+fn execute_shell_op<O: SystemOperator, P: SlowMetadataProber>(
+    operator: &O,
+    prober: &P,
+    leases: &MonitorLeaseRegistry,
+    events: &EventBus,
+    result_tx: &Sender<SlowResult>,
+    op: SlowShellOp,
+    reply: Option<Sender<CommandEvent>>,
+) {
     match op {
+        SlowShellOp::SetIoPriority { key, priority } => {
+            let res = operator.set_io_priority(key, priority);
+            let succeeded = res.is_ok();
+            let event = shell_event(CommandKind::SetIoPriority, Some(key), res, |()| {
+                CommandSuccess::Ack
+            });
+            if succeeded {
+                let msg = SlowResult::ProcessPriorityOverrideCompleted {
+                    key,
+                    io_priority: Some(priority),
+                    page_priority: None,
+                    event,
+                    reply,
+                };
+                if let Err(err) = result_tx.send_timeout(msg, Duration::from_millis(200))
+                    && let SlowResult::ProcessPriorityOverrideCompleted { event, reply, .. } =
+                        err.into_inner()
+                {
+                    events.emit(event, reply);
+                }
+            } else {
+                events.emit(event, reply);
+            }
+            return;
+        }
+        SlowShellOp::SetPagePriority { key, priority } => {
+            let res = operator.set_page_priority(key, priority);
+            let succeeded = res.is_ok();
+            let event = shell_event(CommandKind::SetPagePriority, Some(key), res, |()| {
+                CommandSuccess::Ack
+            });
+            if succeeded {
+                let msg = SlowResult::ProcessPriorityOverrideCompleted {
+                    key,
+                    io_priority: None,
+                    page_priority: Some(priority),
+                    event,
+                    reply,
+                };
+                if let Err(err) = result_tx.send_timeout(msg, Duration::from_millis(200))
+                    && let SlowResult::ProcessPriorityOverrideCompleted { event, reply, .. } =
+                        err.into_inner()
+                {
+                    events.emit(event, reply);
+                }
+            } else {
+                events.emit(event, reply);
+            }
+            return;
+        }
+        SlowShellOp::PickWindowAtCursor => {
+            let result = operator.pick_window_at_cursor();
+            let msg = SlowResult::WindowPicked { result, reply };
+            if let Err(err) = result_tx.send_timeout(msg, Duration::from_millis(200))
+                && let SlowResult::WindowPicked { result, reply } = err.into_inner()
+            {
+                let event = shell_event(CommandKind::PickWindowAtCursor, None, result, |opt| {
+                    CommandSuccess::WindowPicked(opt.map(|window| PickedWindow {
+                        window,
+                        process_key: None,
+                    }))
+                });
+                events.emit(event, reply);
+            }
+            return;
+        }
+        SlowShellOp::ForceCloseHandle { pid, handle_value } => {
+            let res = operator.force_close_handle(pid, handle_value);
+            let succeeded = res.is_ok();
+            let event = shell_event(CommandKind::ForceCloseHandle, None, res, |()| {
+                CommandSuccess::Ack
+            });
+            if succeeded && leases.is_active(MonitorDomain::ProcessInspector) {
+                let msg = SlowResult::InspectorMutationCompleted {
+                    event,
+                    reply,
+                    refresh_dynamic: false,
+                    refresh_heavy: true,
+                    affected_pid: Some(pid),
+                };
+                if let Err(err) = result_tx.send_timeout(msg, Duration::from_millis(200))
+                    && let SlowResult::InspectorMutationCompleted { event, reply, .. } =
+                        err.into_inner()
+                {
+                    events.emit(event, reply);
+                }
+            } else {
+                events.emit(event, reply);
+            }
+            return;
+        }
+        SlowShellOp::CloseTcpConnection {
+            local_addr,
+            local_port,
+            remote_addr,
+            remote_port,
+        } => {
+            let res =
+                operator.close_tcp_connection(&local_addr, local_port, &remote_addr, remote_port);
+            let succeeded = res.is_ok();
+            let event = shell_event(CommandKind::CloseTcpConnection, None, res, |()| {
+                CommandSuccess::Ack
+            });
+            if succeeded && leases.is_active(MonitorDomain::ProcessInspector) {
+                let msg = SlowResult::InspectorMutationCompleted {
+                    event,
+                    reply,
+                    refresh_dynamic: true,
+                    refresh_heavy: false,
+                    affected_pid: None,
+                };
+                if let Err(err) = result_tx.send_timeout(msg, Duration::from_millis(200))
+                    && let SlowResult::InspectorMutationCompleted { event, reply, .. } =
+                        err.into_inner()
+                {
+                    events.emit(event, reply);
+                }
+            } else {
+                events.emit(event, reply);
+            }
+            return;
+        }
+        SlowShellOp::SuspendThread(tid) => {
+            let res = operator.suspend_thread(tid);
+            let succeeded = res.is_ok();
+            let event = shell_event(CommandKind::SuspendThread, None, res, |()| {
+                CommandSuccess::Ack
+            });
+            if succeeded && leases.is_active(MonitorDomain::ProcessInspector) {
+                let msg = SlowResult::InspectorMutationCompleted {
+                    event,
+                    reply,
+                    refresh_dynamic: true,
+                    refresh_heavy: false,
+                    affected_pid: None,
+                };
+                if let Err(err) = result_tx.send_timeout(msg, Duration::from_millis(200))
+                    && let SlowResult::InspectorMutationCompleted { event, reply, .. } =
+                        err.into_inner()
+                {
+                    events.emit(event, reply);
+                }
+            } else {
+                events.emit(event, reply);
+            }
+            return;
+        }
+        SlowShellOp::ResumeThread(tid) => {
+            let res = operator.resume_thread(tid);
+            let succeeded = res.is_ok();
+            let event = shell_event(CommandKind::ResumeThread, None, res, |()| {
+                CommandSuccess::Ack
+            });
+            if succeeded && leases.is_active(MonitorDomain::ProcessInspector) {
+                let msg = SlowResult::InspectorMutationCompleted {
+                    event,
+                    reply,
+                    refresh_dynamic: true,
+                    refresh_heavy: false,
+                    affected_pid: None,
+                };
+                if let Err(err) = result_tx.send_timeout(msg, Duration::from_millis(200))
+                    && let SlowResult::InspectorMutationCompleted { event, reply, .. } =
+                        err.into_inner()
+                {
+                    events.emit(event, reply);
+                }
+            } else {
+                events.emit(event, reply);
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    let event = match op {
         SlowShellOp::RunNewTask(req) => shell_event(
             CommandKind::RunNewTask,
             None,
@@ -453,7 +728,70 @@ fn execute_shell_op<O: SystemOperator>(operator: &O, op: SlowShellOp) -> Command
             operator.set_launch_at_startup(enabled),
             CommandSuccess::LaunchAtStartupStatus,
         ),
-    }
+        SlowShellOp::CloseProcessWindow(key) => shell_event(
+            CommandKind::CloseProcessWindow,
+            Some(key),
+            operator.close_process_window(key),
+            |()| CommandSuccess::Ack,
+        ),
+        SlowShellOp::RestartProcess {
+            key,
+            exe_path,
+            command_line,
+        } => {
+            let resolved = match exe_path {
+                Some(path) if !path.trim().is_empty() => Ok((path, command_line)),
+                _ => match prober.probe_process(key) {
+                    Ok(meta) => match meta.exe_path {
+                        Some(path) if !path.trim().is_empty() => {
+                            Ok((path, meta.command_line.or(command_line)))
+                        }
+                        _ => Err(PalError::InvalidArgument(
+                            "executable path unavailable for process restart".to_owned(),
+                        )),
+                    },
+                    Err(err) => Err(err),
+                },
+            };
+            let res = resolved.and_then(|(exe, cmd)| {
+                operator.restart_process(key, &exe, cmd.as_deref().unwrap_or(""))
+            });
+            shell_event(CommandKind::RestartProcess, Some(key), res, |()| {
+                CommandSuccess::Ack
+            })
+        }
+        SlowShellOp::PurgeMemoryList(kind) => shell_event(
+            CommandKind::PurgeMemoryList,
+            None,
+            operator.purge_memory_list(kind),
+            |()| CommandSuccess::Ack,
+        ),
+        SlowShellOp::ComputeFileSha256 { request_id, path } => {
+            let path_str = path.to_string_lossy();
+            let res = prober.compute_file_sha256(&path_str);
+            shell_event(CommandKind::ComputeFileSha256, None, res, |sha256| {
+                CommandSuccess::FileSha256 {
+                    request_id,
+                    path,
+                    sha256,
+                }
+            })
+        }
+        SlowShellOp::ListNetworkConnections { pid_filter } => shell_event(
+            CommandKind::ListNetworkConnections,
+            None,
+            prober.list_network_connections(pid_filter),
+            CommandSuccess::NetworkConnections,
+        ),
+        SlowShellOp::SetIoPriority { .. }
+        | SlowShellOp::SetPagePriority { .. }
+        | SlowShellOp::ForceCloseHandle { .. }
+        | SlowShellOp::CloseTcpConnection { .. }
+        | SlowShellOp::SuspendThread(_)
+        | SlowShellOp::ResumeThread(_)
+        | SlowShellOp::PickWindowAtCursor => unreachable!("handled above"),
+    };
+    events.emit(event, reply);
 }
 
 fn execute_priority_job<B: PlatformBackend>(
@@ -461,13 +799,21 @@ fn execute_priority_job<B: PlatformBackend>(
     prober: &B::SlowProber,
     leases: &MonitorLeaseRegistry,
     events: &EventBus,
+    rule_diag: &RuleDiagnosticsCounters,
     result_tx: &Sender<SlowResult>,
     job: SlowPriorityJob,
 ) {
     match job {
         SlowPriorityJob::ShellOp { op, reply } => {
-            let event = execute_shell_op(backend.operator(), op);
-            events.emit(event, reply);
+            execute_shell_op(
+                backend.operator(),
+                prober,
+                leases,
+                events,
+                result_tx,
+                op,
+                reply,
+            );
         }
         SlowPriorityJob::MgmtOp { op, reply } => {
             let (kind, result, affected_domain, cleared_app_history) = match op {
@@ -543,7 +889,8 @@ fn execute_priority_job<B: PlatformBackend>(
                     | MonitorDomain::Performance
                     | MonitorDomain::PerCoreCpu
                     | MonitorDomain::ProcessNetwork
-                    | MonitorDomain::Processes => None,
+                    | MonitorDomain::Processes
+                    | MonitorDomain::ProcessInspector => None,
                 }
             } else {
                 None
@@ -585,7 +932,8 @@ fn execute_priority_job<B: PlatformBackend>(
                 | MonitorDomain::Performance
                 | MonitorDomain::PerCoreCpu
                 | MonitorDomain::ProcessNetwork
-                | MonitorDomain::Processes => {
+                | MonitorDomain::Processes
+                | MonitorDomain::ProcessInspector => {
                     return;
                 }
             };
@@ -615,6 +963,53 @@ fn execute_priority_job<B: PlatformBackend>(
                 .history_reader()
                 .save_history(since_epoch_secs, &records);
             let _ = result_tx.try_send(SlowResult::AppHistorySaved(res));
+        }
+        SlowPriorityJob::ApplyProcessRule {
+            key,
+            rule,
+            logical_cpu_count,
+        } => {
+            let applied = apply_rule_on_operator(
+                backend.operator(),
+                key,
+                &rule,
+                logical_cpu_count,
+                rule_diag,
+            );
+            if applied.any_cached_cold_change() || applied.priority.is_some() {
+                let _ = result_tx.try_send(SlowResult::ProcessRuleApplied { key, applied });
+            }
+        }
+        SlowPriorityJob::PollProcessInspectorDynamic {
+            key,
+            include_security,
+        } => {
+            if !leases.is_active(MonitorDomain::ProcessInspector) {
+                let _ = result_tx.try_send(SlowResult::ProcessInspectorDynamicSkipped);
+                return;
+            }
+            let security = include_security.then(|| prober.probe_process_security(key));
+            let threads = prober.list_process_threads(key);
+            let connections = prober.list_network_connections(Some(key.pid));
+            let _ = result_tx.try_send(SlowResult::ProcessInspectorDynamic {
+                key,
+                security,
+                threads,
+                connections,
+            });
+        }
+        SlowPriorityJob::PollProcessInspectorHeavy { key } => {
+            if !leases.is_active(MonitorDomain::ProcessInspector) {
+                let _ = result_tx.try_send(SlowResult::ProcessInspectorHeavySkipped);
+                return;
+            }
+            let modules = prober.list_process_modules(key);
+            let open_files = prober.list_process_open_files(key);
+            let _ = result_tx.try_send(SlowResult::ProcessInspectorHeavy {
+                key,
+                modules,
+                open_files,
+            });
         }
     }
 }

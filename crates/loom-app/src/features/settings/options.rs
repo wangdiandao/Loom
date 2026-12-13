@@ -5,9 +5,10 @@ use gpui_kit::SharedString;
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::select::SelectItem;
 use loom_types::{
-    AdminStartupStatus, BackgroundPerfSampling, LanguagePreference, LaunchAtStartupStatus,
-    PerformanceChartMode, RefreshSpeed, StartupPage, TaskManagerReplacementState,
-    TaskManagerReplacementStatus, ThemePreference,
+    AdminStartupStatus, BackgroundPerfSampling, IoPriority, LanguagePreference,
+    LaunchAtStartupStatus, PagePriority, PerformanceChartMode, ProcessRule, RefreshSpeed,
+    StartupPage, TaskManagerReplacementState, TaskManagerReplacementStatus, ThemePreference,
+    TrayMiniGraphMode,
 };
 
 use crate::i18n;
@@ -44,6 +45,13 @@ pub(super) const THEME_PREFS: [ThemePreference; 3] = [
 
 pub(super) const PERF_CHART_MODES: [PerformanceChartMode; 2] =
     [PerformanceChartMode::Classic, PerformanceChartMode::Smooth];
+
+pub(super) const TRAY_MINI_GRAPH_MODES: [TrayMiniGraphMode; 4] = [
+    TrayMiniGraphMode::Off,
+    TrayMiniGraphMode::Cpu,
+    TrayMiniGraphMode::Memory,
+    TrayMiniGraphMode::CpuAndMemory,
+];
 
 pub(super) const LANGUAGE_PREFS: [LanguagePreference; 2] =
     [LanguagePreference::ZhCn, LanguagePreference::EnUs];
@@ -125,6 +133,86 @@ pub(super) fn perf_chart_mode_options() -> Vec<SelectOption<PerformanceChartMode
             label: i18n::performance_chart_mode_label(value).into(),
         })
         .collect()
+}
+
+pub(super) fn tray_mini_graph_label(mode: TrayMiniGraphMode) -> String {
+    match mode {
+        TrayMiniGraphMode::Off => i18n::tr("settings.tray_mini_graph_off"),
+        TrayMiniGraphMode::Cpu => i18n::tr("settings.tray_mini_graph_cpu"),
+        TrayMiniGraphMode::Memory => i18n::tr("settings.tray_mini_graph_memory"),
+        TrayMiniGraphMode::CpuAndMemory => i18n::tr("settings.tray_mini_graph_cpu_mem"),
+    }
+}
+
+pub(super) fn tray_mini_graph_options() -> Vec<SelectOption<TrayMiniGraphMode>> {
+    TRAY_MINI_GRAPH_MODES
+        .into_iter()
+        .map(|value| SelectOption {
+            value,
+            label: tray_mini_graph_label(value).into(),
+        })
+        .collect()
+}
+
+pub(super) fn io_priority_label(priority: IoPriority) -> String {
+    match priority {
+        IoPriority::VeryLow => i18n::tr("security.io_very_low"),
+        IoPriority::Low => i18n::tr("security.io_low"),
+        IoPriority::Normal => i18n::tr("security.io_normal"),
+        IoPriority::High => i18n::tr("security.io_high"),
+    }
+}
+
+pub(super) fn page_priority_label(priority: PagePriority) -> String {
+    match priority {
+        PagePriority::Lowest => i18n::tr("security.page_lowest"),
+        PagePriority::VeryLow => i18n::tr("security.page_very_low"),
+        PagePriority::Low => i18n::tr("security.page_low"),
+        PagePriority::Medium => i18n::tr("security.page_medium"),
+        PagePriority::BelowNormal => i18n::tr("security.page_below_normal"),
+        PagePriority::Normal => i18n::tr("security.page_normal"),
+    }
+}
+
+/// Formats compact, localized action summary labels for a persisted [`ProcessRule`].
+pub(super) fn format_process_rule_actions(rule: &ProcessRule) -> Vec<String> {
+    let mut parts = Vec::new();
+    if let Some(priority) = rule.priority {
+        parts.push(format!(
+            "{}: {}",
+            i18n::tr("details.col_priority"),
+            i18n::process_priority_label(priority)
+        ));
+    }
+    if let Some(io) = rule.io_priority {
+        parts.push(format!(
+            "{}: {}",
+            i18n::tr("processes.col_io_priority"),
+            io_priority_label(io)
+        ));
+    }
+    if let Some(page) = rule.page_priority {
+        parts.push(format!(
+            "{}: {}",
+            i18n::tr("processes.col_page_priority"),
+            page_priority_label(page)
+        ));
+    }
+    if let Some(eco) = rule.efficiency_mode {
+        let state = if eco {
+            i18n::tr("perf.enabled")
+        } else {
+            i18n::tr("perf.disabled")
+        };
+        parts.push(format!(
+            "{}: {state}",
+            i18n::tr("processes.status_efficiency")
+        ));
+    }
+    if rule.affinity_mask.is_some() {
+        parts.push(i18n::tr("details.affinity_title"));
+    }
+    parts
 }
 
 pub(super) fn close_to_tray_options() -> Vec<SelectOption<bool>> {

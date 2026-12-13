@@ -18,7 +18,7 @@ use loom_config::AppSettings;
 use loom_pal_api::{
     PalError, PerfSampleScratch, PlatformBackend, ProcessSampleScratch, SystemOperator,
 };
-use loom_types::{AppSnapshot, MonitorDomain};
+use loom_types::{AppSnapshot, CapabilityFlags, MonitorDomain, ProcessInspectorSlice};
 use parking_lot::Mutex;
 
 use crate::command::{
@@ -27,8 +27,9 @@ use crate::command::{
 };
 use crate::leaks::LeakDetectorConfig;
 use crate::lease::{MonitorLease, MonitorLeaseRegistry};
-use crate::projection::{ProjectionEngine, ViewProjectionConfig};
+use crate::projection::{PROCESS_LIFECYCLE_DURATION, ProjectionEngine, ViewProjectionConfig};
 use crate::query::ParsedQuery;
+use crate::rules::{ProcessRuleDiagnostics, RuleDiagnosticsCounters};
 use crate::slow_lane::{CircuitBreaker, ColdMetaCache, SlowLanePool};
 use crate::tree::FastBuildHasher;
 use crate::wake::SnapshotWakeSignal;
@@ -114,6 +115,16 @@ pub struct EngineConfig {
     ///
     /// Defaults to `false`.
     pub start_dormant: bool,
+    /// Duration for which newly spawned (`New`) and recently exited (`Terminated`) process
+    /// rows remain highlighted when `highlight_process_lifecycle` is enabled.
+    ///
+    /// Defaults to `2 s`.
+    pub lifecycle_highlight_duration: Duration,
+    /// Dynamic polling cadence for threads and connections while `MonitorDomain::ProcessInspector`
+    /// is leased.
+    ///
+    /// Defaults to `1 s`.
+    pub inspector_poll_interval: Duration,
 }
 
 impl Default for EngineConfig {
@@ -134,6 +145,8 @@ impl Default for EngineConfig {
             project_processes_on_boot: true,
             cold_meta_coalesce_window: Duration::from_millis(40),
             start_dormant: false,
+            lifecycle_highlight_duration: PROCESS_LIFECYCLE_DURATION,
+            inspector_poll_interval: Duration::from_secs(1),
         }
     }
 }
@@ -154,6 +167,7 @@ pub struct EngineCoordinator<B: PlatformBackend> {
     leases: Arc<MonitorLeaseRegistry>,
     cmd_tx: Sender<CommandEnvelope>,
     events: Arc<EventBus>,
+    rule_diag: Arc<RuleDiagnosticsCounters>,
     event_channel_capacity: usize,
     fast_handle: Mutex<Option<JoinHandle<()>>>,
     shutdown_sent: Arc<AtomicBool>,
@@ -192,10 +206,12 @@ impl<B: PlatformBackend> EngineCoordinator<B> {
         let wake_signal = SnapshotWakeSignal::new();
         let leases = Arc::new(MonitorLeaseRegistry::with_wakeup(wake_tx));
         let events = Arc::new(EventBus::with_wake_signal(wake_signal.clone()));
+        let rule_diag = Arc::new(RuleDiagnosticsCounters::default());
         let shutdown_sent = Arc::new(AtomicBool::new(false));
 
         let logical_cpu_count = backend.operator().logical_cpu_count().max(1);
         let view_config = ViewProjectionConfig::from_settings(&settings);
+        let process_rules = settings.process_rules.clone();
         let refresh_speed = settings.refresh_speed;
         let background_perf_sampling = settings.background_perf_sampling;
         let event_channel_capacity = config.event_channel_capacity;
@@ -205,6 +221,7 @@ impl<B: PlatformBackend> EngineCoordinator<B> {
         let runner_wake_signal = wake_signal.clone();
         let runner_leases = Arc::clone(&leases);
         let runner_events = Arc::clone(&events);
+        let runner_rule_diag = Arc::clone(&rule_diag);
         let runner_shutdown = Arc::clone(&shutdown_sent);
 
         let fast_handle = thread::Builder::new()
@@ -235,6 +252,7 @@ impl<B: PlatformBackend> EngineCoordinator<B> {
                     slow_prober,
                     Arc::clone(&runner_leases),
                     Arc::clone(&runner_events),
+                    Arc::clone(&runner_rule_diag),
                     config.slow_workers,
                     config.slow_queue_capacity,
                     config.slow_shutdown_timeout,
@@ -248,6 +266,10 @@ impl<B: PlatformBackend> EngineCoordinator<B> {
                 };
                 let leak_cfg = config.leak_detector;
                 let start_dormant = config.start_dormant;
+                let mut projection =
+                    ProjectionEngine::with_platform_and_leak_config(B::PLATFORM, leak_cfg);
+                projection.set_lifecycle_tracking_enabled(view_config.highlight_process_lifecycle);
+                projection.set_lifecycle_duration(config.lifecycle_highlight_duration);
                 let mut runner = FastLaneRunner {
                     backend: runner_backend,
                     fast_sampler,
@@ -257,6 +279,7 @@ impl<B: PlatformBackend> EngineCoordinator<B> {
                     current_snapshot: initial_snapshot,
                     leases: runner_leases,
                     events: runner_events,
+                    rule_diag: runner_rule_diag,
                     cmd_rx,
                     wake_rx,
                     circuit_breaker: CircuitBreaker::new(
@@ -266,13 +289,22 @@ impl<B: PlatformBackend> EngineCoordinator<B> {
                     config,
                     view_config,
                     parsed_query: ParsedQuery::default(),
-                    projection: ProjectionEngine::with_platform_and_leak_config(
-                        B::PLATFORM,
-                        leak_cfg,
-                    ),
+                    projection,
                     cold_cache: ColdMetaCache::with_webview2_attribution(
                         B::CAPABILITIES.contains(loom_types::CapabilityFlags::WEBVIEW2_GROUPING),
                     ),
+                    process_rules,
+                    rules_revision: 1,
+                    rule_applied_revision: HashMap::with_hasher(FastBuildHasher),
+                    inspected_process: None,
+                    inspector_was_leased: false,
+                    inspector_slice: ProcessInspectorSlice::default(),
+                    inspector_pending_dynamic: false,
+                    inspector_pending_heavy: false,
+                    inspector_security_loaded: false,
+                    inspector_heavy_loaded: false,
+                    last_inspector_dynamic_poll: None,
+                    next_inspector_tick: None,
                     pending_procs: HashSet::with_capacity_and_hasher(256, FastBuildHasher),
                     pending_paths: HashSet::with_capacity_and_hasher(64, FastBuildHasher),
                     pending_domains: [false; MonitorDomain::COUNT],
@@ -340,6 +372,7 @@ impl<B: PlatformBackend> EngineCoordinator<B> {
             leases,
             cmd_tx,
             events,
+            rule_diag,
             event_channel_capacity,
             fast_handle: Mutex::new(Some(fast_handle)),
             shutdown_sent,
@@ -389,6 +422,18 @@ impl<B: PlatformBackend> EngineCoordinator<B> {
     #[inline]
     pub fn backend(&self) -> &B {
         &self.backend
+    }
+
+    /// Returns the static [`CapabilityFlags`] advertised by the active platform backend.
+    #[inline]
+    pub const fn capabilities(&self) -> CapabilityFlags {
+        B::CAPABILITIES
+    }
+
+    /// Returns a snapshot of process policy rule enforcement diagnostics counters.
+    #[inline]
+    pub fn rule_diagnostics(&self) -> ProcessRuleDiagnostics {
+        self.rule_diag.snapshot()
     }
 
     /// Acquires an RAII [`MonitorLease`] keeping `domain` active while held.

@@ -4,8 +4,9 @@
 use std::sync::Arc;
 
 use loom_types::{
-    PlatformKind, ProcessCategory, ProcessKey, ProcessRowKind, ProcessRowProjection,
-    ProcessStatusFlags, ProcessTableSlice, ProcessViewMode,
+    PlatformKind, ProcessCategory, ProcessKey, ProcessLifecycleState, ProcessProtectionLevel,
+    ProcessRowKind, ProcessRowProjection, ProcessStatusFlags, ProcessTableSlice, ProcessViewMode,
+    SignatureStatus,
 };
 
 use super::deadband_sort::{
@@ -15,7 +16,8 @@ use super::deadband_sort::{
 use super::state::{
     ComputedProcess, GroupAggregate, ProjectionScratch, category_index, category_label_arc,
     collect_matching_with_ancestors_into, compute_throughput_permille, effective_status_with_entry,
-    is_hidden_system_process, matches_query_with_ports, resolve_display_name_with_entry,
+    is_hidden_system_process, live_lifecycle_state, matches_query_with_ports,
+    resolve_display_name_with_entry, resolve_signature,
 };
 use super::{ProjectionEngine, ViewProjectionConfig};
 use crate::leaks::LeakDetector;
@@ -101,7 +103,9 @@ impl ProjectionEngine {
             self.next_deadband_scratch.reserve(rows.len());
             let mut rank = 0usize;
             for row in &rows {
-                if row.kind != ProcessRowKind::Process {
+                if row.kind != ProcessRowKind::Process
+                    || row.lifecycle == ProcessLifecycleState::Terminated
+                {
                     continue;
                 }
                 let live = process_row_deadband_metric(row, config.process_sort_column);
@@ -164,6 +168,8 @@ impl ProjectionEngine {
             latest_tree,
             listening_ports,
             leak_detector,
+            lifecycle_new_until,
+            terminated_ghosts,
             total_disk_bytes_per_sec,
             total_net_bytes_per_sec,
             scratch,
@@ -215,18 +221,40 @@ impl ProjectionEngine {
             ProcessCategory::Background,
             ProcessCategory::System,
         ];
-        let mut rows = Vec::with_capacity(n + 3);
+        let mut rows = Vec::with_capacity(n + terminated_ghosts.len() + 3);
         visited.clear();
         visited.resize(n, false);
         let has_expanded = !config.process_expanded.is_empty();
 
         for category in categories {
             let indices = &by_category[category_index(category)];
-            if indices.is_empty() {
+            let ghost_count = if config.highlight_process_lifecycle {
+                terminated_ghosts
+                    .iter()
+                    .filter(|g| {
+                        g.proc.category == category
+                            && !is_hidden_system_process(
+                                &g.proc,
+                                config.hide_windows_system_processes,
+                            )
+                            && (!has_query
+                                || matches_query_with_ports(
+                                    &g.proc,
+                                    cold_cache,
+                                    parsed_query,
+                                    listening_ports,
+                                    false,
+                                ))
+                    })
+                    .count()
+            } else {
+                0
+            };
+            if indices.is_empty() && ghost_count == 0 {
                 continue;
             }
 
-            rows.push(section_header_row(category, indices.len()));
+            rows.push(section_header_row(category, indices.len() + ghost_count));
 
             // Collect category-local roots: nodes whose verified parent is not in the same category.
             section_roots.clear();
@@ -273,6 +301,11 @@ impl ProjectionEngine {
                     && (has_query || (has_expanded && config.process_expanded.contains(&proc.key)));
                 let child_count = visible_children.len() as u32;
 
+                let lifecycle = live_lifecycle_state(
+                    config.highlight_process_lifecycle,
+                    lifecycle_new_until,
+                    proc.key,
+                );
                 rows.push(build_process_row_from_parts(
                     computed,
                     idx,
@@ -282,6 +315,7 @@ impl ProjectionEngine {
                     total_net_bps,
                     config,
                     cold_cache,
+                    lifecycle,
                     depth,
                     has_children,
                     is_expanded,
@@ -303,6 +337,28 @@ impl ProjectionEngine {
                     }
                 }
             }
+
+            if ghost_count > 0 {
+                for ghost in terminated_ghosts.iter() {
+                    if ghost.proc.category != category
+                        || is_hidden_system_process(
+                            &ghost.proc,
+                            config.hide_windows_system_processes,
+                        )
+                        || (has_query
+                            && !matches_query_with_ports(
+                                &ghost.proc,
+                                cold_cache,
+                                parsed_query,
+                                listening_ports,
+                                false,
+                            ))
+                    {
+                        continue;
+                    }
+                    rows.push(build_terminated_process_row(&ghost.proc, cold_cache));
+                }
+            }
         }
 
         rows
@@ -322,6 +378,8 @@ impl ProjectionEngine {
             latest_tree,
             listening_ports,
             leak_detector,
+            lifecycle_new_until,
+            terminated_ghosts,
             total_disk_bytes_per_sec,
             total_net_bytes_per_sec,
             scratch,
@@ -421,6 +479,11 @@ impl ProjectionEngine {
                 && (has_query || (has_expanded && config.process_expanded.contains(&proc.key)));
             let child_count = visible_children.len() as u32;
 
+            let lifecycle = live_lifecycle_state(
+                config.highlight_process_lifecycle,
+                lifecycle_new_until,
+                proc.key,
+            );
             rows.push(build_process_row_from_parts(
                 computed,
                 idx,
@@ -430,6 +493,7 @@ impl ProjectionEngine {
                 total_net_bps,
                 config,
                 cold_cache,
+                lifecycle,
                 depth,
                 has_children,
                 is_expanded,
@@ -452,6 +516,24 @@ impl ProjectionEngine {
             }
         }
 
+        if config.highlight_process_lifecycle && !terminated_ghosts.is_empty() {
+            for ghost in terminated_ghosts.iter() {
+                if is_hidden_system_process(&ghost.proc, config.hide_windows_system_processes)
+                    || (has_query
+                        && !matches_query_with_ports(
+                            &ghost.proc,
+                            cold_cache,
+                            parsed_query,
+                            listening_ports,
+                            false,
+                        ))
+                {
+                    continue;
+                }
+                rows.push(build_terminated_process_row(&ghost.proc, cold_cache));
+            }
+        }
+
         rows
     }
 }
@@ -467,6 +549,7 @@ pub(super) fn build_process_row_from_parts(
     total_net_bytes_per_sec: u64,
     config: &ViewProjectionConfig,
     cold_cache: &ColdMetaCache,
+    lifecycle: ProcessLifecycleState,
     depth: u16,
     has_children: bool,
     is_expanded: bool,
@@ -483,6 +566,9 @@ pub(super) fn build_process_row_from_parts(
     let icon = asset.and_then(|a| a.icon.clone());
     let display_name = resolve_display_name_with_entry(proc, cold_entry);
     let status = effective_status_with_entry(proc, cold_entry, cold_cache);
+    let protection = cold.map_or(ProcessProtectionLevel::None, |m| m.protection);
+    let (signature_status, signer_name) =
+        resolve_signature(cold.map(|m| m.as_ref()), asset.map(|a| a.as_ref()));
     let disk_permille =
         compute_throughput_permille(proc.disk_bytes_per_sec, total_disk_bytes_per_sec);
     let net_permille = compute_throughput_permille(proc.net_bytes_per_sec, total_net_bytes_per_sec);
@@ -523,6 +609,64 @@ pub(super) fn build_process_row_from_parts(
         gpu_dedicated_bytes: proc.gpu_dedicated_bytes,
         parent_key,
         leak_warning,
+        lifecycle,
+        protection,
+        signature_status,
+        signer_name,
+    }
+}
+
+/// Builds a non-actionable `Terminated` ghost row for a recently exited process.
+#[inline]
+pub(super) fn build_terminated_process_row(
+    proc: &ComputedProcess,
+    cold_cache: &ColdMetaCache,
+) -> ProcessRowProjection {
+    let cold_entry = cold_cache.get_entry(proc.key);
+    let cold = cold_entry.map(|e| &e.meta);
+    let asset = cold.and_then(|meta| meta.asset.as_ref());
+    let publisher = asset.and_then(|a| a.publisher.clone());
+    let exe_path = cold.and_then(|meta| meta.exe_path.clone());
+    let command_line = cold.and_then(|meta| meta.command_line.clone());
+    let icon = asset.and_then(|a| a.icon.clone());
+    let display_name = resolve_display_name_with_entry(proc, cold_entry);
+    let status = effective_status_with_entry(proc, cold_entry, cold_cache);
+    let protection = cold.map_or(ProcessProtectionLevel::None, |m| m.protection);
+    let (signature_status, signer_name) =
+        resolve_signature(cold.map(|m| m.as_ref()), asset.map(|a| a.as_ref()));
+
+    ProcessRowProjection {
+        kind: ProcessRowKind::Process,
+        key: proc.key,
+        depth: 0,
+        has_children: false,
+        is_expanded: false,
+        is_group_header: false,
+        child_count: 0,
+        name: Arc::clone(&proc.name),
+        display_name,
+        window_title: proc.window_title.clone(),
+        publisher,
+        exe_path,
+        command_line,
+        icon,
+        category: proc.category,
+        status,
+        cpu_permille: 0,
+        memory_bytes: proc.private_working_set_bytes,
+        memory_permille: proc.memory_permille,
+        disk_bytes_per_sec: 0,
+        disk_permille: 0,
+        net_bytes_per_sec: 0,
+        net_permille: 0,
+        gpu_util_permille: 0,
+        gpu_dedicated_bytes: proc.gpu_dedicated_bytes,
+        parent_key: None,
+        leak_warning: None,
+        lifecycle: ProcessLifecycleState::Terminated,
+        protection,
+        signature_status,
+        signer_name,
     }
 }
 
@@ -538,6 +682,7 @@ pub(super) fn build_aggregated_process_row_from_parts(
     total_net_bytes_per_sec: u64,
     config: &ViewProjectionConfig,
     cold_cache: &ColdMetaCache,
+    lifecycle: ProcessLifecycleState,
     depth: u16,
     has_children: bool,
     is_expanded: bool,
@@ -552,6 +697,7 @@ pub(super) fn build_aggregated_process_row_from_parts(
         total_net_bytes_per_sec,
         config,
         cold_cache,
+        lifecycle,
         depth,
         has_children,
         is_expanded,
@@ -682,5 +828,9 @@ pub(super) fn section_header_row(category: ProcessCategory, count: usize) -> Pro
         gpu_dedicated_bytes: 0,
         parent_key: None,
         leak_warning: None,
+        lifecycle: ProcessLifecycleState::Normal,
+        protection: ProcessProtectionLevel::None,
+        signature_status: SignatureStatus::Unknown,
+        signer_name: None,
     }
 }

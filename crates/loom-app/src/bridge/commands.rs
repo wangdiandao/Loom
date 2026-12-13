@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crossbeam_channel::Receiver;
 use gpui_kit::component::{Theme, ThemeMode};
@@ -12,10 +12,11 @@ use loom_engine::{CommandEvent, EngineCommand, EngineCommandError};
 use loom_pal::PalError;
 use loom_types::{
     AccentColorPreference, AppHistorySortColumn, BackgroundPerfSampling, CpuAffinityMask,
-    DetailsSortColumn, DetailsViewMode, LanguagePreference, PerformanceChartMode, ProcessKey,
-    ProcessPriority, ProcessSortColumn, ProcessViewMode, RefreshSpeed, ResourceDisplayMode,
-    RunTaskRequest, ServicesSortColumn, SortDirection, StartupPage, StartupSortColumn,
-    ThemePreference, UsersSortColumn,
+    DetailsSortColumn, DetailsViewMode, IoPriority, LanguagePreference, MemoryPurgeKind,
+    PagePriority, PerformanceChartMode, ProcessKey, ProcessPriority, ProcessRule,
+    ProcessSortColumn, ProcessViewMode, RefreshSpeed, ResourceDisplayMode, RunTaskRequest,
+    ServicesSortColumn, SortDirection, StartupPage, StartupSortColumn, ThemePreference,
+    TrayMiniGraphMode, UsersSortColumn,
 };
 use loom_ui_kit::{DEFAULT_ACCENT_RGB, apply_accent_to_theme};
 
@@ -799,5 +800,413 @@ impl UiCommands {
         store.update(cx, |store, cx| {
             let _ = store.update_settings(|s| s.skipped_update_version = normalized, cx);
         });
+    }
+
+    /// Enables or disables transient New/Terminated process lifecycle row highlighting,
+    /// persisting to `settings.toml` and notifying the engine immediately.
+    #[allow(dead_code)]
+    pub(crate) fn set_highlight_process_lifecycle(
+        store: &Entity<UiStore>,
+        enabled: bool,
+        cx: &mut App,
+    ) {
+        if store.read(cx).settings().highlight_process_lifecycle == enabled {
+            return;
+        }
+        store.update(cx, |store, cx| {
+            let _ = store.dispatch_command(EngineCommand::SetHighlightProcessLifecycle(enabled));
+            let _ = store.update_settings(|s| s.highlight_process_lifecycle = enabled, cx);
+        });
+    }
+
+    /// Updates and persists the CPU-only system tray live mini-graph mode.
+    #[allow(dead_code)]
+    pub(crate) fn set_tray_mini_graph(
+        store: &Entity<UiStore>,
+        mode: TrayMiniGraphMode,
+        cx: &mut App,
+    ) {
+        if store.read(cx).settings().tray_mini_graph == mode {
+            return;
+        }
+        store.update(cx, |store, cx| {
+            let _ = store.update_settings(|s| s.tray_mini_graph = mode, cx);
+            store.sync_tray_mini_graph(cx);
+        });
+    }
+
+    /// Replaces the active per-executable process policy rules, persists them to `settings.toml`,
+    /// and dispatches [`EngineCommand::SetProcessRules`].
+    #[allow(dead_code)]
+    pub(crate) fn set_process_rules(
+        store: &Entity<UiStore>,
+        rules: Vec<ProcessRule>,
+        cx: &mut App,
+    ) {
+        let sanitized = sanitize_process_rules_list(rules);
+        store.update(cx, |store, cx| {
+            let _ = store.update_settings(|s| s.process_rules = sanitized.clone(), cx);
+            let _ = store.dispatch_command(EngineCommand::SetProcessRules(sanitized));
+        });
+    }
+
+    /// Inserts or updates a per-executable process policy rule (matched case-insensitively by
+    /// `exe_name_or_path`), persists to `settings.toml`, and dispatches [`EngineCommand::SetProcessRules`].
+    #[allow(dead_code)]
+    pub(crate) fn upsert_process_rule(
+        store: &Entity<UiStore>,
+        mut rule: ProcessRule,
+        cx: &mut App,
+    ) {
+        let trimmed = rule.exe_name_or_path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed.len() != rule.exe_name_or_path.len() {
+            rule.exe_name_or_path = trimmed.to_owned();
+        }
+        rule.note = rule.note.take().and_then(|n| {
+            let t = n.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_owned())
+            }
+        });
+        store.update(cx, |store, cx| {
+            let _ = store.update_settings(
+                |s| {
+                    if let Some(existing) = s.process_rules.iter_mut().find(|existing| {
+                        existing
+                            .exe_name_or_path
+                            .eq_ignore_ascii_case(&rule.exe_name_or_path)
+                    }) {
+                        *existing = rule;
+                    } else {
+                        s.process_rules.push(rule);
+                    }
+                    s.process_rules =
+                        sanitize_process_rules_list(std::mem::take(&mut s.process_rules));
+                },
+                cx,
+            );
+            let sanitized = store.settings().process_rules.clone();
+            let _ = store.dispatch_command(EngineCommand::SetProcessRules(sanitized));
+        });
+    }
+
+    /// Removes the per-executable process policy rule matching `exe_name_or_path`
+    /// (case-insensitively), persists to `settings.toml`, and updates the engine.
+    #[allow(dead_code)]
+    pub(crate) fn remove_process_rule(
+        store: &Entity<UiStore>,
+        exe_name_or_path: &str,
+        cx: &mut App,
+    ) {
+        let target = exe_name_or_path.trim();
+        if target.is_empty() {
+            return;
+        }
+        store.update(cx, |store, cx| {
+            let mut changed = false;
+            let _ = store.update_settings(
+                |s| {
+                    let before = s.process_rules.len();
+                    s.process_rules
+                        .retain(|r| !r.exe_name_or_path.eq_ignore_ascii_case(target));
+                    changed = s.process_rules.len() != before;
+                },
+                cx,
+            );
+            if changed {
+                let updated = store.settings().process_rules.clone();
+                let _ = store.dispatch_command(EngineCommand::SetProcessRules(updated));
+            }
+        });
+    }
+
+    /// Explicitly re-evaluates all enabled process policy rules against currently live processes.
+    #[allow(dead_code)]
+    pub(crate) fn reapply_process_rules(store: &Entity<UiStore>, cx: &mut App) {
+        let _ = store
+            .read(cx)
+            .dispatch_command(EngineCommand::ReapplyProcessRules);
+    }
+
+    /// Changes the I/O scheduling priority of `key` on the slow lane.
+    #[allow(dead_code)]
+    pub(crate) fn set_io_priority(
+        store: &Entity<UiStore>,
+        key: ProcessKey,
+        priority: IoPriority,
+        cx: &mut App,
+    ) {
+        let _ = store
+            .read(cx)
+            .dispatch_command(EngineCommand::SetIoPriority { key, priority });
+    }
+
+    /// Changes the memory page priority of `key` on the slow lane.
+    #[allow(dead_code)]
+    pub(crate) fn set_page_priority(
+        store: &Entity<UiStore>,
+        key: ProcessKey,
+        priority: PagePriority,
+        cx: &mut App,
+    ) {
+        let _ = store
+            .read(cx)
+            .dispatch_command(EngineCommand::SetPagePriority { key, priority });
+    }
+
+    /// Gracefully posts `WM_CLOSE` to top-level windows owned by `key` on the slow lane.
+    #[allow(dead_code)]
+    pub(crate) fn close_process_window(store: &Entity<UiStore>, key: ProcessKey, cx: &mut App) {
+        let _ = store
+            .read(cx)
+            .dispatch_command(EngineCommand::CloseProcessWindow(key));
+    }
+
+    /// Terminates and relaunches `key` using its cached image path and command line on the slow lane.
+    #[allow(dead_code)]
+    pub(crate) fn restart_process(store: &Entity<UiStore>, key: ProcessKey, cx: &mut App) {
+        let _ = store
+            .read(cx)
+            .dispatch_command(EngineCommand::RestartProcess(key));
+    }
+
+    /// Force-closes a remote OS handle held by `pid` on the slow lane.
+    #[allow(dead_code)]
+    pub(crate) fn force_close_handle(
+        store: &Entity<UiStore>,
+        pid: u32,
+        handle_value: usize,
+        cx: &mut App,
+    ) {
+        let _ = store
+            .read(cx)
+            .dispatch_command(EngineCommand::ForceCloseHandle { pid, handle_value });
+    }
+
+    /// Force-closes a remote OS handle held by `pid` on the slow lane, returning a oneshot reply receiver.
+    #[allow(dead_code)]
+    pub(crate) fn force_close_handle_async(
+        store: &Entity<UiStore>,
+        pid: u32,
+        handle_value: usize,
+        cx: &App,
+    ) -> Result<Receiver<CommandEvent>, EngineCommandError> {
+        store
+            .read(cx)
+            .dispatch_command_with_reply(EngineCommand::ForceCloseHandle { pid, handle_value })
+    }
+
+    /// Terminates a single TCP connection by its 4-tuple on the slow lane.
+    #[allow(dead_code)]
+    pub(crate) fn close_tcp_connection(
+        store: &Entity<UiStore>,
+        local_addr: String,
+        local_port: u16,
+        remote_addr: String,
+        remote_port: u16,
+        cx: &mut App,
+    ) {
+        let _ = store
+            .read(cx)
+            .dispatch_command(EngineCommand::CloseTcpConnection {
+                local_addr,
+                local_port,
+                remote_addr,
+                remote_port,
+            });
+    }
+
+    /// Suspends a single OS thread by numeric thread ID on the slow lane.
+    #[allow(dead_code)]
+    pub(crate) fn suspend_thread(store: &Entity<UiStore>, tid: u32, cx: &mut App) {
+        let _ = store
+            .read(cx)
+            .dispatch_command(EngineCommand::SuspendThread(tid));
+    }
+
+    /// Resumes a single OS thread by numeric thread ID on the slow lane.
+    #[allow(dead_code)]
+    pub(crate) fn resume_thread(store: &Entity<UiStore>, tid: u32, cx: &mut App) {
+        let _ = store
+            .read(cx)
+            .dispatch_command(EngineCommand::ResumeThread(tid));
+    }
+
+    /// Executes an on-demand OS memory list purge on the slow lane.
+    #[allow(dead_code)]
+    pub(crate) fn purge_memory_list(store: &Entity<UiStore>, kind: MemoryPurgeKind, cx: &mut App) {
+        let _ = store
+            .read(cx)
+            .dispatch_command(EngineCommand::PurgeMemoryList(kind));
+    }
+
+    /// Picks the desktop window currently under the cursor on the slow lane.
+    ///
+    /// Completion is delivered via [`crate::bridge::UiCommandResultEvent::WindowPicked`].
+    #[allow(dead_code)]
+    pub(crate) fn pick_window_at_cursor(store: &Entity<UiStore>, cx: &mut App) {
+        let _ = store
+            .read(cx)
+            .dispatch_command(EngineCommand::PickWindowAtCursor);
+    }
+
+    /// Picks the desktop window currently under the cursor on the slow lane, returning a oneshot reply receiver.
+    #[allow(dead_code)]
+    pub(crate) fn pick_window_at_cursor_async(
+        store: &Entity<UiStore>,
+        cx: &App,
+    ) -> Result<Receiver<CommandEvent>, EngineCommandError> {
+        store
+            .read(cx)
+            .dispatch_command_with_reply(EngineCommand::PickWindowAtCursor)
+    }
+
+    /// Computes the local SHA-256 hex digest of `path` on the slow lane.
+    ///
+    /// Returns the assigned monotonic `request_id`. Completion is broadcast via
+    /// [`crate::bridge::UiCommandResultEvent::FileSha256Computed`].
+    #[allow(dead_code)]
+    pub(crate) fn compute_file_sha256(store: &Entity<UiStore>, path: PathBuf, cx: &mut App) -> u64 {
+        let request_id = next_sha256_request_id();
+        let _ = store
+            .read(cx)
+            .dispatch_command(EngineCommand::ComputeFileSha256 { request_id, path });
+        request_id
+    }
+
+    /// Computes the local SHA-256 hex digest of `path` on the slow lane, returning `(request_id, reply_rx)`.
+    #[allow(dead_code)]
+    pub(crate) fn compute_file_sha256_async(
+        store: &Entity<UiStore>,
+        path: PathBuf,
+        cx: &App,
+    ) -> Result<(u64, Receiver<CommandEvent>), EngineCommandError> {
+        let request_id = next_sha256_request_id();
+        let rx = store
+            .read(cx)
+            .dispatch_command_with_reply(EngineCommand::ComputeFileSha256 { request_id, path })?;
+        Ok((request_id, rx))
+    }
+
+    /// Sets or clears the target process for the lease-gated Process Inspector slice.
+    #[allow(dead_code)]
+    pub(crate) fn set_inspected_process(
+        store: &Entity<UiStore>,
+        key: Option<ProcessKey>,
+        cx: &mut App,
+    ) {
+        let _ = store
+            .read(cx)
+            .dispatch_command(EngineCommand::SetInspectedProcess(key));
+    }
+
+    /// Explicitly refreshes the lease-gated Process Inspector slice for the active target.
+    #[allow(dead_code)]
+    pub(crate) fn refresh_process_inspector(
+        store: &Entity<UiStore>,
+        include_modules_and_files: bool,
+        cx: &mut App,
+    ) {
+        let _ = store
+            .read(cx)
+            .dispatch_command(EngineCommand::RefreshProcessInspector {
+                include_modules_and_files,
+            });
+    }
+
+    /// Opens `https://www.virustotal.com/gui/search/<query>` in the user's default browser.
+    ///
+    /// Strictly zero background network requests or file uploads: only launches a standard
+    /// browser search URL for a locally computed SHA-256 hash or query string.
+    #[allow(dead_code)]
+    pub(crate) fn search_virustotal(sha256_or_query: &str) -> Result<(), PalError> {
+        let url = build_virustotal_search_url(sha256_or_query)
+            .ok_or_else(|| PalError::InvalidArgument("empty VirusTotal search query".to_owned()))?;
+        loom_pal::updater::open_external_url(&url)
+    }
+}
+
+static NEXT_SHA256_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_sha256_request_id() -> u64 {
+    NEXT_SHA256_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[allow(dead_code)]
+fn sanitize_process_rules_list(rules: Vec<ProcessRule>) -> Vec<ProcessRule> {
+    let mut cleaned: Vec<ProcessRule> = Vec::with_capacity(rules.len());
+    for mut rule in rules {
+        let trimmed = rule.exe_name_or_path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() != rule.exe_name_or_path.len() {
+            rule.exe_name_or_path = trimmed.to_owned();
+        }
+        rule.note = rule.note.take().and_then(|n| {
+            let t = n.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_owned())
+            }
+        });
+        if cleaned.iter().any(|existing| {
+            existing
+                .exe_name_or_path
+                .eq_ignore_ascii_case(&rule.exe_name_or_path)
+        }) {
+            continue;
+        }
+        cleaned.push(rule);
+    }
+    cleaned
+}
+
+/// Builds a percent-encoded `https://www.virustotal.com/gui/search/<q>` URL, returning `None`
+/// for blank queries.
+pub(crate) fn build_virustotal_search_url(sha256_or_query: &str) -> Option<String> {
+    let trimmed = sha256_or_query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut url = String::from("https://www.virustotal.com/gui/search/");
+    for byte in trimmed.bytes() {
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved {
+            url.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(url, "%{byte:02X}");
+        }
+    }
+    Some(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_virustotal_search_url;
+
+    #[test]
+    fn virustotal_search_url_encodes_hashes_and_queries() {
+        assert_eq!(build_virustotal_search_url(""), None);
+        assert_eq!(build_virustotal_search_url("   "), None);
+        assert_eq!(
+            build_virustotal_search_url("e3b0c44298fc1c149afbf4c8996fb924"),
+            Some(
+                "https://www.virustotal.com/gui/search/e3b0c44298fc1c149afbf4c8996fb924".to_owned()
+            )
+        );
+        assert_eq!(
+            build_virustotal_search_url("  notepad.exe /test?a=1  "),
+            Some("https://www.virustotal.com/gui/search/notepad.exe%20%2Ftest%3Fa%3D1".to_owned())
+        );
     }
 }

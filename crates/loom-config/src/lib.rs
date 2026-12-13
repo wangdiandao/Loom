@@ -37,6 +37,7 @@ mod store;
 pub const CONFIG_CONTRACT_VERSION: &str = "1.0";
 
 pub use error::ConfigError;
+pub use loom_types::{ProcessRule, TrayMiniGraphMode};
 pub use schema::{
     AppSettings, CURRENT_SCHEMA_VERSION, MAX_RUN_TASK_HISTORY, TableColumnSetting, WindowGeometry,
     migrate_toml_value,
@@ -50,8 +51,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use loom_types::{
-        AccentColorPreference, BackgroundPerfSampling, LanguagePreference, PerformanceChartMode,
-        ProcessViewMode, RefreshSpeed, ResourceDisplayMode, StartupPage, ThemePreference,
+        AccentColorPreference, BackgroundPerfSampling, IoPriority, LanguagePreference,
+        PagePriority, PerformanceChartMode, ProcessPriority, ProcessViewMode, RefreshSpeed,
+        ResourceDisplayMode, StartupPage, ThemePreference, TrayMiniGraphMode,
     };
 
     use super::*;
@@ -119,6 +121,9 @@ mod tests {
             hide_windows_system_processes: false,
             auto_check_updates: true,
             skipped_update_version: None,
+            highlight_process_lifecycle: true,
+            process_rules: Vec::new(),
+            tray_mini_graph: TrayMiniGraphMode::Off,
         };
         for i in 0..MAX_RUN_TASK_HISTORY {
             settings.push_run_task_history(format!(r"C:\Windows\System32\tool_{i}.exe --flag"));
@@ -608,6 +613,9 @@ visible = true
             hide_windows_system_processes: false,
             auto_check_updates: true,
             skipped_update_version: None,
+            highlight_process_lifecycle: true,
+            process_rules: Vec::new(),
+            tray_mini_graph: TrayMiniGraphMode::Off,
         };
 
         let parsed = migrate_toml_value(GOLDEN_V1_TOML).expect("golden v1 TOML must deserialize");
@@ -933,5 +941,83 @@ theme = "Dark"
                 .skipped_update_version,
             None
         );
+    }
+
+    #[test]
+    fn additive_v1_system_informer_prefs_rules_and_tray_graph_roundtrip() {
+        // Existing v1 TOML without the new keys deserializes with clean defaults.
+        let legacy_v1 = r#"
+            schema_version = 1
+            theme = "Dark"
+        "#;
+        let loaded = migrate_toml_value(legacy_v1).expect("legacy v1 loads new defaults");
+        assert!(loaded.highlight_process_lifecycle);
+        assert!(loaded.process_rules.is_empty());
+        assert_eq!(loaded.tray_mini_graph, TrayMiniGraphMode::Off);
+
+        // Rules with whitespace, blank targets, duplicate case-insensitive targets, and blank notes sanitize cleanly.
+        let dirty_toml = r#"
+            schema_version = 1
+            highlight_process_lifecycle = false
+            tray_mini_graph = "CpuAndMemory"
+
+            [[process_rules]]
+            exe_name_or_path = "  ffmpeg.exe  "
+            priority = "BelowNormal"
+            io_priority = "Low"
+            page_priority = "Low"
+            efficiency_mode = true
+            affinity_mask = 15
+            note = "  Background encoder  "
+
+            [[process_rules]]
+            exe_name_or_path = "   "
+            priority = "High"
+
+            [[process_rules]]
+            exe_name_or_path = "FFMPEG.EXE"
+            priority = "High"
+
+            [[process_rules]]
+            exe_name_or_path = "C:\\Tools\\build.exe"
+            note = "   "
+            enabled = false
+        "#;
+        let parsed = migrate_toml_value(dirty_toml).expect("parse and sanitize process rules");
+        assert!(!parsed.highlight_process_lifecycle);
+        assert_eq!(parsed.tray_mini_graph, TrayMiniGraphMode::CpuAndMemory);
+        assert_eq!(parsed.process_rules.len(), 2);
+        assert_eq!(
+            parsed.process_rules[0],
+            ProcessRule {
+                exe_name_or_path: "ffmpeg.exe".to_owned(),
+                priority: Some(ProcessPriority::BelowNormal),
+                io_priority: Some(IoPriority::Low),
+                page_priority: Some(PagePriority::Low),
+                efficiency_mode: Some(true),
+                affinity_mask: Some(15),
+                note: Some("Background encoder".to_owned()),
+                enabled: true,
+            }
+        );
+        assert_eq!(
+            parsed.process_rules[1],
+            ProcessRule {
+                exe_name_or_path: r"C:\Tools\build.exe".to_owned(),
+                priority: None,
+                io_priority: None,
+                page_priority: None,
+                efficiency_mode: None,
+                affinity_mask: None,
+                note: None,
+                enabled: false,
+            }
+        );
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let store = ConfigStore::new(dir.path().join(CONFIG_FILE_NAME));
+        store.save(&parsed).expect("save SI config settings");
+        let reloaded = store.load().expect("reload SI config settings");
+        assert_eq!(reloaded, parsed);
     }
 }

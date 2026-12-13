@@ -10,19 +10,25 @@ use std::mem::size_of;
 use std::ptr;
 use std::sync::Arc;
 
-use loom_types::{ProcessArch, UacVirtualization};
+use loom_types::{
+    IntegrityLevel, IoPriority, PagePriority, ProcessArch, ProcessProtectionLevel,
+    UacVirtualization,
+};
 use parking_lot::RwLock;
+use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
 use windows_sys::Wdk::System::Threading::{
-    NtQueryInformationProcess, ProcessCommandLineInformation,
+    NtQueryInformationProcess, ProcessCommandLineInformation, ProcessIoPriority,
+    ProcessPagePriority, ProcessProtectionInformation,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GetLastError, HANDLE, STATUS_BUFFER_TOO_SMALL,
     STATUS_INFO_LENGTH_MISMATCH, STATUS_SUCCESS, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::{
-    GetLengthSid, GetTokenInformation, LookupAccountSidW, SID_NAME_USE, TOKEN_ELEVATION,
-    TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser, TokenVirtualizationAllowed,
-    TokenVirtualizationEnabled,
+    GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+    LookupAccountSidW, SID_NAME_USE, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    TOKEN_USER, TokenElevation, TokenIntegrityLevel, TokenIsAppContainer, TokenUser,
+    TokenVirtualizationAllowed, TokenVirtualizationEnabled,
 };
 use windows_sys::Win32::Storage::Packaging::Appx::GetPackageFamilyName;
 use windows_sys::Win32::System::SystemInformation::{
@@ -37,7 +43,311 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::pe_arch::PeImageArchInfo;
-use crate::handle::{OwnedHandle, null_wide_ptr};
+use crate::handle::{NtDosDriveMap, OwnedHandle, null_wide_ptr};
+
+/// NT `SYSTEM_INFORMATION_CLASS::SystemProcessIdInformation` (`88`, Windows 8+).
+const SYSTEM_PROCESS_ID_INFORMATION_CLASS: i32 = 88;
+
+/// NT `SYSTEM_PROCESS_ID_INFORMATION` ABI structure for handle-free PID image-path queries.
+#[repr(C)]
+struct SystemProcessIdInformation {
+    process_id: *mut c_void,
+    image_name: UNICODE_STRING,
+}
+
+/// Handle-free executable path fallback via `NtQuerySystemInformation(SystemProcessIdInformation = 88)`.
+///
+/// Queries the NT device image path (e.g. `\Device\HarddiskVolume3\Windows\System32\lsass.exe`)
+/// without opening a target process handle — allowing icons, PE version resources, and offline
+/// Authenticode signatures to be probed even for elevated or PPL processes.
+pub(super) fn query_process_image_path_no_handle(
+    pid: u32,
+    drive_map: &NtDosDriveMap,
+) -> Option<String> {
+    if pid == 0 || pid == 4 {
+        return None;
+    }
+
+    let mut stack_buf = [0u16; 260];
+    let mut info = SystemProcessIdInformation {
+        process_id: (pid as usize) as *mut c_void,
+        image_name: UNICODE_STRING {
+            Length: 0,
+            MaximumLength: (stack_buf.len() * size_of::<u16>()) as u16,
+            Buffer: stack_buf.as_mut_ptr(),
+        },
+    };
+
+    // SAFETY: `info` matches `SYSTEM_PROCESS_ID_INFORMATION` and `stack_buf` is writable for `MaximumLength`.
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_PROCESS_ID_INFORMATION_CLASS,
+            (&mut info as *mut SystemProcessIdInformation).cast::<c_void>(),
+            size_of::<SystemProcessIdInformation>() as u32,
+            ptr::null_mut(),
+        )
+    };
+    if status == STATUS_SUCCESS {
+        let len_units = usize::from(info.image_name.Length) / size_of::<u16>();
+        if len_units == 0 {
+            return None;
+        }
+        let nt_path = String::from_utf16_lossy(&stack_buf[..len_units.min(stack_buf.len())]);
+        return drive_map.nt_to_dos(&nt_path);
+    }
+
+    if status != STATUS_INFO_LENGTH_MISMATCH || info.image_name.MaximumLength == 0 {
+        return None;
+    }
+
+    let mut cap_bytes = usize::from(info.image_name.MaximumLength).min(65_534);
+    for _ in 0..2 {
+        let cap_units = cap_bytes.div_ceil(size_of::<u16>()).max(1);
+        let mut heap_buf = vec![0u16; cap_units];
+        info.image_name.Length = 0;
+        info.image_name.MaximumLength = (heap_buf.len() * size_of::<u16>()).min(65_534) as u16;
+        info.image_name.Buffer = heap_buf.as_mut_ptr();
+
+        // SAFETY: `heap_buf` is writable for `info.image_name.MaximumLength` bytes.
+        let status2 = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_ID_INFORMATION_CLASS,
+                (&mut info as *mut SystemProcessIdInformation).cast::<c_void>(),
+                size_of::<SystemProcessIdInformation>() as u32,
+                ptr::null_mut(),
+            )
+        };
+        if status2 == STATUS_SUCCESS {
+            let len_units = usize::from(info.image_name.Length) / size_of::<u16>();
+            if len_units == 0 {
+                return None;
+            }
+            let nt_path = String::from_utf16_lossy(&heap_buf[..len_units.min(heap_buf.len())]);
+            return drive_map.nt_to_dos(&nt_path);
+        }
+        if status2 == STATUS_INFO_LENGTH_MISMATCH
+            && usize::from(info.image_name.MaximumLength) > cap_bytes
+        {
+            cap_bytes = usize::from(info.image_name.MaximumLength).min(65_534);
+            continue;
+        }
+        return None;
+    }
+
+    None
+}
+
+/// Queries kernel process protection level (PPL / PP) via
+/// `NtQueryInformationProcess(ProcessProtectionInformation = 61)`.
+///
+/// Fails soft to [`ProcessProtectionLevel::None`] on access denied or older OS builds.
+pub(super) fn query_process_protection(handle: HANDLE) -> ProcessProtectionLevel {
+    let mut level: u8 = 0;
+    let mut ret_len: u32 = 0;
+    // SAFETY: `PS_PROTECTION` is a 1-byte bitfield union matching `ProcessProtectionInformation`.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            ProcessProtectionInformation,
+            (&mut level as *mut u8).cast::<c_void>(),
+            size_of::<u8>() as u32,
+            &mut ret_len,
+        )
+    };
+    if status == STATUS_SUCCESS {
+        ProcessProtectionLevel::from_ps_protection_byte(level)
+    } else {
+        ProcessProtectionLevel::None
+    }
+}
+
+/// Queries the process I/O scheduling priority hint via
+/// `NtQueryInformationProcess(ProcessIoPriority = 33)`.
+pub(super) fn query_io_priority(handle: HANDLE) -> Option<IoPriority> {
+    let mut raw: u32 = 0;
+    let mut ret_len: u32 = 0;
+    // SAFETY: `IO_PRIORITY_HINT` is a 4-byte enum (`u32`) matching `ProcessIoPriority`.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            ProcessIoPriority,
+            (&mut raw as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+            &mut ret_len,
+        )
+    };
+    if status == STATUS_SUCCESS {
+        IoPriority::from_raw(raw)
+    } else {
+        None
+    }
+}
+
+/// Queries the process memory page priority via
+/// `NtQueryInformationProcess(ProcessPagePriority = 39)`.
+pub(super) fn query_page_priority(handle: HANDLE) -> Option<PagePriority> {
+    let mut raw: u32 = 0;
+    let mut ret_len: u32 = 0;
+    // SAFETY: `MEMORY_PRIORITY_INFORMATION` is a 4-byte `u32` matching `ProcessPagePriority`.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            ProcessPagePriority,
+            (&mut raw as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+            &mut ret_len,
+        )
+    };
+    if status == STATUS_SUCCESS {
+        PagePriority::from_raw(raw)
+    } else {
+        None
+    }
+}
+
+/// Maps a Windows mandatory integrity SID RID (`S-1-16-<RID>`) into [`IntegrityLevel`].
+pub(super) const fn map_integrity_rid(rid: u32) -> IntegrityLevel {
+    if rid < 0x1000 {
+        IntegrityLevel::Untrusted
+    } else if rid < 0x2000 {
+        IntegrityLevel::Low
+    } else if rid < 0x2100 {
+        IntegrityLevel::Medium
+    } else if rid < 0x3000 {
+        IntegrityLevel::MediumPlus
+    } else if rid < 0x4000 {
+        IntegrityLevel::High
+    } else if rid < 0x5000 {
+        IntegrityLevel::System
+    } else {
+        IntegrityLevel::Protected
+    }
+}
+
+/// Queries `(integrity_level, is_app_container, is_elevated)` from a process token for the
+/// Process Inspector's General & Security tab.
+///
+/// Fails soft when `OpenProcessToken(TOKEN_QUERY)` is denied (e.g., PPL processes), returning
+/// `(IntegrityLevel::Unknown, false, None)`.
+pub(super) fn query_token_security_details(
+    proc_handle: HANDLE,
+) -> (IntegrityLevel, bool, Option<bool>) {
+    let mut raw_token: HANDLE = ptr::null_mut();
+    // SAFETY: `OpenProcessToken` writes a new token handle into `raw_token` when successful.
+    let ok = unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &mut raw_token) };
+    if ok == 0 {
+        return (IntegrityLevel::Unknown, false, None);
+    }
+    let Some(token) = OwnedHandle::from_raw(raw_token) else {
+        return (IntegrityLevel::Unknown, false, None);
+    };
+
+    let integrity_level = query_token_integrity_level(token.as_raw());
+    let is_app_container = query_token_is_app_container(token.as_raw());
+    let is_elevated = query_token_elevation_opt(token.as_raw());
+    (integrity_level, is_app_container, is_elevated)
+}
+
+fn query_token_elevation_opt(token: HANDLE) -> Option<bool> {
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut ret_len: u32 = 0;
+    // SAFETY: `elevation` matches `TokenElevation` output size.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast::<c_void>(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+    };
+    (ok != 0).then_some(elevation.TokenIsElevated != 0)
+}
+
+fn query_token_is_app_container(token: HANDLE) -> bool {
+    let mut is_app_container: u32 = 0;
+    let mut ret_len: u32 = 0;
+    // SAFETY: `is_app_container` is a 4-byte `DWORD` matching `TokenIsAppContainer`.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIsAppContainer,
+            (&mut is_app_container as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+            &mut ret_len,
+        )
+    };
+    ok != 0 && is_app_container != 0
+}
+
+fn query_token_integrity_level(token: HANDLE) -> IntegrityLevel {
+    let mut stack_buf = [0u64; 16]; // 128 bytes, 8-byte aligned
+    let mut needed: u32 = 0;
+    // SAFETY: `stack_buf` is 8-byte aligned and writable for 128 bytes.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            stack_buf.as_mut_ptr().cast::<c_void>(),
+            std::mem::size_of_val(&stack_buf) as u32,
+            &mut needed,
+        )
+    };
+    if ok != 0 {
+        return decode_integrity_from_buf(&stack_buf);
+    }
+
+    if needed == 0 || (needed as usize) < size_of::<TOKEN_MANDATORY_LABEL>() || needed > 4096 {
+        return IntegrityLevel::Unknown;
+    }
+
+    let mut heap_buf = vec![0u64; (needed as usize).div_ceil(size_of::<u64>())];
+    let buf_bytes = (heap_buf.len() * size_of::<u64>()) as u32;
+    // SAFETY: `heap_buf` is 8-byte aligned and sized to at least `needed` bytes.
+    let ok2 = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            heap_buf.as_mut_ptr().cast::<c_void>(),
+            buf_bytes,
+            &mut needed,
+        )
+    };
+    if ok2 == 0 {
+        return IntegrityLevel::Unknown;
+    }
+
+    decode_integrity_from_buf(&heap_buf)
+}
+
+fn decode_integrity_from_buf(buf: &[u64]) -> IntegrityLevel {
+    if std::mem::size_of_val(buf) < size_of::<TOKEN_MANDATORY_LABEL>() {
+        return IntegrityLevel::Unknown;
+    }
+    // SAFETY: `TOKEN_MANDATORY_LABEL` is written at offset 0 of `buf`.
+    let label = unsafe { ptr::read(buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()) };
+    if label.Label.Sid.is_null() {
+        return IntegrityLevel::Unknown;
+    }
+    // SAFETY: `label.Label.Sid` is a valid Windows SID returned by `GetTokenInformation`.
+    let count_ptr = unsafe { GetSidSubAuthorityCount(label.Label.Sid) };
+    if count_ptr.is_null() {
+        return IntegrityLevel::Unknown;
+    }
+    // SAFETY: `count_ptr` points to the SID sub-authority count byte.
+    let count = unsafe { *count_ptr };
+    if count == 0 {
+        return IntegrityLevel::Unknown;
+    }
+    // SAFETY: `count - 1` is strictly within `0..count`.
+    let rid_ptr = unsafe { GetSidSubAuthority(label.Label.Sid, u32::from(count - 1)) };
+    if rid_ptr.is_null() {
+        return IntegrityLevel::Unknown;
+    }
+    // SAFETY: `rid_ptr` points to the final RID `u32` of the mandatory integrity SID.
+    let rid = unsafe { *rid_ptr };
+    map_integrity_rid(rid)
+}
 
 /// Reads the full Win32 executable path via `QueryFullProcessImageNameW`.
 ///

@@ -1,16 +1,22 @@
 //! Memory detail pane for the Performance view (60s usage chart, 4-segment composition bar, SMBIOS specs).
 
-use gpui_kit::component::menu::ContextMenuExt as _;
-use gpui_kit::component::{StyledExt as _, h_flex, v_flex};
-use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString, Styled as _,
-    div,
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
-use loom_types::PerformanceSlice;
+use gpui_kit::{
+    Anchor, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, Styled as _, Window, div, px,
+};
+use loom_types::{CapabilityFlags, MemoryPurgeKind, PerformanceSlice};
 use loom_ui_kit::{
     LoomSemanticColors, MemoryBarLabels, MemoryBarSegments, format_bytes, memory_composition_bar,
 };
 
+use crate::bridge::{UiCommands, UiStore};
 use crate::features::performance::PerformanceView;
 use crate::features::performance::cache::PerformanceSeriesCache;
 use crate::features::performance::charts::{
@@ -20,9 +26,106 @@ use crate::features::performance::charts::{
 };
 use crate::i18n;
 
+/// Returns the localized label for a [`MemoryPurgeKind`] action.
+pub(crate) fn memory_purge_kind_label(kind: MemoryPurgeKind) -> String {
+    match kind {
+        MemoryPurgeKind::StandbyList => i18n::tr("perf.mem_purge_standby"),
+        MemoryPurgeKind::ModifiedPageList => i18n::tr("perf.mem_purge_modified"),
+        MemoryPurgeKind::EmptyWorkingSets => i18n::tr("perf.mem_purge_working_sets"),
+    }
+}
+
+/// Opens a confirmation `Dialog` before manually dispatching [`UiCommands::purge_memory_list`].
+///
+/// Memory purges are strictly manual, user-confirmed operations and are never auto-triggered.
+pub(crate) fn open_memory_purge_confirm_dialog(
+    store: Entity<UiStore>,
+    kind: MemoryPurgeKind,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let message = match kind {
+        MemoryPurgeKind::StandbyList => i18n::tr("perf.mem_purge_confirm_standby"),
+        MemoryPurgeKind::ModifiedPageList => i18n::tr("perf.mem_purge_confirm_modified"),
+        MemoryPurgeKind::EmptyWorkingSets => i18n::tr("perf.mem_purge_confirm_working_sets"),
+    };
+    let kind_label = memory_purge_kind_label(kind);
+
+    window.open_dialog(cx, move |dialog, _window, cx| {
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let warning = theme.warning;
+        let radius = theme.radius;
+        let body_msg = message.clone();
+        let store_confirm = store.clone();
+        let kind_label_confirm = kind_label.clone();
+
+        dialog
+            .w(px(460.))
+            .centered()
+            .title(i18n::tr("perf.mem_purge_confirm_title"))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_start()
+                    .gap_2p5()
+                    .p_3()
+                    .rounded(radius)
+                    .bg(warning.opacity(0.10))
+                    .border_1()
+                    .border_color(warning.opacity(0.32))
+                    .child(
+                        div().flex_shrink_0().mt_0p5().child(
+                            Icon::new(IconName::TriangleAlert)
+                                .small()
+                                .text_color(warning),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_sm()
+                            .text_color(fg)
+                            .child(body_msg),
+                    ),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("perf-mem-purge-cancel")
+                            .outline()
+                            .label(i18n::tr("common.cancel"))
+                            .on_click(|_, window, cx| {
+                                window.close_dialog(cx);
+                            }),
+                    )
+                    .child(
+                        Button::new("perf-mem-purge-confirm")
+                            .primary()
+                            .label(i18n::tr("perf.mem_purge_confirm_action"))
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                UiCommands::purge_memory_list(&store_confirm, kind, cx);
+                                let toast = rust_i18n::t!(
+                                    "perf.mem_purge_dispatched",
+                                    kind = kind_label_confirm.as_str()
+                                )
+                                .into_owned();
+                                window.push_notification(Notification::info(toast), cx);
+                            }),
+                    ),
+            )
+    });
+}
+
 /// Renders the Memory hardware detail pane.
 pub(crate) fn render_memory_detail(
     perf: &PerformanceSlice,
+    capabilities: CapabilityFlags,
+    store: Entity<UiStore>,
     chart_style: ChartRenderStyle,
     cache: &mut PerformanceSeriesCache,
     colors: &LoomSemanticColors,
@@ -186,6 +289,60 @@ pub(crate) fn render_memory_detail(
         ),
     ];
 
+    let purge_action = capabilities
+        .contains(CapabilityFlags::MEMORY_PURGE)
+        .then(|| {
+            let store_menu = store.clone();
+            Button::new("perf-mem-purge-btn")
+                .xsmall()
+                .outline()
+                .icon(IconName::RefreshCw)
+                .label(i18n::tr("perf.mem_purge_btn"))
+                .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _window, _cx| {
+                    let s1 = store_menu.clone();
+                    let s2 = store_menu.clone();
+                    let s3 = store_menu.clone();
+                    menu.item(
+                        PopupMenuItem::new(memory_purge_kind_label(MemoryPurgeKind::StandbyList))
+                            .on_click(move |_, window, cx| {
+                                open_memory_purge_confirm_dialog(
+                                    s1.clone(),
+                                    MemoryPurgeKind::StandbyList,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(memory_purge_kind_label(
+                            MemoryPurgeKind::ModifiedPageList,
+                        ))
+                        .on_click(move |_, window, cx| {
+                            open_memory_purge_confirm_dialog(
+                                s2.clone(),
+                                MemoryPurgeKind::ModifiedPageList,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new(memory_purge_kind_label(
+                            MemoryPurgeKind::EmptyWorkingSets,
+                        ))
+                        .on_click(move |_, window, cx| {
+                            open_memory_purge_confirm_dialog(
+                                s3.clone(),
+                                MemoryPurgeKind::EmptyWorkingSets,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                })
+                .into_any_element()
+        });
+
     let weak_ctx = cx.entity().downgrade();
     v_flex()
         .id("perf-memory-detail")
@@ -194,7 +351,7 @@ pub(crate) fn render_memory_detail(
         .child(device_header(
             i18n::tr("perf.memory"),
             header_subtitle,
-            None,
+            purge_action,
             colors,
         ))
         .child(chart_frame(

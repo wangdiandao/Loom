@@ -6,7 +6,7 @@
 
 mod apply;
 mod install_kind;
-mod sha256;
+pub(crate) mod sha256;
 mod winhttp;
 mod zip_extract;
 

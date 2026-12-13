@@ -2,6 +2,7 @@
 
 use gpui_kit::component::Theme;
 use gpui_kit::{Hsla, hsla, transparent_black};
+use loom_types::ProcessLifecycleState;
 
 use crate::format::HeatmapLevel;
 
@@ -34,6 +35,24 @@ pub struct LoomSemanticColors {
     pub status_hung_bg: Hsla,
     /// Foreground text/icon color for non-responsive / hung processes (red).
     pub status_hung_fg: Hsla,
+
+    /// Subtle WCAG-safe row tint for newly spawned processes (`ProcessLifecycleState::New`).
+    pub lifecycle_new_bg: Hsla,
+    /// Subtle WCAG-safe row tint for recently terminated ghost rows (`ProcessLifecycleState::Terminated`).
+    pub lifecycle_terminated_bg: Hsla,
+
+    /// Background pill tint for verified Authenticode signatures.
+    pub sig_verified_bg: Hsla,
+    /// Foreground text/icon color for verified Authenticode signatures.
+    pub sig_verified_fg: Hsla,
+    /// Background pill tint for unsigned, invalid, or distrusted executables.
+    pub sig_untrusted_bg: Hsla,
+    /// Foreground text/icon color for unsigned, invalid, or distrusted executables.
+    pub sig_untrusted_fg: Hsla,
+    /// Background pill tint for Protected / PPL process badges.
+    pub protection_bg: Hsla,
+    /// Foreground text/icon color for Protected / PPL process badges.
+    pub protection_fg: Hsla,
 
     /// Memory composition bar color for actively used RAM.
     pub mem_in_use: Hsla,
@@ -142,6 +161,45 @@ impl LoomSemanticColors {
             (hsla(0.0, 0.78, 0.52, 0.14), hsla(0.0, 0.75, 0.42, 1.0))
         };
 
+        let (lifecycle_new_bg, lifecycle_terminated_bg) = if is_dark {
+            (
+                hsla(142.0 / 360.0, 0.64, 0.42, 0.16),
+                hsla(0.0, 0.76, 0.48, 0.16),
+            )
+        } else {
+            (
+                hsla(142.0 / 360.0, 0.68, 0.44, 0.12),
+                hsla(0.0, 0.78, 0.50, 0.12),
+            )
+        };
+
+        let (
+            sig_verified_bg,
+            sig_verified_fg_raw,
+            sig_untrusted_bg,
+            sig_untrusted_fg_raw,
+            protection_bg,
+            protection_fg_raw,
+        ) = if is_dark {
+            (
+                hsla(142.0 / 360.0, 0.62, 0.42, 0.20),
+                hsla(142.0 / 360.0, 0.72, 0.66, 1.0),
+                hsla(32.0 / 360.0, 0.84, 0.52, 0.20),
+                hsla(32.0 / 360.0, 0.90, 0.66, 1.0),
+                hsla(214.0 / 360.0, 0.72, 0.54, 0.22),
+                hsla(214.0 / 360.0, 0.84, 0.72, 1.0),
+            )
+        } else {
+            (
+                hsla(142.0 / 360.0, 0.62, 0.44, 0.14),
+                hsla(142.0 / 360.0, 0.72, 0.28, 1.0),
+                hsla(32.0 / 360.0, 0.88, 0.50, 0.14),
+                hsla(28.0 / 360.0, 0.88, 0.34, 1.0),
+                hsla(214.0 / 360.0, 0.72, 0.50, 0.14),
+                hsla(214.0 / 360.0, 0.78, 0.36, 1.0),
+            )
+        };
+
         let (mem_in_use, mem_modified, mem_standby, mem_free) = if is_dark {
             (
                 hsla(265.0 / 360.0, 0.72, 0.62, 1.0),
@@ -217,6 +275,11 @@ impl LoomSemanticColors {
             ensure_wcag_contrast(status_suspended_fg_raw, surface, WCAG_AA_TEXT_CONTRAST);
         let status_hung_fg =
             ensure_wcag_contrast(status_hung_fg_raw, surface, WCAG_AA_TEXT_CONTRAST);
+        let sig_verified_fg =
+            ensure_wcag_contrast(sig_verified_fg_raw, surface, WCAG_AA_TEXT_CONTRAST);
+        let sig_untrusted_fg =
+            ensure_wcag_contrast(sig_untrusted_fg_raw, surface, WCAG_AA_TEXT_CONTRAST);
+        let protection_fg = ensure_wcag_contrast(protection_fg_raw, surface, WCAG_AA_TEXT_CONTRAST);
 
         let chart_cpu = ensure_wcag_contrast(chart_cpu_raw, surface, WCAG_AA_UI_CONTRAST);
         let chart_cpu_kernel =
@@ -254,6 +317,14 @@ impl LoomSemanticColors {
             status_suspended_fg,
             status_hung_bg,
             status_hung_fg,
+            lifecycle_new_bg,
+            lifecycle_terminated_bg,
+            sig_verified_bg,
+            sig_verified_fg,
+            sig_untrusted_bg,
+            sig_untrusted_fg,
+            protection_bg,
+            protection_fg,
             mem_in_use,
             mem_modified,
             mem_standby,
@@ -294,6 +365,19 @@ impl LoomSemanticColors {
             HeatmapLevel::Medium => self.heatmap_medium,
             HeatmapLevel::High => self.heatmap_high,
             HeatmapLevel::Critical => self.heatmap_critical,
+        }
+    }
+
+    /// Returns the subtle row background tint for a [`ProcessLifecycleState`].
+    ///
+    /// [`ProcessLifecycleState::Normal`] returns fully transparent black so
+    /// steady-state rows incur no overlay tint.
+    #[inline]
+    pub fn lifecycle_bg(&self, state: ProcessLifecycleState) -> Hsla {
+        match state {
+            ProcessLifecycleState::Normal => transparent_black(),
+            ProcessLifecycleState::New => self.lifecycle_new_bg,
+            ProcessLifecycleState::Terminated => self.lifecycle_terminated_bg,
         }
     }
 }

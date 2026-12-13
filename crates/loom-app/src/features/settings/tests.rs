@@ -660,3 +660,90 @@ fn settings_about_section_renders_all_update_states_and_persists_auto_check(
     vcx.run_until_parked();
     coordinator.shutdown();
 }
+
+#[gpui_kit::test]
+fn settings_view_lifecycle_tray_graph_and_process_rules_persist_and_render(
+    cx: &mut TestAppContext,
+) {
+    let _locale_guard = crate::i18n::locale_test_lock();
+    cx.update(gpui_kit::init);
+    crate::i18n::apply_locale(loom_types::LanguagePreference::EnUs);
+
+    let dir = tempfile::tempdir().expect("create temp si settings dir");
+    let config_path = dir.path().join("settings.toml");
+    let config_store = ConfigStore::new(config_path.clone());
+    let settings = AppSettings::default();
+    assert!(settings.highlight_process_lifecycle);
+    assert_eq!(settings.tray_mini_graph, loom_types::TrayMiniGraphMode::Off);
+    assert!(settings.process_rules.is_empty());
+
+    let backend = NativeBackend::initialize().expect("initialize native backend");
+    let coordinator =
+        Arc::new(EngineCoordinator::new(backend, settings.clone()).expect("start coordinator"));
+    let store = cx.new(|cx| UiStore::new(coordinator.clone(), config_store, settings, cx));
+    let updater = cx.new(|_| UpdateController::new_for_test(store.clone()));
+
+    let mut settings_view_handle = None;
+    let window = cx.update(|cx| {
+        cx.open_window(Default::default(), |window, cx| {
+            let view = cx.new(|cx| SettingsView::new(store.clone(), updater.clone(), window, cx));
+            settings_view_handle = Some(view.clone());
+            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
+        })
+        .expect("open si settings test window")
+    });
+    let settings_view = settings_view_handle.expect("SettingsView constructed");
+
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let rule = loom_types::ProcessRule {
+        exe_name_or_path: "ffmpeg.exe".to_owned(),
+        priority: Some(loom_types::ProcessPriority::BelowNormal),
+        io_priority: Some(loom_types::IoPriority::Low),
+        page_priority: Some(loom_types::PagePriority::Low),
+        efficiency_mode: Some(true),
+        affinity_mask: None,
+        note: Some("Background transcode".to_owned()),
+        enabled: true,
+    };
+
+    vcx.update(|window, cx| {
+        settings_view.update(cx, |view, cx| {
+            view.set_highlight_process_lifecycle(false, cx);
+        });
+        UiCommands::set_tray_mini_graph(&store, loom_types::TrayMiniGraphMode::CpuAndMemory, cx);
+        UiCommands::upsert_process_rule(&store, rule.clone(), cx);
+        window.draw(cx).clear(cx);
+    });
+
+    let reloaded = ConfigStore::new(config_path.clone())
+        .load()
+        .expect("reload persisted settings.toml");
+    assert!(!reloaded.highlight_process_lifecycle);
+    assert_eq!(
+        reloaded.tray_mini_graph,
+        loom_types::TrayMiniGraphMode::CpuAndMemory
+    );
+    assert_eq!(reloaded.process_rules.len(), 1);
+    assert_eq!(reloaded.process_rules[0].exe_name_or_path, "ffmpeg.exe");
+
+    vcx.update(|window, cx| {
+        UiCommands::remove_process_rule(&store, "FFMPEG.EXE", cx);
+        UiCommands::set_tray_mini_graph(&store, loom_types::TrayMiniGraphMode::Off, cx);
+        window.draw(cx).clear(cx);
+    });
+    let after_remove = ConfigStore::new(config_path)
+        .load()
+        .expect("reload after remove");
+    assert!(after_remove.process_rules.is_empty());
+    assert_eq!(
+        after_remove.tray_mini_graph,
+        loom_types::TrayMiniGraphMode::Off
+    );
+
+    drop(settings_view);
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    coordinator.shutdown();
+}
