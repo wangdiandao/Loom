@@ -4,6 +4,10 @@ See [versioning and releases](docs/release.md) for the versioning policy and rel
 
 ## Unreleased
 
+### Changed
+
+- Upgraded the UI framework from `gpui-kit 0.12.0` (`gpui-fast 0.1.20`) to `gpui-kit 1.0.0` (`gpui-fast 0.1.23`), disabling the redundant default `gpui-pre` backend so Loom builds exclusively on `gpui-fast` (`component`, `assets`, `x11`), and adapted `loom-app` window startup and tray reopen flows to `gpui-kit 1.0`'s asynchronous `open_window` API.
+
 ## 0.1.6 - 2026-12-13
 
 Changes since [v0.1.5](https://github.com/wangdiandao/Loom/releases/tag/v0.1.5).

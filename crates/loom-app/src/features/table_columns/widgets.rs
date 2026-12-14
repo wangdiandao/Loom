@@ -34,8 +34,8 @@ use super::process_controls::{
 ///
 /// `DataTable::render` calls `TableState::update` to apply visual options and query row/column
 /// counts. Hosting it inside its own `Entity` keeps that dependency out of the parent page's
-/// `Render` pass so `gpui-fast` can retain the outer toolbar & shell and splice only the table
-/// subtree on live metric updates.
+/// own `Render` pass so sibling entities (such as isolated toolbars and action buttons) stay
+/// retained by `gpui-fast` on live metric updates.
 pub(crate) struct DataTablePane<D: TableDelegate> {
     state: Entity<TableState<D>>,
     size: Size,

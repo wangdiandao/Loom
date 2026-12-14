@@ -965,14 +965,11 @@ mod tests {
         let shell = ShellHandle::new(|_, _, _| {});
 
         let mut dialog_entity = None;
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                let view =
-                    cx.new(|cx| FileLocksDialogView::new(store.clone(), shell.clone(), window, cx));
-                dialog_entity = Some(view.clone());
-                cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-            })
-            .unwrap()
+        let window = cx.add_window(|window, cx| {
+            let view =
+                cx.new(|cx| FileLocksDialogView::new(store.clone(), shell.clone(), window, cx));
+            dialog_entity = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
         });
         let dialog_view = dialog_entity.expect("dialog view built");
         let mut vcx = VisualTestContext::from_window(window.into(), cx);

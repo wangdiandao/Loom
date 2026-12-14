@@ -192,14 +192,10 @@ fn process_inspector_acquires_lease_switches_tabs_and_drops_lease_on_close(
     //    section placeholders, and immediate lease release.
     let store_for_view = store.clone();
     let shell_for_view = shell.clone();
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), move |window, cx| {
-            let view = cx.new(|cx| {
-                ProcessInspectorView::new(target_key, store_for_view, shell_for_view, cx)
-            });
-            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-        })
-        .expect("open window")
+    let window = cx.add_window(move |window, cx| {
+        let view =
+            cx.new(|cx| ProcessInspectorView::new(target_key, store_for_view, shell_for_view, cx));
+        gpui_kit::base::Root::new(view, window, cx)
     });
     cx.simulate_window_resize(window.into(), size(px(900.), px(640.)));
     let mut vcx = VisualTestContext::from_window(window.into(), cx);

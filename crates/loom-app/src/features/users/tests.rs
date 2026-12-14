@@ -130,13 +130,10 @@ fn users_view_acquires_lease_dispatches_sort_and_expand_and_releases_on_drop(
     let shell_handle = ShellHandle::new(|_, _, _| {});
 
     let mut view_handle = None;
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |window, cx| {
-            let view = cx.new(|cx| UsersView::new(store.clone(), shell_handle.clone(), window, cx));
-            view_handle = Some(view.clone());
-            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-        })
-        .expect("open users test window")
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| UsersView::new(store.clone(), shell_handle.clone(), window, cx));
+        view_handle = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
     });
     let view = view_handle.expect("UsersView constructed");
 

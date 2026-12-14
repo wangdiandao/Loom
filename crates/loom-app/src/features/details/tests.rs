@@ -386,12 +386,9 @@ fn details_view_ime_search_copy_and_csv_payload(cx: &mut gpui_kit::TestAppContex
     let shell = ShellHandle::new(|_, _, _| {});
 
     let store_for_window = store.clone();
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), move |window, cx| {
-            let view = cx.new(|cx| DetailsView::new(store_for_window, None, shell, window, cx));
-            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-        })
-        .expect("open window")
+    let window = cx.add_window(move |window, cx| {
+        let view = cx.new(|cx| DetailsView::new(store_for_window, None, shell, window, cx));
+        gpui_kit::base::Root::new(view, window, cx)
     });
     cx.simulate_window_resize(window.into(), size(px(1200.), px(720.)));
     let mut vcx = VisualTestContext::from_window(window.into(), cx);
@@ -581,12 +578,9 @@ fn details_view_right_click_column_coord_long_paths_and_viewport_dirty_skip(
     let shell = ShellHandle::new(|_, _, _| {});
 
     let store_for_window = store.clone();
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), move |window, cx| {
-            let view = cx.new(|cx| DetailsView::new(store_for_window, None, shell, window, cx));
-            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-        })
-        .expect("open window")
+    let window = cx.add_window(move |window, cx| {
+        let view = cx.new(|cx| DetailsView::new(store_for_window, None, shell, window, cx));
+        gpui_kit::base::Root::new(view, window, cx)
     });
     cx.simulate_window_resize(window.into(), size(px(1200.), px(720.)));
     let mut vcx = VisualTestContext::from_window(window.into(), cx);

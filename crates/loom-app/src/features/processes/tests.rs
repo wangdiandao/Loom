@@ -118,21 +118,31 @@ impl TableDelegate for LiveMetricDelegate {
     }
 }
 
+struct StaticToolbar {
+    renders: Rc<Cell<usize>>,
+}
+
+impl Render for StaticToolbar {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        self.renders.set(self.renders.get() + 1);
+        div().h(px(40.)).child("Static Toolbar")
+    }
+}
+
 struct SplitToolbarHarness {
     table: Entity<TableState<LiveMetricDelegate>>,
+    toolbar: Entity<StaticToolbar>,
     table_pane: Entity<DataTablePane<LiveMetricDelegate>>,
-    outer_renders: Rc<Cell<usize>>,
     _sub: gpui_kit::Subscription,
 }
 
 impl Render for SplitToolbarHarness {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        self.outer_renders.set(self.outer_renders.get() + 1);
         div()
             .flex()
             .flex_col()
             .size_full()
-            .child(div().h(px(40.)).child("Static Toolbar"))
+            .child(self.toolbar.clone())
             .child(div().flex_1().min_h_0().child(self.table_pane.clone()))
     }
 }
@@ -149,52 +159,52 @@ fn split_datatable_updates_rows_without_rerendering_outer_toolbar_and_supports_s
     let outer_renders_init = outer_renders.clone();
     let sorts_init = sorts.clone();
     let resized_init = resized_widths.clone();
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), move |window, cx| {
-            let harness = cx.new(|cx| {
-                let table = cx.new(|cx| {
-                    let delegate = LiveMetricDelegate {
-                        layout: TableColumnLayout::new(ProcessColumn::default_specs()),
-                        rows: (0..200)
-                            .map(|i| (SharedString::from(format!("proc-{i}.exe")), i as u16))
-                            .collect(),
-                        sorts: sorts_init,
-                    };
-                    TableState::new(delegate, window, cx)
-                        .row_selectable(true)
-                        .col_selectable(false)
-                        .col_resizable(true)
-                        .col_movable(true)
-                        .sortable(true)
-                });
-                let sub = cx.subscribe(&table, move |_, table, event: &TableEvent, cx| {
-                    if let TableEvent::ColumnWidthsChanged(widths) = event {
-                        table.update(cx, |table, _| {
-                            if table.delegate_mut().layout.apply_visible_widths(widths) {
-                                resized_init.set(resized_init.get() + 1);
-                            }
-                        });
-                    }
-                });
-                let table_pane = cx.new(|_| {
-                    DataTablePane::new(
-                        table.clone(),
-                        gpui_kit::component::Size::Medium,
-                        px(32.),
-                        false,
-                        "Processes",
-                    )
-                });
-                SplitToolbarHarness {
-                    table,
-                    table_pane,
-                    outer_renders: outer_renders_init,
-                    _sub: sub,
+    let window = cx.add_window(move |window, cx| {
+        let harness = cx.new(|cx| {
+            let table = cx.new(|cx| {
+                let delegate = LiveMetricDelegate {
+                    layout: TableColumnLayout::new(ProcessColumn::default_specs()),
+                    rows: (0..200)
+                        .map(|i| (SharedString::from(format!("proc-{i}.exe")), i as u16))
+                        .collect(),
+                    sorts: sorts_init,
+                };
+                TableState::new(delegate, window, cx)
+                    .row_selectable(true)
+                    .col_selectable(false)
+                    .col_resizable(true)
+                    .col_movable(true)
+                    .sortable(true)
+            });
+            let sub = cx.subscribe(&table, move |_, table, event: &TableEvent, cx| {
+                if let TableEvent::ColumnWidthsChanged(widths) = event {
+                    table.update(cx, |table, _| {
+                        if table.delegate_mut().layout.apply_visible_widths(widths) {
+                            resized_init.set(resized_init.get() + 1);
+                        }
+                    });
                 }
             });
-            cx.new(|cx| gpui_kit::base::Root::new(harness, window, cx))
-        })
-        .unwrap()
+            let table_pane = cx.new(|_| {
+                DataTablePane::new(
+                    table.clone(),
+                    gpui_kit::component::Size::Medium,
+                    px(32.),
+                    false,
+                    "Processes",
+                )
+            });
+            let toolbar = cx.new(|_| StaticToolbar {
+                renders: outer_renders_init,
+            });
+            SplitToolbarHarness {
+                table,
+                toolbar,
+                table_pane,
+                _sub: sub,
+            }
+        });
+        gpui_kit::base::Root::new(harness, window, cx)
     });
 
     cx.simulate_window_resize(window.into(), size(px(1120.), px(720.)));
@@ -285,12 +295,9 @@ fn processes_view_ime_search_copy_export_and_diagnostics(cx: &mut TestAppContext
     let shell = ShellHandle::new(|_, _, _| {});
 
     let store_for_window = store.clone();
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), move |window, cx| {
-            let view = cx.new(|cx| ProcessesView::new(store_for_window, shell, window, cx));
-            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-        })
-        .expect("open window")
+    let window = cx.add_window(move |window, cx| {
+        let view = cx.new(|cx| ProcessesView::new(store_for_window, shell, window, cx));
+        gpui_kit::base::Root::new(view, window, cx)
     });
     cx.simulate_window_resize(window.into(), size(px(1200.), px(720.)));
     let mut vcx = VisualTestContext::from_window(window.into(), cx);
@@ -706,12 +713,9 @@ fn processes_view_right_click_column_coord_long_cmdline_cap_and_viewport_dirty_s
     let shell = ShellHandle::new(|_, _, _| {});
 
     let store_for_window = store.clone();
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), move |window, cx| {
-            let view = cx.new(|cx| ProcessesView::new(store_for_window, shell, window, cx));
-            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-        })
-        .expect("open window")
+    let window = cx.add_window(move |window, cx| {
+        let view = cx.new(|cx| ProcessesView::new(store_for_window, shell, window, cx));
+        gpui_kit::base::Root::new(view, window, cx)
     });
     cx.simulate_window_resize(window.into(), size(px(1200.), px(720.)));
     let mut vcx = VisualTestContext::from_window(window.into(), cx);
@@ -990,12 +994,9 @@ fn processes_view_expanded_group_header_and_leader_render_and_anchor_independent
     let shell = ShellHandle::new(|_, _, _| {});
 
     let store_for_window = store.clone();
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), move |window, cx| {
-            let view = cx.new(|cx| ProcessesView::new(store_for_window, shell, window, cx));
-            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-        })
-        .expect("open window")
+    let window = cx.add_window(move |window, cx| {
+        let view = cx.new(|cx| ProcessesView::new(store_for_window, shell, window, cx));
+        gpui_kit::base::Root::new(view, window, cx)
     });
     cx.simulate_window_resize(window.into(), size(px(1200.), px(720.)));
     let mut vcx = VisualTestContext::from_window(window.into(), cx);

@@ -236,13 +236,10 @@ fn settings_view_diagnostic_toggles_persist_and_reload_cleanly(cx: &mut TestAppC
     let updater = cx.new(|_| UpdateController::new_for_test(store.clone()));
 
     let mut settings_view_handle = None;
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |window, cx| {
-            let view = cx.new(|cx| SettingsView::new(store.clone(), updater.clone(), window, cx));
-            settings_view_handle = Some(view.clone());
-            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-        })
-        .expect("open settings test window")
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| SettingsView::new(store.clone(), updater.clone(), window, cx));
+        settings_view_handle = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
     });
     let settings_view = settings_view_handle.expect("SettingsView constructed");
 
@@ -350,19 +347,16 @@ fn settings_view_accent_color_defaults_to_system_switches_live_and_persists(
     let updater = cx.new(|_| UpdateController::new_for_test(store.clone()));
 
     let mut settings_view_handle = None;
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |window, cx| {
-            crate::bridge::apply_theme(
-                ThemePreference::Light,
-                AccentColorPreference::System,
-                Some(window),
-                cx,
-            );
-            let view = cx.new(|cx| SettingsView::new(store.clone(), updater.clone(), window, cx));
-            settings_view_handle = Some(view.clone());
-            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-        })
-        .expect("open accent settings test window")
+    let window = cx.add_window(|window, cx| {
+        crate::bridge::apply_theme(
+            ThemePreference::Light,
+            AccentColorPreference::System,
+            Some(window),
+            cx,
+        );
+        let view = cx.new(|cx| SettingsView::new(store.clone(), updater.clone(), window, cx));
+        settings_view_handle = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
     });
     let settings_view = settings_view_handle.expect("SettingsView constructed");
 
@@ -461,13 +455,10 @@ fn settings_protected_dir_click_opens_dialog_and_chart_mode_persists(cx: &mut Te
     let updater = cx.new(|_| UpdateController::new_for_test(store.clone()));
 
     let mut settings_view_handle = None;
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |window, cx| {
-            let view = cx.new(|cx| SettingsView::new(store.clone(), updater.clone(), window, cx));
-            settings_view_handle = Some(view.clone());
-            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-        })
-        .expect("open protected-dir settings test window")
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| SettingsView::new(store.clone(), updater.clone(), window, cx));
+        settings_view_handle = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
     });
     let settings_view = settings_view_handle.expect("SettingsView constructed");
 
@@ -572,13 +563,10 @@ fn settings_about_section_renders_all_update_states_and_persists_auto_check(
     let updater = cx.new(|_| UpdateController::new_for_test(store.clone()));
 
     let mut settings_view_handle = None;
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |window, cx| {
-            let view = cx.new(|cx| SettingsView::new(store.clone(), updater.clone(), window, cx));
-            settings_view_handle = Some(view.clone());
-            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-        })
-        .expect("open about settings test window")
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| SettingsView::new(store.clone(), updater.clone(), window, cx));
+        settings_view_handle = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
     });
     let settings_view = settings_view_handle.expect("SettingsView constructed");
 
@@ -684,13 +672,10 @@ fn settings_view_lifecycle_tray_graph_and_process_rules_persist_and_render(
     let updater = cx.new(|_| UpdateController::new_for_test(store.clone()));
 
     let mut settings_view_handle = None;
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |window, cx| {
-            let view = cx.new(|cx| SettingsView::new(store.clone(), updater.clone(), window, cx));
-            settings_view_handle = Some(view.clone());
-            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-        })
-        .expect("open si settings test window")
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| SettingsView::new(store.clone(), updater.clone(), window, cx));
+        settings_view_handle = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
     });
     let settings_view = settings_view_handle.expect("SettingsView constructed");
 

@@ -974,19 +974,15 @@ mod tests {
         });
 
         let mut body_handle = None;
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                let flag = updater
-                    .read(cx)
-                    .try_acquire_dialog_slot()
-                    .expect("acquire first dialog slot");
-                let body = cx.new(|cx| {
-                    UpdateDialogBody::new(store.clone(), updater.clone(), flag, window, cx)
-                });
-                body_handle = Some(body.clone());
-                cx.new(|cx| gpui_kit::base::Root::new(body, window, cx))
-            })
-            .expect("open update dialog test window")
+        let window = cx.add_window(|window, cx| {
+            let flag = updater
+                .read(cx)
+                .try_acquire_dialog_slot()
+                .expect("acquire first dialog slot");
+            let body = cx
+                .new(|cx| UpdateDialogBody::new(store.clone(), updater.clone(), flag, window, cx));
+            body_handle = Some(body.clone());
+            gpui_kit::base::Root::new(body, window, cx)
         });
         let body = body_handle.expect("UpdateDialogBody constructed");
         let mut vcx = VisualTestContext::from_window(window.into(), cx);

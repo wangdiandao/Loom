@@ -258,17 +258,24 @@ pub(crate) fn run(args: LaunchArgs, raw_args: Vec<String>) {
         // Open the main window first (applying theme/accent once with `Some(window)`).
         // Single-instance receiver, Explorer tray icon, and global hotkey are deferred
         // strictly past first-frame paint via `window.on_next_frame` inside `open_main_window`.
-        if let Err(err) = open_main_window(cx) {
-            tracing::error!(%err, "failed to open Loom main window");
-            cx.quit();
-            return;
-        }
-        startup_trace::mark("main_window_opened");
-
-        // Complete any pending startup Task Manager readiness handshake and acknowledge any
-        // persistent administrator broker waiting for this window to appear.
-        complete_taskmgr_handshakes(false, cx);
-        loom_pal::admin::acknowledge(&raw_args);
+        let open_task = open_main_window(cx);
+        cx.spawn(async move |cx| {
+            let res = open_task.await;
+            cx.update(|cx| match res {
+                Ok(()) => {
+                    startup_trace::mark("main_window_opened");
+                    // Complete any pending startup Task Manager readiness handshake and acknowledge
+                    // any persistent administrator broker waiting for this window to appear.
+                    complete_taskmgr_handshakes(false, cx);
+                    loom_pal::admin::acknowledge(&raw_args);
+                }
+                Err(err) => {
+                    tracing::error!(%err, "failed to open Loom main window");
+                    cx.quit();
+                }
+            });
+        })
+        .detach();
     });
 }
 
@@ -564,9 +571,10 @@ fn enter_deep_tray_dormancy(cx: &mut App) {
     tracing::info!("Loom entered Stage 2 deep tray dormancy (window torn down, EcoQoS active)");
 }
 
-fn open_main_window(cx: &mut App) -> gpui_kit::Result<()> {
+fn open_main_window(cx: &mut App) -> gpui_kit::Task<gpui_kit::Result<()>> {
     let (store, updater, route, settings) = {
         let runtime = cx.global_mut::<AppRuntime>();
+        runtime.waking_windowed = true;
         let store = runtime.store.clone();
         let updater = runtime.updater.clone();
         let route = runtime.active_route;
@@ -581,7 +589,7 @@ fn open_main_window(cx: &mut App) -> gpui_kit::Result<()> {
     let options = build_window_options(&settings);
     let needs_post_frame = !cx.global::<AppRuntime>().post_frame_initialized;
     let updater_for_shell = updater.clone();
-    let (window_handle, _shell) = gpui_kit::open_window(options, cx, move |window, cx| {
+    let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
         let initial_system_accent =
             apply_theme(settings.theme, settings.accent_color, Some(window), cx);
         if needs_post_frame {
@@ -616,18 +624,46 @@ fn open_main_window(cx: &mut App) -> gpui_kit::Result<()> {
             });
         }
         shell
-    })?;
-
-    cx.update_global::<AppRuntime, _>(|runtime, _| {
-        runtime.active_window = Some(window_handle);
-        runtime.main_window_visible = true;
-        runtime.shallow_hidden_in_tray = false;
-        runtime.deep_dormant_headless = false;
-        runtime.hiding_to_tray = false;
-        runtime.deep_dormancy_task = None;
     });
 
-    Ok(())
+    cx.spawn(async move |cx| {
+        let res = open_task.await;
+        cx.update(|cx| {
+            if !cx.has_global::<AppRuntime>() {
+                return res.map(|_| ());
+            }
+            match res {
+                Ok((window_handle, _shell)) => {
+                    let explicit_exit = cx.global::<AppRuntime>().explicit_exit;
+                    if explicit_exit {
+                        cx.update_global::<AppRuntime, _>(|runtime, _| {
+                            runtime.waking_windowed = false;
+                        });
+                        let _ = window_handle.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                        return Ok(());
+                    }
+                    cx.update_global::<AppRuntime, _>(|runtime, _| {
+                        runtime.waking_windowed = false;
+                        runtime.active_window = Some(window_handle);
+                        runtime.main_window_visible = true;
+                        runtime.shallow_hidden_in_tray = false;
+                        runtime.deep_dormant_headless = false;
+                        runtime.hiding_to_tray = false;
+                        runtime.deep_dormancy_task = None;
+                    });
+                    Ok(())
+                }
+                Err(err) => {
+                    cx.update_global::<AppRuntime, _>(|runtime, _| {
+                        runtime.waking_windowed = false;
+                    });
+                    Err(err)
+                }
+            }
+        })
+    })
 }
 
 fn show_or_reopen_main_window(cx: &mut App) {
@@ -694,33 +730,47 @@ fn show_or_reopen_main_window(cx: &mut App) {
             cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect()));
         cx.spawn(async move |cx| {
             let attach_res = attach_task.await;
-            cx.update(|cx| {
+            let open_task = cx.update(|cx| {
                 if !cx.has_global::<AppRuntime>() {
-                    return;
+                    return None;
                 }
-                let explicit_exit = cx.update_global::<AppRuntime, _>(|runtime, _| {
-                    runtime.waking_windowed = false;
-                    runtime.explicit_exit
-                });
-                if explicit_exit {
-                    return;
+                if cx.global::<AppRuntime>().explicit_exit {
+                    cx.update_global::<AppRuntime, _>(|runtime, _| {
+                        runtime.waking_windowed = false;
+                    });
+                    return None;
                 }
                 match attach_res {
+                    Ok(()) => Some(open_main_window(cx)),
+                    Err(err) => {
+                        cx.update_global::<AppRuntime, _>(|runtime, _| {
+                            runtime.waking_windowed = false;
+                        });
+                        tracing::error!(
+                            %err,
+                            "failed to re-attach GPU from headless tray dormancy"
+                        );
+                        sync_dormancy(cx);
+                        None
+                    }
+                }
+            });
+            let Some(open_task) = open_task else {
+                return;
+            };
+            let open_res = open_task.await;
+            cx.update(|cx| {
+                if !cx.has_global::<AppRuntime>() || cx.global::<AppRuntime>().explicit_exit {
+                    return;
+                }
+                match open_res {
                     Ok(()) => {
-                        if let Err(err) = open_main_window(cx) {
-                            tracing::error!(
-                                %err,
-                                "failed to reopen Loom window after GPU re-attach"
-                            );
-                            sync_dormancy(cx);
-                        } else {
-                            loom_pal::window::restore_and_focus_main_window();
-                        }
+                        loom_pal::window::restore_and_focus_main_window();
                     }
                     Err(err) => {
                         tracing::error!(
                             %err,
-                            "failed to re-attach GPU from headless tray dormancy"
+                            "failed to reopen Loom window after GPU re-attach"
                         );
                         sync_dormancy(cx);
                     }
@@ -728,11 +778,26 @@ fn show_or_reopen_main_window(cx: &mut App) {
             });
         })
         .detach();
-    } else if let Err(err) = open_main_window(cx) {
-        tracing::error!(%err, "failed to reopen Loom window from system tray");
-        sync_dormancy(cx);
     } else {
-        loom_pal::window::restore_and_focus_main_window();
+        let open_task = open_main_window(cx);
+        cx.spawn(async move |cx| {
+            let open_res = open_task.await;
+            cx.update(|cx| {
+                if !cx.has_global::<AppRuntime>() || cx.global::<AppRuntime>().explicit_exit {
+                    return;
+                }
+                match open_res {
+                    Ok(()) => {
+                        loom_pal::window::restore_and_focus_main_window();
+                    }
+                    Err(err) => {
+                        tracing::error!(%err, "failed to reopen Loom window from system tray");
+                        sync_dormancy(cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 }
 
