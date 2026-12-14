@@ -246,15 +246,12 @@ fn services_view_acquires_lease_dispatches_sort_and_clears_pid_filter_on_drop(
     let shell_handle = ShellHandle::new(|_, _, _| {});
 
     let mut view_handle = None;
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |window, cx| {
-            let view = cx.new(|cx| {
-                ServicesView::new(store.clone(), Some(1234), shell_handle.clone(), window, cx)
-            });
-            view_handle = Some(view.clone());
-            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-        })
-        .expect("open services test window")
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| {
+            ServicesView::new(store.clone(), Some(1234), shell_handle.clone(), window, cx)
+        });
+        view_handle = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
     });
     let view = view_handle.expect("ServicesView constructed");
 

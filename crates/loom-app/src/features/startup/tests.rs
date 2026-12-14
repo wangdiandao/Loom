@@ -136,13 +136,10 @@ fn startup_view_acquires_lease_dispatches_sort_and_releases_on_drop(cx: &mut Tes
     let store = cx.new(|cx| UiStore::new(coordinator.clone(), config_store, settings, cx));
 
     let mut view_handle = None;
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |window, cx| {
-            let view = cx.new(|cx| StartupView::new(store.clone(), window, cx));
-            view_handle = Some(view.clone());
-            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-        })
-        .expect("open startup test window")
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| StartupView::new(store.clone(), window, cx));
+        view_handle = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
     });
     let view = view_handle.expect("StartupView constructed");
 

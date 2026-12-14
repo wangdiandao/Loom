@@ -68,13 +68,10 @@ fn performance_view_acquires_and_releases_performance_and_per_core_leases(cx: &m
     let store = cx.new(|cx| UiStore::new(coordinator.clone(), config_store, settings, cx));
 
     let mut perf_view_handle = None;
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |window, cx| {
-            let view = cx.new(|cx| PerformanceView::new(store.clone(), window, cx));
-            perf_view_handle = Some(view.clone());
-            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-        })
-        .expect("open performance test window")
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| PerformanceView::new(store.clone(), window, cx));
+        perf_view_handle = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
     });
     let perf_view = perf_view_handle.expect("PerformanceView constructed");
 
@@ -165,13 +162,10 @@ fn performance_view_copy_summary_writes_clipboard_and_renders_hybrid_and_d3_gpu(
     let store = cx.new(|cx| UiStore::new(coordinator.clone(), config_store, settings, cx));
 
     let mut perf_view_handle = None;
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |window, cx| {
-            let view = cx.new(|cx| PerformanceView::new(store.clone(), window, cx));
-            perf_view_handle = Some(view.clone());
-            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-        })
-        .expect("open performance test window")
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| PerformanceView::new(store.clone(), window, cx));
+        perf_view_handle = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
     });
     let perf_view = perf_view_handle.expect("PerformanceView constructed");
 
@@ -357,13 +351,10 @@ fn gpu_engine_count_dropdown_syncs_caps_and_relocalizes(cx: &mut TestAppContext)
     let store = cx.new(|cx| UiStore::new(coordinator.clone(), config_store, settings, cx));
 
     let mut perf_view_handle = None;
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |window, cx| {
-            let view = cx.new(|cx| PerformanceView::new(store.clone(), window, cx));
-            perf_view_handle = Some(view.clone());
-            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-        })
-        .expect("open performance test window")
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| PerformanceView::new(store.clone(), window, cx));
+        perf_view_handle = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
     });
     let perf_view = perf_view_handle.expect("PerformanceView constructed");
     let mut vcx = VisualTestContext::from_window(window.into(), cx);

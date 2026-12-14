@@ -134,12 +134,7 @@ fn titlebar_sidebar_toggle_stops_mousedown_propagation_and_toggles_on_click(
     let view = cx.new(|_| TitleBarToggleHarness {
         collapsed: collapsed.clone(),
     });
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |window, cx| {
-            cx.new(|cx| gpui_kit::base::Root::new(view.clone(), window, cx))
-        })
-        .unwrap()
-    });
+    let window = cx.add_window(|window, cx| gpui_kit::base::Root::new(view.clone(), window, cx));
     let mut vcx = VisualTestContext::from_window(window.into(), cx);
     vcx.update(|window, cx| window.draw(cx).clear(cx));
 
@@ -184,13 +179,10 @@ fn shell_hotkeys_route_navigation_pause_search_esc_and_ctrl_freeze(cx: &mut Test
     let store = cx.new(|cx| UiStore::new(Arc::clone(&coordinator), config_store, settings, cx));
 
     let mut shell_entity = None;
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |window, cx| {
-            let shell = cx.new(|cx| AppShell::new(store.clone(), Route::Processes, window, cx));
-            shell_entity = Some(shell.clone());
-            cx.new(|cx| gpui_kit::base::Root::new(shell, window, cx))
-        })
-        .unwrap()
+    let window = cx.add_window(|window, cx| {
+        let shell = cx.new(|cx| AppShell::new(store.clone(), Route::Processes, window, cx));
+        shell_entity = Some(shell.clone());
+        gpui_kit::base::Root::new(shell, window, cx)
     });
     let shell = shell_entity.expect("AppShell created");
     let mut vcx = VisualTestContext::from_window(window.into(), cx);
@@ -348,20 +340,10 @@ fn titlebar_search_box_position_stays_fixed_during_ctrl_freeze_and_pause(cx: &mu
 
     for width in [1200.0_f32, 760.0_f32] {
         let mut shell_entity = None;
-        let window_options = gpui_kit::WindowOptions {
-            window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
-                point(px(0.), px(0.)),
-                gpui_kit::size(px(width), px(700.)),
-            ))),
-            ..Default::default()
-        };
-        let window = cx.update(|cx| {
-            cx.open_window(window_options, |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store.clone(), Route::Processes, window, cx));
-                shell_entity = Some(shell.clone());
-                cx.new(|cx| gpui_kit::base::Root::new(shell, window, cx))
-            })
-            .unwrap()
+        let window = cx.open_window(gpui_kit::size(px(width), px(700.)), |window, cx| {
+            let shell = cx.new(|cx| AppShell::new(store.clone(), Route::Processes, window, cx));
+            shell_entity = Some(shell.clone());
+            gpui_kit::base::Root::new(shell, window, cx)
         });
         let shell = shell_entity.expect("AppShell created");
         let mut vcx = VisualTestContext::from_window(window.into(), cx);
@@ -461,22 +443,19 @@ fn shell_opens_update_dialog_on_event_without_duplicate_stacking_and_updates_sid
     let updater = cx.new(|_| UpdateController::new_for_test(store.clone()));
 
     let mut shell_entity = None;
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |window, cx| {
-            let shell = cx.new(|cx| {
-                AppShell::new_with_accent(
-                    store.clone(),
-                    updater.clone(),
-                    Route::Processes,
-                    None,
-                    window,
-                    cx,
-                )
-            });
-            shell_entity = Some(shell.clone());
-            cx.new(|cx| gpui_kit::base::Root::new(shell, window, cx))
-        })
-        .unwrap()
+    let window = cx.add_window(|window, cx| {
+        let shell = cx.new(|cx| {
+            AppShell::new_with_accent(
+                store.clone(),
+                updater.clone(),
+                Route::Processes,
+                None,
+                window,
+                cx,
+            )
+        });
+        shell_entity = Some(shell.clone());
+        gpui_kit::base::Root::new(shell, window, cx)
     });
     let _shell = shell_entity.expect("AppShell created");
     let mut vcx = VisualTestContext::from_window(window.into(), cx);
@@ -551,13 +530,10 @@ fn shell_handles_jump_to_process_and_open_process_inspector_intents(cx: &mut Tes
     let store = cx.new(|cx| UiStore::new(Arc::clone(&coordinator), config_store, settings, cx));
 
     let mut shell_entity = None;
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |window, cx| {
-            let shell = cx.new(|cx| AppShell::new(store.clone(), Route::Performance, window, cx));
-            shell_entity = Some(shell.clone());
-            cx.new(|cx| gpui_kit::base::Root::new(shell, window, cx))
-        })
-        .unwrap()
+    let window = cx.add_window(|window, cx| {
+        let shell = cx.new(|cx| AppShell::new(store.clone(), Route::Performance, window, cx));
+        shell_entity = Some(shell.clone());
+        gpui_kit::base::Root::new(shell, window, cx)
     });
     let shell = shell_entity.expect("AppShell created");
     let mut vcx = VisualTestContext::from_window(window.into(), cx);
